@@ -39,9 +39,45 @@ def get_admin_token() -> str:
     token = os.environ.get("CLONOTH_ADMIN_TOKEN", "").strip()
     if not token:
         token = secrets.token_urlsafe(24)
-        print(f"[admin] 自动生成管理 token (未设置 CLONOTH_ADMIN_TOKEN): {token}", flush=True)
+        print("[admin] 自动生成管理 token (未设置 CLONOTH_ADMIN_TOKEN)", flush=True)
     _admin_token = token
     return _admin_token
+
+
+def init_admin_token(data_dir: Path) -> str:
+    """Resolve and persist machine admin token under data/.admin_token (0600).
+
+    Priority: in-memory _admin_token -> CLONOTH_ADMIN_TOKEN env -> existing
+    data/.admin_token file -> newly generated random token. Reusing the existing
+    file prevents supervisor restarts from invalidating engine/adapter tokens.
+    """
+    global _admin_token
+    token_file = data_dir / ".admin_token"
+    token = _admin_token or os.environ.get("CLONOTH_ADMIN_TOKEN", "").strip()
+    if not token and not token_file.is_symlink() and token_file.is_file():
+        try:
+            token = token_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            token = ""
+    if not token:
+        token = secrets.token_urlsafe(24)
+        print("[admin] 自动生成管理 token 并保存至 data/.admin_token", flush=True)
+    _admin_token = token
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = token_file.parent / f".admin_token.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(token)
+        os.replace(tmp_file, token_file)
+    except OSError:
+        Path(tmp_file).unlink(missing_ok=True)
+        token_file.write_text(token, encoding="utf-8")
+    try:
+        os.chmod(token_file, 0o600)
+    except OSError:
+        pass
+    return token
 
 
 def get_web_auth() -> "WebAuthManager | None":

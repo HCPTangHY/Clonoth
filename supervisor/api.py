@@ -68,8 +68,15 @@ from .types import (
     TaskStatus,
 )
 from .panel_auth import PanelAuth
-from .admin_api import create_admin_router
-from .admin_api import get_admin_token, get_web_auth, init_web_auth, verify_admin_token, verify_machine_admin_token
+from .admin_api import (
+    create_admin_router,
+    get_admin_token,
+    get_web_auth,
+    init_admin_token,
+    init_web_auth,
+    verify_admin_token,
+    verify_machine_admin_token,
+)
 import hmac as _hmac
 from engine.model import resolve_provider
 from engine.node import load_node
@@ -721,6 +728,27 @@ def create_app(
                 if source.execution_id and origin.get("origin_execution_id") != source.execution_id:
                     raise HTTPException(409, "stale dispatch source")
                 origin["target_generation"] = runtime.session_info(origin.get("parent_session_id", ""))["generation"]
+        # Validate the single effective entry node BEFORE appending inbound_message to eventlog
+        # so invalid node configs (e.g. retired provider names) return 422 without side effects.
+        _payload_entry = str(msg.entry_node_id or "").strip()
+        with st._lock:
+            _sess_info = st.sessions.get(session_id)
+            _sess_override = st.session_entry_overrides.get(session_id, "").strip()
+            _sess_recorded = (_sess_info.entry_node_id if _sess_info else "").strip()
+        _default_node = st._default_entry_node()
+        if msg.dispatch_origin:
+            _effective_node = _payload_entry or _default_node
+        else:
+            _effective_node = _sess_override or _payload_entry or _sess_recorded or _default_node
+        if _effective_node and not _effective_node.startswith("system."):
+            try:
+                await asyncio.to_thread(load_node, Path(st.workspace_root), _effective_node)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid node configuration ({_effective_node}): {exc}",
+                ) from exc
+
         evt = st.eventlog.append(
             session_id=session_id,
             component="shell",
@@ -2551,15 +2579,7 @@ def create_app(
     if getattr(state, "routes_face", None) is not None:
         state.routes_face.attach(app, workspace_root=state.workspace_root)
 
-    # 启动时写入共享文件供 engine 读取（0600 权限，不在 stdout 打印完整明文）
-    token = get_admin_token()
-    _token_file = state.workspace_root / "data" / ".admin_token"
-    _token_file.parent.mkdir(parents=True, exist_ok=True)
-    _token_file.write_text(token, encoding="utf-8")
-    try:
-        os.chmod(_token_file, 0o600)
-    except OSError:
-        pass
-    print(f"[admin] Token 已写入: {_token_file}", flush=True)
+    # 启动时写入/复用共享文件供 engine 与适配器读取（0600 权限，不在 stdout 打印明文）
+    init_admin_token(state.workspace_root / "data")
 
     return app

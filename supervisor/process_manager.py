@@ -43,10 +43,19 @@ class ManagedProcess:
 class ProcessManager:
     """管理引擎 worker 进程。"""
 
-    def __init__(self, *, supervisor_url: str, workspace_root: Path, log_dir: Path, log_func=None) -> None:
+    def __init__(
+        self,
+        *,
+        supervisor_url: str,
+        workspace_root: Path,
+        log_dir: Path,
+        log_func=None,
+        admin_token: str = "",
+    ) -> None:
         self.supervisor_url = supervisor_url
         self.workspace_root = workspace_root
         self.log_dir = log_dir
+        self.admin_token = (admin_token or "").strip()
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
         self.engines: list[ManagedProcess] = []
@@ -132,6 +141,8 @@ class ProcessManager:
             stderr = subprocess.STDOUT
 
         env = {**os.environ, "CLONOTH_SUPERVISOR_URL": self.supervisor_url}
+        if self.admin_token and not env.get("CLONOTH_ADMIN_TOKEN", "").strip():
+            env["CLONOTH_ADMIN_TOKEN"] = self.admin_token
 
         cmd = [sys.executable, "-m", module, "--supervisor", self.supervisor_url]
         if extra_args:

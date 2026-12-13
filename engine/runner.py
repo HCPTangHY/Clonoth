@@ -580,6 +580,22 @@ async def _fetch_session_workspace(
     return {}
 
 
+class _EngineAuthError(RuntimeError):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+
+
+def _read_shared_admin_token(workspace_root: Path) -> str:
+    token_file = workspace_root / "data" / ".admin_token"
+    try:
+        if token_file.is_file():
+            return token_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
 async def _register_engine(
     http: httpx.AsyncClient,
     supervisor_url: str,
@@ -604,9 +620,13 @@ async def _register_engine(
             else:
                 print(f"[engine] registered generation {generation_id[:8]}", flush=True)
             return data
-        else:
+        if r.status_code in (401, 403):
             print(f"[engine] registration failed: HTTP {r.status_code}", flush=True)
-            return None
+            raise _EngineAuthError(r.status_code)
+        print(f"[engine] registration failed: HTTP {r.status_code}", flush=True)
+        return None
+    except _EngineAuthError:
+        raise
     except Exception as e:
         print(f"[engine] failed to register with supervisor: {e}", flush=True)
         return None
@@ -650,14 +670,13 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
     poll_sec = get_float(runtime_cfg, "engine.poll_interval_sec", 1.0, min_value=0.1, max_value=60.0)
     max_workers = get_int(runtime_cfg, "engine.max_workers", 4, min_value=1, max_value=32)
 
-    # Resolve admin token: env var > shared file > (removed: register response)
-    _admin_token = os.environ.get("CLONOTH_ADMIN_TOKEN", "").strip()
+    # Resolve admin token: env var > shared file (re-checked after /v1/health is up)
+    _env_admin_token = os.environ.get("CLONOTH_ADMIN_TOKEN", "").strip()
+    _admin_token = _env_admin_token
     if not _admin_token:
-        _token_file = workspace_root / "data" / ".admin_token"
-        if _token_file.is_file():
-            _admin_token = _token_file.read_text(encoding="utf-8").strip()
-            if _admin_token:
-                print("[engine] loaded admin token from shared file", flush=True)
+        _admin_token = _read_shared_admin_token(workspace_root)
+        if _admin_token:
+            print("[engine] loaded admin token from shared file", flush=True)
 
     _sup_headers: dict[str, str] = {"User-Agent": "Clonoth"}
     if _admin_token:
@@ -669,8 +688,34 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
     ):
         await wait_supervisor(http, supervisor_url)
 
+        if not _env_admin_token:
+            _fresh_token = _read_shared_admin_token(workspace_root)
+            if _fresh_token and _fresh_token != _admin_token:
+                _admin_token = _fresh_token
+                if getattr(http, "headers", None) is not None:
+                    http.headers["Authorization"] = f"Bearer {_admin_token}"
+                print("[engine] refreshed admin token from shared file", flush=True)
+
         # Direction 2: register generation with supervisor, triggering orphan cleanup
-        _reg_result = await _register_engine(http, supervisor_url, wid, generation_id)
+        try:
+            _reg_result = await _register_engine(http, supervisor_url, wid, generation_id)
+        except _EngineAuthError as auth_err:
+            if not _env_admin_token:
+                await asyncio.sleep(0.5)
+                _retry_tok = _read_shared_admin_token(workspace_root)
+                if _retry_tok and _retry_tok != _admin_token:
+                    _admin_token = _retry_tok
+                    if getattr(http, "headers", None) is not None:
+                        http.headers["Authorization"] = f"Bearer {_admin_token}"
+                    _reg_result = await _register_engine(http, supervisor_url, wid, generation_id)
+                else:
+                    raise RuntimeError(
+                        f"Engine registration unauthorized ({auth_err}); check CLONOTH_ADMIN_TOKEN or data/.admin_token"
+                    ) from auth_err
+            else:
+                raise RuntimeError(
+                    f"Engine registration unauthorized ({auth_err}); check CLONOTH_ADMIN_TOKEN"
+                ) from auth_err
 
         # Token should already be resolved from env or shared file above.
         # Register no longer returns admin_token to avoid API-based token leakage.

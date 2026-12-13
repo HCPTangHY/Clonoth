@@ -10,8 +10,6 @@ import asyncio
 import datetime
 import json
 import logging
-import os
-import signal
 import subprocess
 import time
 from typing import Any
@@ -28,41 +26,19 @@ from .messaging import _collect_attachments, _safe_restart
 logger = logging.getLogger("discord_bot")
 
 
-def _kill_port_holder(port: int) -> None:
-    """尝试杀掉占用指定端口的进程。
-
-    用于解决服务器重启后旧 bot 进程残留占端口的问题。
-    只杀 python3.11 进程，避免误杀其他服务。
-    """
+def _describe_port_holder(port: int) -> str:
+    """只读查询占用指定端口的进程信息，不强杀未知实例以避免多实例互杀循环。"""
     try:
         result = subprocess.run(
             ["ss", "-tlnp", f"sport = :{port}"],
             capture_output=True, text=True, timeout=5,
         )
         for line in result.stdout.splitlines():
-            if "python" not in line:
-                continue
-            # 格式: ... users:(("python3.11",pid=27930,fd=9))
-            for part in line.split(","):
-                if part.strip().startswith("pid="):
-                    pid = int(part.strip().split("=")[1])
-                    if pid == os.getpid():
-                        continue
-                    print(f"[bridge] 杀掉占用端口 {port} 的旧进程 pid={pid}")
-                    os.kill(pid, signal.SIGTERM)
-                    time.sleep(1)
-                    # 确认是否退出
-                    try:
-                        os.kill(pid, 0)
-                        print(f"[bridge] pid={pid} SIGTERM 未生效，发送 SIGKILL")
-                        os.kill(pid, signal.SIGKILL)
-                        time.sleep(0.5)
-                    except ProcessLookupError:
-                        pass  # 已退出
-                    return
-        print(f"[bridge] 未找到占用端口 {port} 的 python 进程")
-    except Exception as exc:
-        print(f"[bridge] 清理端口 {port} 占用失败: {exc}")
+            if "users:" in line:
+                return line.strip()
+    except Exception:
+        pass
+    return "unknown holder"
 
 
 class _SuperuserView(discord.ui.View):
@@ -299,14 +275,18 @@ async def _start_bridge(rt: Any) -> None:
         except OSError as exc:
             if exc.errno != 98:  # EADDRINUSE
                 raise
-            print(f"[bridge] 端口 {rt.bridge_port} 被占用 (attempt {attempt + 1}/3)，尝试清理旧进程...")
-            _kill_port_holder(rt.bridge_port)
-            await asyncio.sleep(2)
-            # 重建 site（旧 site 在 start 失败后不可复用）
-            site = web.TCPSite(runner, "127.0.0.1", rt.bridge_port)
+            if attempt < 2:
+                print(f"[bridge] 端口 {rt.bridge_port} 暂未释放 (attempt {attempt + 1}/3)，等待 2s 重试...")
+                await asyncio.sleep(2)
+                # 重建 site（旧 site 在 start 失败后不可复用）
+                site = web.TCPSite(runner, "127.0.0.1", rt.bridge_port)
 
-    # 3 次都失败，记录错误但不阻塞 SDK 初始化
-    print(f"[bridge] ⚠ 端口 {rt.bridge_port} 绑定失败，Bridge 未启动。SDK 其余部分继续初始化。")
+    # 3 次都失败：不强杀占用进程，避免 PM2 残留多实例互相杀进程导致重登死循环
+    holder = _describe_port_holder(rt.bridge_port)
+    print(
+        f"[bridge] ⚠ 端口 {rt.bridge_port} 仍被占用 ({holder})，Bridge 未启动。"
+        "请检查是否存在重复运行的 Discord Bot 实例（如 pm2 ls）。"
+    )
     await runner.cleanup()
 
 

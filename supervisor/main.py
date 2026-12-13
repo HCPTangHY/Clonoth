@@ -17,6 +17,7 @@ from pathlib import Path
 import uvicorn
 from dotenv import load_dotenv
 
+from .admin_api import init_admin_token
 from .api import create_app
 from .config_store import ConfigStore
 from .eventlog import EventLog
@@ -70,6 +71,42 @@ def _ensure_web_frontend(workspace_root: Path, log_func) -> None:
         return
 
     log_func("[web] 前端自动构建完成")
+
+
+def _ensure_default_data_configs(workspace_root: Path, data_dir: Path, log_func) -> None:
+    """Copy config.example.yaml into data/config.yaml on a fresh install when absent.
+
+    Note: data/policy.yaml is intentionally NOT copied from policy.example.yaml because
+    PolicyEngine.__init__ self-seeds the authoritative hardened _default_policy_dict().
+    """
+    data_dir.mkdir(parents=True, exist_ok=True)
+    src = workspace_root / "config.example.yaml"
+    dst = data_dir / "config.yaml"
+    if not dst.exists() and src.is_file():
+        try:
+            shutil.copyfile(src, dst)
+            log_func("[preflight] 已从 config.example.yaml 自动初始化 data/config.yaml")
+        except OSError as exc:
+            log_func(f"[preflight] 初始化 data/config.yaml 失败: {exc}")
+
+
+def _preflight_check_nodes(workspace_root: Path, log_func) -> None:
+    """Validate config/nodes/*.y*ml at startup so stale provider names surface immediately."""
+    from engine.node import load_node
+
+    nodes_dir = workspace_root / "config" / "nodes"
+    if not nodes_dir.is_dir():
+        return
+    seen: set[str] = set()
+    for path in sorted((*nodes_dir.glob("*.yaml"), *nodes_dir.glob("*.yml"))):
+        nid = path.stem.removesuffix(".local")
+        if not nid or nid in seen:
+            continue
+        seen.add(nid)
+        try:
+            load_node(workspace_root, nid)
+        except Exception as exc:
+            log_func(f"[preflight] ERROR 节点配置无效 ({path.relative_to(workspace_root)}): {exc}")
 
 
 def main() -> None:
@@ -167,12 +204,17 @@ def main() -> None:
 
     events_path = data_dir / "events.jsonl"
     config_path = data_dir / "config.yaml"
+    _ensure_default_data_configs(workspace_root, data_dir, _log)
+    # Persist/reuse admin token BEFORE spawning engine workers so workers never
+    # race against create_app() writing data/.admin_token.
+    admin_token = init_admin_token(data_dir)
 
     run_id = os.urandom(16).hex()
 
     eventlog = EventLog(events_path, run_id=run_id)
     policy = PolicyEngine(workspace_root=workspace_root)
     state = SupervisorState(workspace_root=workspace_root, eventlog=eventlog, policy=policy)
+    _preflight_check_nodes(workspace_root, _log)
 
     config_store = ConfigStore(path=config_path)
     state.write_boot_event()
@@ -221,6 +263,7 @@ def main() -> None:
             workspace_root=workspace_root,
             log_dir=data_dir / "logs",
             log_func=_log,
+            admin_token=admin_token,
         )
         if not args.no_kernel:
             process_manager.start_engine()

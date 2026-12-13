@@ -144,7 +144,13 @@ CLONOTH_PORT=8765
 
 启动后访问 `http://localhost:8765/web/` 进入 Web 界面。
 
-生产环境建议使用 systemd、PM2 等进程管理器。如果使用 PM2，可参考根目录中的 `ecosystem.config.js`。
+生产环境建议使用 systemd、PM2 等进程管理器。如果使用 PM2，根目录的 `ecosystem.config.js` 会自动选用 `.venv/bin/python`，并在 `.env` 配置了 `DISCORD_TOKEN` 时自动纳入 `clonoth-discord`。首次启动或修改环境变量后请执行：
+
+```bash
+pm2 startOrReload ecosystem.config.js --update-env && pm2 save
+```
+
+（注意：`pm2 restart xxx --update-env` 只刷新当前 shell 环境变量，不会重新读取 `ecosystem.config.js` 内的 `env` 块；统一使用 `startOrReload` 可避免配置不生效或手敲 `pm2 start` 产生重名/多实例冲突。）
 
 ### 6. 一步部署（快捷命令）
 
@@ -156,11 +162,8 @@ python3.11 -m venv .venv && \
 python -m pip install -U pip && \
 python -m pip install -r requirements.txt && \
 cp .env.example .env && \
-mkdir -p data && \
-( test -f data/config.yaml || cp config.example.yaml data/config.yaml ) && \
-( test -f data/policy.yaml || cp policy.example.yaml data/policy.yaml ) && \
 ( cd adapters/web/frontend && npm ci && npm run build ) && \
-echo "编辑 .env 填入 API Key，然后运行 python main.py"
+echo "编辑 .env 填入 API Key，然后运行 .venv/bin/python main.py（或 pm2 startOrReload ecosystem.config.js --update-env && pm2 save）"
 ```
 
 ### 7. 运行测试

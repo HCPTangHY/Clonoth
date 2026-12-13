@@ -239,7 +239,7 @@ async def _initialize_sdk(rt: DiscordRuntime) -> None:
     await _resolve_workspace(rt)
     await _resolve_key_roles(rt)
 
-    # 读取 Supervisor admin token 用于鉴权受保护的端点（!model 等）
+    # 读取 Supervisor admin token（优先从已解析的有效工作区读取，缺失时回退环境变量）
     _token_path = rt.workspace / "data" / ".admin_token"
     admin_token = ""
     try:
@@ -248,6 +248,8 @@ async def _initialize_sdk(rt: DiscordRuntime) -> None:
             print(f"[bot] admin_token loaded from {_token_path}")
     except Exception as exc:
         print(f"[bot] 读取 admin_token 失败: {exc}")
+    if not admin_token:
+        admin_token = os.environ.get("CLONOTH_ADMIN_TOKEN", "").strip()
     rt.clonoth_client.set_admin_token(admin_token, str(_token_path))
 
     print(f"[bot] CLONOTH_WORKSPACE = {rt.workspace}")
