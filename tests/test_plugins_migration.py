@@ -337,6 +337,8 @@ class ApplyUpdateTests(unittest.TestCase):
     def test_revision_conflict_and_session_mismatch(self) -> None:
         expect(self, 409, apply_update, todo_list(revision=3), patch(), ACTOR)
         expect(self, 409, apply_update, todo_list(), patch(session_id="other"), ACTOR)
+        stateless = apply_update(todo_list(revision=3), {"items": [{"title": "stateless"}]}, ACTOR)
+        self.assertEqual((stateless["revision"], stateless["items"][0]["title"]), (4, "stateless"))
 
     def test_failed_batch_leaves_input_untouched(self) -> None:
         current = todo_list([item()], revision=2)

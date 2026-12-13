@@ -141,18 +141,17 @@ def test_migration_write_failure_preserves_legacy(tmp_path):
     assert not list(todo._path(tmp_path, "main").parent.glob(".todos-*"))
 
 
-@pytest.mark.parametrize("missing", [True, False])
-def test_expected_session_id_required_even_for_revision_zero(tmp_path, missing):
+def test_optional_cas_accepts_stateless_updates_and_rejects_mismatches(tmp_path):
     st = state(tmp_path)
-    change = update("main")
-    if missing:
-        change.pop("expected_session_id")
-    else:
-        change["expected_session_id"] = "child"
-    with pytest.raises(HTTPException) as caught:
-        todo.operate(st, "main", change)
-    assert caught.value.status_code == (422 if missing else 409)
+    with pytest.raises(HTTPException) as blank:
+        todo.operate(st, "main", {"expected_session_id": "", "items": [{"title": "A"}]})
+    assert blank.value.status_code == 422
+    with pytest.raises(HTTPException) as wrong_sid:
+        todo.operate(st, "main", update("child"))
+    assert wrong_sid.value.status_code == 409
     assert not todo._path(tmp_path, "main").exists()
+    created = todo.operate(st, "main", {"items": [{"title": "A"}]})
+    assert created["revision"] == 1 and [i["title"] for i in created["items"]] == ["A"]
 
 
 def test_entry_branches_share_but_ordinary_children_do_not(tmp_path):

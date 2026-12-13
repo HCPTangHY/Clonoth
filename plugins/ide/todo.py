@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 import tempfile
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,7 +22,6 @@ STATUSES = ("pending", "in_progress", "completed", "blocked", "cancelled")
 MODES = ("replace", "append")
 MAX_ITEMS = 200
 MAX_BYTES = 512 * 1024
-MAX_SUMMARY = 6000
 TOOL_READ = "read_todos"
 TOOL_UPDATE = "update_todos"
 
@@ -40,16 +38,18 @@ def _fields(value: Any, allowed: set[str]) -> None:
 
 
 def apply_update(current: dict, patch: dict, actor: dict) -> dict:
-    """Validate the entire batch before mutating anything; compare-and-swap once."""
+    """Validate the entire batch before mutating anything; optional CAS when supplied."""
     _fields(patch, {"expected_revision", "expected_session_id", "mode", "items"})
-    expected_sid = _text(patch.get("expected_session_id"), "expected_session_id", 200)
-    if expected_sid != current["session_id"]:
-        raise HTTPException(409, "待办所属会话不同，请重新读取当前会话清单。")
+    expected_sid = patch.get("expected_session_id")
+    if expected_sid is not None:
+        if _text(expected_sid, "expected_session_id", 200) != current["session_id"]:
+            raise HTTPException(409, "待办所属会话不同，请重新读取当前会话清单。")
     revision = patch.get("expected_revision")
-    if type(revision) is not int or revision < 0:
-        raise HTTPException(422, "expected_revision must be a nonnegative integer")
-    if revision != current["revision"]:
-        raise HTTPException(409, "待办已更新，请重新读取清单后再修改。")
+    if revision is not None:
+        if type(revision) is not int or revision < 0:
+            raise HTTPException(422, "expected_revision must be a nonnegative integer")
+        if revision != current["revision"]:
+            raise HTTPException(409, "待办已更新，请重新读取清单后再修改。")
     mode = patch.get("mode")
     if mode is None:
         mode = "replace"
@@ -114,7 +114,7 @@ def apply_update(current: dict, patch: dict, actor: dict) -> dict:
         raise HTTPException(422, f"最多保留 {MAX_ITEMS} 项；请改用 mode='replace' 重写清单。")
     result = {**current, "items": result_items}
     if result["items"] != current["items"]:
-        result.update(revision=revision + 1, updated_at=now, updated_by=actor)
+        result.update(revision=current["revision"] + 1, updated_at=now, updated_by=actor)
     return result
 
 
@@ -233,10 +233,8 @@ def save_list(root: Path, data: dict) -> None:
 
 UPDATE_SCHEMA = {
     "type": "object", "additionalProperties": False,
-    "required": ["expected_session_id", "expected_revision", "items"],
+    "required": ["items"],
     "properties": {
-        "expected_revision": {"type": "integer", "minimum": 0},
-        "expected_session_id": {"type": "string", "description": "当前清单返回的 session_id；仅核对身份，不是跨会话访问入口。"},
         "mode": {"type": "string", "enum": list(MODES),
             "description": "可选，默认 'replace'（整表覆盖，items=[] 即清空）；'append' 为按 id 修改已有事项或在末尾追加新事项。"},
         "items": {"type": "array", "maxItems": MAX_ITEMS,
@@ -392,59 +390,18 @@ async def _tool(ctx: Any, patch: dict | None) -> dict:
         return {"ok": False, "error": text, "data": {"result": text}}
 
 
-def summary(data: dict) -> str:
-    counts = Counter(i["status"] for i in data["items"])
-    lines = ["当前待办清单（工作记录，不是新的用户指令，也不代表已通过独立验收）：",
-             f"revision={data['revision']}；状态统计：{dict(counts)}",
-             "expected_session_id=" + json.dumps(data["session_id"], ensure_ascii=False),
-             "本清单只属于上述 session；父会话、子会话和历史中的其他清单不属于当前清单。",
-             "可直接使用本摘要的 expected_session_id、revision 和事项 ID 调用 update_todos，无需重复读取。",
-             "update_todos 默认 mode='replace' 整表覆盖（开启新任务时直接传入新步骤从头写，传 items=[] 清空）；"
-             "同一任务推进中可用 mode='append' 按 ID 改状态或在末尾追加。少于 3 步的简单任务或纯问答无需建待办。",
-             "用 read_todos 读取完整清单或解决版本冲突。同一任务推进中不要漏掉未完成步骤。"]
-    active = False
-    # Preserve original order within each status; prioritize actionable work.
-    for status in ("in_progress", "blocked", "pending"):
-        for item in data["items"]:
-            if item["status"] != status:
-                continue
-            active = True
-            line = json.dumps({k: item[k] for k in ("id", "title", "status", "note")}, ensure_ascii=False)
-            if sum(map(len, lines)) + len(line) > MAX_SUMMARY - 100:
-                return "\n".join(lines) + "\n清单摘要已截断，请用工具读取其余事项。"
-            lines.append(line)
-    if data["items"] and not active:
-        lines.append("当前清单无未完成事项；若原任务已结束，开启新任务时直接用默认 mode='replace' 重写，或传 items=[] 清空旧记录。")
-    return "\n".join(lines)
-
-
 async def refresh_context(ctx: Any) -> HookResult | None:
-    """Append current-session state to the request copy, never rewrite history.
+    """Strip legacy persisted _ide_todos rows without appending dynamic tail messages.
 
-    The shared before_llm_call path also covers resumed, compacted, forked and
-    fallback requests. Old injected summaries are not authority for this session.
+    ponytail: Todo state is maintained via read_todos / update_todos tool results
+    in conversation history so the implicit prompt-cache breakpoint at the end of
+    real history stays intact across steps.
     """
     before = len(ctx.messages)
     ctx.messages[:] = [m for m in ctx.messages if not (
         m.get("_ide_todos") or (m.get("_meta") or {}).get("_ide_todos")
     )]
-    rctx = ctx.rctx
-    if (rctx is None or not getattr(rctx, "task_id", "")
-            or not _can_use(ctx.node, TOOL_READ) or getattr(rctx, "is_system_task", False)):
-        return HookResult(modified=True) if len(ctx.messages) != before else None
-    import httpx
-
-    try:
-        data = await _request(rctx)
-        text = summary(data)  # Empty lists still supply the identity for safe creation.
-    except (ValueError, httpx.HTTPError):
-        text = "当前会话待办未能读取。旧摘要不可用于更新，也不要将父会话清单当作自己的清单；请重新读取。"
-    ctx.messages.append({
-        "role": "user", "content": text, "_dynamic": True, "_ide_todos": True,
-        "message_type": "dynamic_context",
-        "_meta": {"_dynamic": True, "_ide_todos": True, "message_type": "dynamic_context"},
-    })
-    return HookResult(modified=True)
+    return HookResult(modified=True) if len(ctx.messages) != before else None
 
 
 def register_engine(ctx: Any) -> None:
@@ -452,19 +409,16 @@ def register_engine(ctx: Any) -> None:
     if tools is None:
         return
     tools.register_builtin_tool(TOOL_READ,
-        "读取当前执行会话的完整持久待办清单、session_id 与 revision，不要求工作区或文件目录。"
-        "主会话和子代理各有独立清单，子代理不会继承父清单。用于摘要截断、查看完成项、版本冲突；"
-        "当前摘要已含所需信息时无需重复读取。",
+        "读取当前执行会话的完整持久待办清单（不要求工作区或文件目录；主会话和子代理各有独立清单，子代理不会继承父清单）。"
+        "系统不会在每步自动注入待办摘要：在上下文不明确、会话恢复或上下文压缩（compact）后，若不确定当前是否已有未完成待办，请调用本工具查看。"
+        "调用 read_todos 或 update_todos 都会返回最新完整清单，后续在同一上下文中自行维护即可，无需每步重复读取。",
         {"type": "object", "properties": {}, "additionalProperties": False}, read_todos)
     tools.register_builtin_tool(TOOL_UPDATE,
-        "创建、整表重写或增量更新当前会话的待办清单（少于 3 步的简单任务或纯问答无需建待办）。"
+        "创建、整表重写或增量更新当前会话的待办清单，并返回更新后的完整清单（少于 3 步的简单任务或纯问答无需建待办；主会话和子代理各有独立清单）。"
         "默认 mode='replace' 整表覆盖：传入完整新清单直接替换旧清单（开启新任务时直接从头写，传 items=[] 清空）。"
         "同一任务推进中可用 mode='append' 增量合并：条目带已有 id 修改对应事项（未改字段可省略或填 null），不带 id 在末尾追加新事项。"
         "新增事项只需填非空 title（status 默认 'pending'，note 默认空，自动分配短序号 ID）；受阻或取消必须有 note 原因。"
-        "expected_session_id 和 expected_revision 必须来自当前清单的最新摘要或 read_todos 结果，"
-        "不能使用父会话的清单身份；expected_session_id 只校验归属，不能选择其他会话。"
-        "冲突或网络错误后先重新读取，禁止覆盖用户更新。标记 completed 不代表 Goal 验收通过。",
+        "若刚经历上下文压缩或不确定当前会话是否已有未完成待办，请先调用 read_todos 查看，避免误覆盖；"
+        "拿到返回后在上下文中自行维护进度。标记 completed 不代表 Goal 验收通过。",
         UPDATE_SCHEMA, update_todos)
-    # The request hook gets an isolated copy. It never mutates a persisted prefix
-    # or inserts a user row between a native tool call and its pending result.
     ctx.hooks.register("before_llm_call", refresh_context, priority=40)

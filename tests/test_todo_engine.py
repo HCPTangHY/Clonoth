@@ -7,6 +7,7 @@ Todo routes, tool authorization, JSONL, request hooks and payloads are real.
 from __future__ import annotations
 
 import io
+import json
 from copy import deepcopy
 from pathlib import Path
 import sys
@@ -31,11 +32,11 @@ from engine.inference import llm_call
 from engine.inference.pseudo_tools import build_node_tool_specs
 from engine.node import Node, ToolAccess
 from engine.runner import _message_to_history_dict
-from providers import AnthropicProvider, GeminiAIStudioProvider, OpenAIProvider
+from providers import AnthropicProvider, GeminiAIStudioProvider, OpenAIProvider, OpenAIResponsesProvider
 from providers.base import ProviderResponse
 from providers.tool_format import repair_tool_result_pairing_with_stats
 from toolbox.registry import ToolRegistry
-from test_plugins_migration import State, patch as todo_patch
+from test_plugins_migration import State
 from test_provider_history_contract import RecordingProvider, loop_state
 
 TOOLS = {"read_todos", "update_todos"}
@@ -133,72 +134,60 @@ def persist(case, sid, rows):
     return [_message_to_history_dict(row) for row in case.store.load(sid)]
 
 
-def current_summary(messages, sid, revision):
-    rows = [m for m in messages if m.get("_ide_todos")]
-    assert rows == [messages[-1]]
-    row = rows[0]
-    assert f'expected_session_id="{sid}"' in row["content"]
-    assert f"revision={revision}；" in row["content"]
-    assert "不是新的用户指令" in row["content"]
-    assert "不代表已通过独立验收" in row["content"]
-    assert "workspace_path" not in row["content"]
-    assert row["message_type"] == "dynamic_context"
-    return row["content"]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("task_id,sid", [
     ("main-task", "main"), ("branch-task", "main"),
     ("child-task", "child"), ("worker-task", "worker"),
 ])
-async def test_registered_tools_reach_asgi_and_request_summary_without_workspace(case, task_id, sid):
+async def test_registered_tools_manage_session_todos_without_dynamic_tail_injection(case, task_id, sid):
     ctx = case.rctx(task_id)
+    history = [{"role": "user", "content": "work on my task"}]
+    # Preparing LLM requests never fetches todos or appends a dynamic tail row.
+    assert await prepare(case, history, ctx) == history
+    assert case.requests == []
+
     empty = await execute(case, ctx, "read_todos", {})
     assert empty["ok"]
     data = empty["data"]["todos"]
+    assert json.loads(empty["data"]["result"]) == data
     assert (data["schema_version"], data["session_id"], data["revision"], data["items"]) == (2, sid, 0, [])
     assert "workspace" not in data
-    history = [{"role": "user", "content": "work on my task"}]
-    current_summary(await prepare(case, history, ctx), sid, 0)
-    updated = await execute(case, ctx, "update_todos", todo_patch(
-        sid, items=[{"title": "local work"}, {"title": "second step", "status": "in_progress"}],
-    ))
+
+    # Stateless update_todos creates and returns the full list without expected_session_id / expected_revision.
+    updated = await execute(case, ctx, "update_todos", {
+        "items": [{"title": "local work"}, {"title": "second step", "status": "in_progress"}],
+    })
     assert updated["ok"]
+    assert json.loads(updated["data"]["result"]) == updated["data"]["todos"]
     assert updated["data"]["todos"]["revision"] == 1
     assert [(i["id"], i["status"]) for i in updated["data"]["todos"]["items"]] == [("1", "pending"), ("2", "in_progress")]
     panel = await case.http.get("/v1/plugins/ide/todos", params={"session_id": sid})
     assert panel.status_code == 200
     assert panel.json() == updated["data"]["todos"]
-    assert "local work" in current_summary(await prepare(case, history, ctx), sid, 1)
-    stale = await execute(case, ctx, "update_todos", todo_patch(
-        sid, items=[{"title": "stale duplicate"}],
-    ))
-    assert not stale["ok"] and "409" in stale["error"]
-    assert case.todo.read_list(case.root, sid) == panel.json()
-    # Incremental append updates status by short ID and appends a new item.
-    appended = await execute(case, ctx, "update_todos", todo_patch(
-        sid, expected_revision=1, mode="append",
-        items=[{"id": "1", "status": "completed"}, {"id": "2", "status": "completed"}, {"title": "third step"}],
-    ))
+
+    before_reqs = len(case.requests)
+    assert await prepare(case, history, ctx) == history
+    assert len(case.requests) == before_reqs
+
+    # Incremental append updates status by short ID and appends a new item without CAS parameters.
+    appended = await execute(case, ctx, "update_todos", {
+        "mode": "append",
+        "items": [{"id": "1", "status": "completed"}, {"id": "2", "status": "completed"}, {"title": "third step"}],
+    })
     assert appended["ok"]
     assert [(i["id"], i["status"]) for i in appended["data"]["todos"]["items"]] == [
         ("1", "completed"), ("2", "completed"), ("3", "pending"),
     ]
-    # Finishing all items injects the reset/clear hint, and default replace overwrites cleanly from scratch.
-    all_done = await execute(case, ctx, "update_todos", todo_patch(
-        sid, expected_revision=2, mode="append", items=[{"id": "3", "status": "completed"}],
-    ))
-    assert all_done["ok"]
-    done_summary = current_summary(await prepare(case, history, ctx), sid, 3)
-    assert "当前清单无未完成事项" in done_summary
-    replaced = await execute(case, ctx, "update_todos", todo_patch(
-        sid, expected_revision=3, items=[{"title": "brand new plan"}],
-    ))
+    all_done = await execute(case, ctx, "update_todos", {
+        "mode": "append", "items": [{"id": "3", "status": "completed"}],
+    })
+    assert all_done["ok"] and all_done["data"]["todos"]["revision"] == 3
+    replaced = await execute(case, ctx, "update_todos", {
+        "items": [{"title": "brand new plan"}],
+    })
     assert replaced["ok"]
     assert [(i["id"], i["title"]) for i in replaced["data"]["todos"]["items"]] == [("1", "brand new plan")]
-    cleared = await execute(case, ctx, "update_todos", todo_patch(
-        sid, expected_revision=4, items=[],
-    ))
+    cleared = await execute(case, ctx, "update_todos", {"items": []})
     assert cleared["ok"] and cleared["data"]["todos"]["items"] == []
     for other in {"main", "child", "worker"} - {sid}:
         response = await case.http.get("/v1/plugins/ide/todos", params={"session_id": other})
@@ -208,30 +197,42 @@ async def test_registered_tools_reach_asgi_and_request_summary_without_workspace
 
 
 @pytest.mark.asyncio
-async def test_fork_discards_parent_summary_but_cannot_use_parent_identity_even_at_revision_zero(case):
-    parent = await prepare(case, [{"role": "user", "content": "parent instruction"}])
-    inherited = deepcopy(parent)
+async def test_fork_preserves_cache_warm_prefix_and_isolates_child_todos(case):
+    main_ctx = case.rctx("main-task")
+    main_plan = await execute(case, main_ctx, "update_todos", {"items": [{"title": "parent step"}]})
+    assert main_plan["ok"]
+    parent_history = [
+        {"role": "user", "content": "parent instruction"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "update_todos", "arguments": {"items": [{"title": "parent step"}]}}]},
+        {"role": "tool", "tool_call_id": "c1", "name": "update_todos", "content": main_plan["data"]["result"]},
+    ]
+    parent_prepared = await prepare(case, parent_history, main_ctx)
+    inherited = deepcopy(parent_prepared)
     ctx = case.rctx("child-task")
     request = await prepare(case, inherited, ctx)
-    current_summary(request, "child", 0)
-    assert 'expected_session_id="main"' not in str(request)
-    assert inherited == parent  # Cache-warm parent's frozen prefix is never mutated.
-    rejected = await execute(case, ctx, "update_todos", todo_patch(
-        "main", items=[{"title": "must not copy parent plan"}],
-    ))
+    # Cache-warm fork: child's prepared history matches parent's exact prefix with no tail mutation.
+    assert request == parent_prepared
+    assert inherited == parent_prepared
+
+    child_read = await execute(case, ctx, "read_todos", {})
+    assert child_read["ok"] and child_read["data"]["todos"]["session_id"] == "child"
+    assert child_read["data"]["todos"]["items"] == []
+
+    # Even if an explicit parent session_id is supplied, it is rejected; stateless writes go to child.
+    rejected = await execute(case, ctx, "update_todos", {
+        "expected_session_id": "main", "items": [{"title": "must not copy parent plan"}],
+    })
     assert not rejected["ok"] and "409" in rejected["error"]
-    for sid in ("main", "child"):
-        assert case.todo.read_list(case.root, sid)["items"] == []
-    accepted = await execute(case, ctx, "update_todos", todo_patch(
-        "child", items=[{"title": "child-only work"}],
-    ))
-    assert accepted["ok"]
-    assert "child-only work" in current_summary(await prepare(case, inherited, ctx), "child", 1)
-    assert case.todo.read_list(case.root, "main")["revision"] == 0
+    accepted = await execute(case, ctx, "update_todos", {
+        "items": [{"title": "child-only work"}],
+    })
+    assert accepted["ok"] and accepted["data"]["todos"]["session_id"] == "child"
+    assert [i["title"] for i in case.todo.read_list(case.root, "main")["items"]] == ["parent step"]
+    assert [i["title"] for i in case.todo.read_list(case.root, "child")["items"]] == ["child-only work"]
 
 
 @pytest.mark.asyncio
-async def test_revision_refresh_reload_and_compaction_leave_original_history_and_jsonl_unchanged(case):
+async def test_legacy_todo_rows_are_stripped_and_compaction_reads_on_demand(case):
     history = persist(case, "main", [
         Message(id="user", role="user", content="continue", message_type="user_input"),
         Message(id="legacy", role="user", content="OLD_TODO_SENTINEL",
@@ -242,28 +243,29 @@ async def test_revision_refresh_reload_and_compaction_leave_original_history_and
     path = case.root / "conversations/main.jsonl"
     disk = path.read_bytes()
     first = await prepare(case, history)
-    current_summary(first, "main", 0)
+    assert [m["role"] for m in first] == ["user", "assistant"]
     assert "OLD_TODO_SENTINEL" not in str(first)
-    update = await execute(case, case.rctx(), "update_todos", todo_patch(
-        "main", items=[{"title": "new plan"}],
-    ))
+    assert case.requests == []
+
+    update = await execute(case, case.rctx(), "update_todos", {
+        "items": [{"title": "new plan", "status": "in_progress"}],
+    })
     assert update["ok"]
     second = await prepare(case, history)
-    assert first[:-1] == second[:-1]  # Stable request prefix; only tail is refreshed.
-    assert "new plan" in current_summary(second, "main", 1)
+    assert second == first  # Updating todos never mutates or appends to prepared history.
     assert history == original and path.read_bytes() == disk
 
-    # Resume from an independently opened JSONL store, not retained in-memory rows.
-    restored = [_message_to_history_dict(row) for row in ConversationStore(path.parent).load("main")]
-    assert await prepare(case, restored) == second
-    assert path.read_bytes() == disk
-    # Simulate the compactor's normal replacement, then exercise shared request assembly.
+    # Simulate compaction replacing history, then reading full todos back on demand via read_todos.
     case.store.replace_all("main", [Message(id="compact", role="user", content="compressed work", message_type="summary")])
     compacted_disk = path.read_bytes()
     compacted = [_message_to_history_dict(row) for row in case.store.load("main")]
     request = await prepare(case, compacted)
-    current_summary(request, "main", 1)
-    assert request[0] == compacted[0] and len(compacted) == 1
+    assert request == compacted and len(request) == 1
+    reread = await execute(case, case.rctx(), "read_todos", {})
+    assert reread["ok"]
+    assert [(i["id"], i["title"], i["status"]) for i in reread["data"]["todos"]["items"]] == [
+        ("1", "new plan", "in_progress"),
+    ]
     assert path.read_bytes() == compacted_disk
 
 
@@ -275,7 +277,7 @@ async def test_revision_refresh_reload_and_compaction_leave_original_history_and
     (ToolAccess(mode="allowlist", allow=sorted(TOOLS), deny=["read_todos"]), False),
     (ToolAccess(mode="all"), True),
 ])
-async def test_no_summary_read_when_node_is_not_allowed_or_task_is_system(case, access, system):
+async def test_tool_access_and_system_task_restrictions_remain_enforced(case, access, system):
     case.node.tool_access = access
     ctx = case.rctx()
     ctx.is_system_task = system
@@ -298,25 +300,37 @@ async def test_no_summary_read_when_node_is_not_allowed_or_task_is_system(case, 
 
 
 @pytest.mark.asyncio
-async def test_failed_summary_read_is_not_empty_or_stale_and_recovers(case):
-    ctx = case.rctx()
-    history = [{"role": "user", "content": "instruction"}]
-    previous = await prepare(case, history, ctx)
-    frozen = deepcopy(previous)
-    case.state.tasks[ctx.task_id].status = "pending"
-    failed = await prepare(case, previous, ctx)
-    assert len(failed) == 2
-    assert "未能读取" in failed[-1]["content"]
-    assert "revision=" not in failed[-1]["content"]
-    assert "expected_session_id=" not in failed[-1]["content"]
-    assert previous == frozen
-    assert len(case.requests) == 2  # One read per request, no implicit retries.
-    case.state.tasks[ctx.task_id].status = "running"
-    current_summary(await prepare(case, failed, ctx), "main", 0)
+async def test_multi_step_responses_prefix_and_implicit_breakpoint_stay_intact(case):
+    step1_history = [
+        {"role": "user", "content": "inspect repo"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "call-1", "name": "read_file", "arguments": {"path": "a.py"}}],
+         "_meta": {"tool_mode": "native"}},
+        {"role": "tool", "tool_call_id": "call-1", "name": "read_file", "content": "print(1)"},
+    ]
+    step2_history = step1_history + [
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "call-2", "name": "read_file", "arguments": {"path": "b.py"}}],
+         "_meta": {"tool_mode": "native"}},
+        {"role": "tool", "tool_call_id": "call-2", "name": "read_file", "content": "print(2)"},
+    ]
+    p1 = await prepare(case, step1_history)
+    await execute(case, case.rctx(), "update_todos", {"items": [{"title": "step 1", "status": "completed"}]})
+    p2 = await prepare(case, step2_history)
+    assert case.requests == [("PATCH", "/v1/plugins/ide/todos/task/main-task")]
+
+    responses_provider = OpenAIResponsesProvider(
+        http=object(), api_key="offline", base_url="https://offline.test", model="gpt-6.3-astra",
+    )
+    payload1 = responses_provider.build_payload(p1, tool_mode="native")
+    payload2 = responses_provider.build_payload(p2, tool_mode="native")
+    # Every item in step 1's input stays an exact prefix of step 2's input, and the
+    # final item is the real function_call_output (preserving implicit cache breakpoint).
+    assert payload1["input"][-1]["type"] == "function_call_output"
+    assert payload2["input"][-1]["type"] == "function_call_output"
+    assert payload2["input"][:len(payload1["input"])] == payload1["input"]
 
 
 @pytest.mark.asyncio
-async def test_primary_and_fallback_share_request_hook_without_mutating_loop_messages(case):
+async def test_primary_and_fallback_share_identical_request_without_mutating_loop_messages(case):
     history = persist(case, "main", [Message(id="user", role="user", content="continue")])
     before = deepcopy(history)
     disk = (case.root / "conversations/main.jsonl").read_bytes()
@@ -330,22 +344,19 @@ async def test_primary_and_fallback_share_request_hook_without_mutating_loop_mes
     ls.rctx, ls.node = ctx, case.node
     response = await llm_call._call_llm_with_retry(ls, 0)
     assert not response.ok
-    current_summary(primary.calls[0][0], "main", 0)
-    updated = await execute(case, ctx, "update_todos", todo_patch(
-        "main", items=[{"title": "updated before fallback"}],
-    ))
+    updated = await execute(case, ctx, "update_todos", {
+        "items": [{"title": "updated before fallback"}],
+    })
     assert updated["ok"]
-    # This is the shared entry used by fallback_provider's replacement call.
     response = await llm_call.call_provider_once(ls, 0, fallback)
     assert response.ok
-    assert "updated before fallback" in current_summary(fallback.calls[0][0], "main", 1)
-    assert primary.calls[0][0][:-1] == fallback.calls[0][0][:-1]
+    assert primary.calls[0][0] == fallback.calls[0][0] == history
     assert ls.provider is primary and history == before
     assert (case.root / "conversations/main.jsonl").read_bytes() == disk
 
 
 @pytest.mark.asyncio
-async def test_native_parallel_results_and_image_stay_before_summary_in_real_payloads(case):
+async def test_native_parallel_results_and_image_stay_at_real_tail_in_real_payloads(case):
     image = case.root / "data/attachments/pixel.png"
     image.parent.mkdir(parents=True)
     with io.BytesIO() as encoded:
@@ -366,10 +377,9 @@ async def test_native_parallel_results_and_image_stay_before_summary_in_real_pay
     path = case.root / "conversations/main.jsonl"
     disk = path.read_bytes()
     prepared = await prepare(case, history)
-    assert [m["role"] for m in prepared] == ["user", "assistant", "tool", "tool", "user", "user"]
+    assert [m["role"] for m in prepared] == ["user", "assistant", "tool", "tool", "user"]
     assert [m["tool_call_id"] for m in prepared if m["role"] == "tool"] == ["call-0", "call-1"]
-    assert prepared[-2]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
-    current_summary(prepared, "main", 0)
+    assert prepared[-1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
     _, stats = repair_tool_result_pairing_with_stats(prepared, native_results=True)
     assert not any(stats.values())
     for cls in (OpenAIProvider, AnthropicProvider, GeminiAIStudioProvider):
@@ -379,16 +389,14 @@ async def test_native_parallel_results_and_image_stay_before_summary_in_real_pay
         if cls is OpenAIProvider:
             rows = payload["messages"]
             assert [m["tool_call_id"] for m in rows if m["role"] == "tool"] == ["call-0", "call-1"]
-            assert rows[-2]["content"][1]["type"] == "image_url"
-            assert "expected_session_id" in str(rows[-1]["content"])
+            assert rows[-1]["content"][1]["type"] == "image_url"
         else:
             rows = payload["messages"] if cls is AnthropicProvider else payload["contents"]
             parts = [p for row in rows for p in row["content" if cls is AnthropicProvider else "parts"]]
             result_positions = [i for i, p in enumerate(parts) if p.get("type") == "tool_result" or "functionResponse" in p]
             image_positions = [i for i, p in enumerate(parts) if p.get("type") == "image" or "inlineData" in p]
-            summary_positions = [i for i, p in enumerate(parts) if "expected_session_id" in p.get("text", "")]
-            assert len(result_positions) == 2 and len(image_positions) == 1 and len(summary_positions) == 1
-            assert max(result_positions) < image_positions[0] < summary_positions[0]
+            assert len(result_positions) == 2 and len(image_positions) == 1
+            assert max(result_positions) < image_positions[0]
     assert history == original and path.read_bytes() == disk
 
 
@@ -400,8 +408,8 @@ async def test_model_tool_specs_and_loader_unload_reload_are_reversible(case, ac
     by_name = {spec["function"]["name"]: spec["function"] for spec in specs}
     assert TOOLS <= allowed and TOOLS <= by_name.keys()
     schema = by_name["update_todos"]["parameters"]
-    assert set(schema["required"]) == {"expected_session_id", "expected_revision", "items"}
-    assert set(schema["properties"]) == {"expected_session_id", "expected_revision", "mode", "items"}
+    assert set(schema["required"]) == {"items"}
+    assert set(schema["properties"]) == {"mode", "items"}
     assert "required" not in schema["properties"]["items"]["items"]
     assert "workspace_path" not in schema["properties"]
     for cls in (OpenAIProvider, AnthropicProvider, GeminiAIStudioProvider):
@@ -414,20 +422,20 @@ async def test_model_tool_specs_and_loader_unload_reload_are_reversible(case, ac
     assert "before_step" not in case.hooks.list_hooks()
     assert len(case.hooks.list_hooks()["before_llm_call"]) == 4
     history = [{"role": "user", "content": "instruction"}]
-    current_summary(await prepare(case, history), "main", 0)
+    assert await prepare(case, history) == history
+    assert not case.requests
     case.registry.reload()
     assert all(case.registry.get_spec(name) for name in TOOLS)
     case.hooks.unload_plugin("ide")
     assert not case.hooks.list_hooks() and not case.hooks.list_plugins()
     case.registry.reload()
     assert all(case.registry.get_spec(name) is None for name in TOOLS)
-    count = len(case.requests)
     assert await prepare(case, history) == history
-    assert len(case.requests) == count
+    assert not case.requests
     # Reload the actual package, not just register_engine directly.
     old_module = sys.modules[plugin_module_key("ide")]
     load_single_plugin(case.hooks, ROOT / "plugins", "ide", context=case.context, process="engine")
     assert sys.modules[plugin_module_key("ide")] is not old_module
     assert set(case.hooks.list_hooks()["before_llm_call"]) == {"_expand_file_mentions", "refresh_goal_context", "review_cache_blocks", "refresh_context"}
     assert all(case.registry.get_spec(name) for name in TOOLS)
-    current_summary(await prepare(case, history), "main", 0)
+    assert await prepare(case, history) == history
