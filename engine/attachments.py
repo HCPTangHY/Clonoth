@@ -7,10 +7,12 @@ Before sending to the LLM provider, file:// refs are resolved to base64 data URL
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import io
 import logging
 import mimetypes
 import re
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -38,11 +40,21 @@ _ALLOWED_PIL_DECODERS = ("PNG", "JPEG", "GIF", "WEBP", "BMP")
 # Bound source reads as well as the compressed image sent to the provider.
 _MAX_SOURCE_IMAGE_BYTES = 25 * 1024 * 1024
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 40_000_000
+_MAX_ATTACHMENT_COPY_BYTES = 50 * 1024 * 1024
 _TEXT_FILE_MAX_BYTES = 100 * 1024
 
-# LLM 图片压缩参数
+# LLM 图片压缩参数与进程内有界 LRU 缓存
 _MAX_LONG_EDGE = 1024
 _JPEG_QUALITY = 85
+_LLM_IMAGE_CACHE_MAX_ENTRIES = 32
+_LLM_IMAGE_CACHE_MAX_BYTES = 24 * 1024 * 1024
+_LLM_IMAGE_CACHE_LOCK = threading.Lock()
+_LLM_IMAGE_CACHE: "OrderedDict[tuple[Any, ...], str]" = OrderedDict()
+_LLM_IMAGE_CACHE_BYTES = 0
+
+_POLICY_ENGINE_CACHE_LOCK = threading.Lock()
+_POLICY_ENGINE_CACHE: dict[str, Any] = {}
 
 # Discord CDN 等来源经常返回无意义的 MIME，需要清洗掉以便 fallback 到扩展名猜测
 _USELESS_MIMES = frozenset({
@@ -115,6 +127,8 @@ def inspect_raster_image_bytes(data: bytes) -> tuple[str | None, str]:
             w, h = img.size
             if w <= 0 or h <= 0:
                 return None, f"invalid image dimensions ({w}x{h})"
+            if w * h > _MAX_IMAGE_PIXELS:
+                return None, f"image resolution ({w}x{h}) exceeds {_MAX_IMAGE_PIXELS // 1_000_000}MP limit"
             img.verify()
         return magic_mime, ""
     except Exception as exc:
@@ -206,6 +220,86 @@ def _resolve_attachment_path(rel_path: str, workspace_root: Path) -> Path:
     except OSError:
         pass
     return path
+
+
+def _get_readonly_policy_engine(workspace_root: Path) -> Any:
+    """Return a cached PolicyEngine for read-only attachment source checks."""
+    from supervisor.policy import PolicyEngine
+
+    key = str(workspace_root.resolve())
+    with _POLICY_ENGINE_CACHE_LOCK:
+        pol = _POLICY_ENGINE_CACHE.get(key)
+        if pol is None:
+            pol = PolicyEngine(workspace_root=workspace_root.resolve(), create_if_missing=False)
+            if len(_POLICY_ENGINE_CACHE) >= 16:
+                _POLICY_ENGINE_CACHE.pop(next(iter(_POLICY_ENGINE_CACHE)))
+            _POLICY_ENGINE_CACHE[key] = pol
+        return pol
+
+
+def resolve_safe_attachment_source(
+    raw_path: str,
+    workspace_root: Path,
+    *,
+    workspace: Path | None = None,
+) -> Path:
+    """Validate and resolve a local file path before exposing or copying it as an attachment.
+
+    Permits files under the active session workspace, workspace_root, or
+    policy-configured extra_roots ONLY when:
+      1. Paths inside workspace_root/data/ satisfy _is_protected_data_target and have st_nlink == 1;
+      2. PolicyEngine.evaluate_read_file allows auto-read (rejecting .env, credentials,
+         approval-gated configs, and external paths).
+    """
+    s = str(raw_path or "").strip()
+    if s.startswith(_FILE_SCHEME):
+        s = s[len(_FILE_SCHEME):].strip()
+    if not s or "\x00" in s:
+        raise ValueError("invalid empty or NUL attachment path")
+    normalized = s.replace("\\", "/")
+
+    ws_root = workspace_root.resolve()
+    ws_effective = workspace.resolve() if workspace is not None else None
+    resolve_base = ws_effective or ws_root
+
+    raw_p = Path(normalized)
+    candidate = raw_p.resolve() if raw_p.is_absolute() else (resolve_base / raw_p).resolve()
+
+    policy = _get_readonly_policy_engine(ws_root)
+    decision = policy.evaluate_read_file(path=normalized, workspace=ws_effective)
+    if decision.trust_level not in ("workspace", "trusted"):
+        raise ValueError("path is outside allowed workspace roots")
+    if decision.safety_level.value != "auto":
+        raise ValueError(f"path is restricted by read_file policy ({decision.reason})")
+
+    data_root = (ws_root / "data").resolve()
+    if candidate.is_relative_to(data_root):
+        if _is_protected_data_target(candidate.relative_to(data_root)):
+            raise ValueError("path points to a protected runtime or credential file")
+        try:
+            if candidate.exists() and candidate.stat().st_nlink > 1:
+                raise ValueError("path points to a protected runtime or credential file")
+        except OSError:
+            pass
+
+    if not candidate.exists() or not candidate.is_file():
+        raise FileNotFoundError("attachment file does not exist on disk")
+
+    st = candidate.stat()
+    if st.st_size > _MAX_ATTACHMENT_COPY_BYTES:
+        raise ValueError("attachment file size exceeds 50MiB limit")
+    return candidate
+
+
+def read_bounded_attachment_bytes(path: Path, max_bytes: int = _MAX_ATTACHMENT_COPY_BYTES) -> bytes:
+    """Read an attachment source file while enforcing a strict size ceiling."""
+    if path.stat().st_size > max_bytes:
+        raise ValueError("attachment file size exceeds 50MiB limit")
+    with path.open("rb") as source:
+        data = source.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("attachment file size exceeds 50MiB limit")
+    return data
 
 
 def _read_image_bytes(path: Path) -> bytes:
@@ -468,46 +562,72 @@ def _compress_image_for_llm(data: bytes, mime: str) -> tuple[bytes, str]:
     try:
         from PIL import Image as _PILImage
 
-        img = _PILImage.open(io.BytesIO(data), formats=list(_ALLOWED_PIL_DECODERS))
+        with _PILImage.open(io.BytesIO(data), formats=list(_ALLOWED_PIL_DECODERS)) as src_img:
+            w, h = src_img.size
+            if w <= 0 or h <= 0 or w * h > _MAX_IMAGE_PIXELS:
+                _logger.warning("image dimensions rejected in _compress_image_for_llm: %dx%d", w, h)
+                return b"", mime
 
-        # GIF / animated: take first frame only
-        if getattr(img, "is_animated", False) or img.format == "GIF":
-            img.seek(0)
+            # GIF / animated: take first frame only
+            if getattr(src_img, "is_animated", False) or src_img.format == "GIF":
+                src_img.seek(0)
 
-        # Convert to RGB (handle RGBA / palette transparency / etc.)
-        if img.mode != "RGB":
-            if "A" in img.mode or (img.mode == "P" and "transparency" in img.info):
-                img = img.convert("RGBA")
-                bg = _PILImage.new("RGB", img.size, (255, 255, 255))
-                bg.paste(img, mask=img.split()[3])
-                img = bg
-            else:
-                img = img.convert("RGB")
+            work_img = src_img
+            owned_imgs: list[Any] = []
+            try:
+                # Convert to RGB (handle RGBA / palette transparency / etc.)
+                if work_img.mode != "RGB":
+                    if "A" in work_img.mode or (work_img.mode == "P" and "transparency" in work_img.info):
+                        rgba = work_img.convert("RGBA")
+                        owned_imgs.append(rgba)
+                        bg = _PILImage.new("RGB", rgba.size, (255, 255, 255))
+                        owned_imgs.append(bg)
+                        alpha = rgba.getchannel("A")
+                        owned_imgs.append(alpha)
+                        bg.paste(rgba, mask=alpha)
+                        work_img = bg
+                    else:
+                        rgb = work_img.convert("RGB")
+                        owned_imgs.append(rgb)
+                        work_img = rgb
 
-        # Resize if long edge exceeds limit
-        w, h = img.size
-        long_edge = max(w, h)
-        if long_edge > _MAX_LONG_EDGE:
-            scale = _MAX_LONG_EDGE / long_edge
-            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), _PILImage.LANCZOS)
+                # Resize if long edge exceeds limit
+                w, h = work_img.size
+                long_edge = max(w, h)
+                if long_edge > _MAX_LONG_EDGE:
+                    scale = _MAX_LONG_EDGE / long_edge
+                    resized = work_img.resize(
+                        (max(1, int(w * scale)), max(1, int(h * scale))),
+                        _PILImage.LANCZOS,
+                    )
+                    owned_imgs.append(resized)
+                    work_img = resized
 
-        # Encode as JPEG
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
-        result = buf.getvalue()
-
-        # If still huge, progressively lower quality
-        if len(result) > _MAX_IMAGE_BYTES:
-            for q in (70, 50, 30):
+                # Encode as JPEG
                 buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=q, optimize=True)
+                work_img.save(buf, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
                 result = buf.getvalue()
-                if len(result) <= _MAX_IMAGE_BYTES:
-                    break
+
+                # If still huge, progressively lower quality
+                if len(result) > _MAX_IMAGE_BYTES:
+                    for q in (70, 50, 30):
+                        buf = io.BytesIO()
+                        work_img.save(buf, format="JPEG", quality=q, optimize=True)
+                        result = buf.getvalue()
+                        if len(result) <= _MAX_IMAGE_BYTES:
+                            break
+
+                final_w, final_h = work_img.size
+            finally:
+                for im in owned_imgs:
+                    try:
+                        im.close()
+                    except Exception:
+                        pass
 
         _logger.debug(
             "image compressed: %d -> %d bytes, %dx%d",
-            len(data), len(result), img.size[0], img.size[1],
+            len(data), len(result), final_w, final_h,
         )
         return result, "image/jpeg"
     except Exception as e:
@@ -515,15 +635,60 @@ def _compress_image_for_llm(data: bytes, mime: str) -> tuple[bytes, str]:
         return b"", mime
 
 
+def _llm_image_cache_get(cache_key: tuple[Any, ...]) -> str | None:
+    with _LLM_IMAGE_CACHE_LOCK:
+        hit = _LLM_IMAGE_CACHE.get(cache_key)
+        if hit is not None:
+            _LLM_IMAGE_CACHE.move_to_end(cache_key)
+        return hit
+
+
+def _llm_image_cache_put(cache_key: tuple[Any, ...], data_uri: str) -> None:
+    global _LLM_IMAGE_CACHE_BYTES
+    entry_bytes = len(data_uri)
+    if entry_bytes <= 0 or entry_bytes > _LLM_IMAGE_CACHE_MAX_BYTES:
+        return
+    with _LLM_IMAGE_CACHE_LOCK:
+        old = _LLM_IMAGE_CACHE.pop(cache_key, None)
+        if old is not None:
+            _LLM_IMAGE_CACHE_BYTES -= len(old)
+        while (
+            _LLM_IMAGE_CACHE
+            and (
+                len(_LLM_IMAGE_CACHE) >= _LLM_IMAGE_CACHE_MAX_ENTRIES
+                or _LLM_IMAGE_CACHE_BYTES + entry_bytes > _LLM_IMAGE_CACHE_MAX_BYTES
+            )
+        ):
+            _, evicted = _LLM_IMAGE_CACHE.popitem(last=False)
+            _LLM_IMAGE_CACHE_BYTES -= len(evicted)
+        _LLM_IMAGE_CACHE[cache_key] = data_uri
+        _LLM_IMAGE_CACHE_BYTES += entry_bytes
+
+
 def _resolve_file_url(url: str, workspace_root: Path) -> tuple[str | None, str]:
     """Resolve a local raster image to (data URL, failure reason)."""
     if not url.startswith(_FILE_SCHEME):
         return None, "expected a file:// image reference"
     rel_path = url[len(_FILE_SCHEME):]
+    cache_key: tuple[Any, ...] | None = None
     try:
         path = _resolve_attachment_path(rel_path, workspace_root)
         if not path.is_file():
             return None, "file does not exist on disk"
+        st = path.stat()
+        cache_key = (
+            str(path),
+            st.st_mtime_ns,
+            st.st_size,
+            st.st_ino,
+            _MAX_SOURCE_IMAGE_BYTES,
+            _MAX_IMAGE_BYTES,
+            _MAX_LONG_EDGE,
+            _MAX_IMAGE_PIXELS,
+        )
+        cached_uri = _llm_image_cache_get(cache_key)
+        if cached_uri is not None:
+            return cached_uri, ""
         data = _read_image_bytes(path)
     except (OSError, ValueError, RuntimeError) as exc:
         return None, str(exc)
@@ -538,4 +703,7 @@ def _resolve_file_url(url: str, workspace_root: Path) -> tuple[str | None, str]:
         return None, "compressed image size exceeds 10MiB limit"
 
     b64 = base64.b64encode(data).decode("ascii")
-    return f"data:{mime};base64,{b64}", ""
+    data_uri = f"data:{mime};base64,{b64}"
+    if cache_key is not None:
+        _llm_image_cache_put(cache_key, data_uri)
+    return data_uri, ""

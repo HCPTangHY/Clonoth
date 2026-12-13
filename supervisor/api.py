@@ -1217,27 +1217,24 @@ def create_app(
         if state_flag != "__accepted__":
             await websocket.accept()
 
-        # [2026-06-03] Why: replay is removed. WS is a pure live-forward stream.
-        # Clients rebuild historical state via GET /v1/sessions/{id}/history.
-        # How: consume the optional initial message for backward compat, then go
-        # straight to the live event loop. Purpose: eliminate catch-up replay that
-        # caused stale events (e.g. old approval_requested) to be re-delivered.
-        try:
-            await asyncio.wait_for(
-                websocket.receive_text(),
-                timeout=_WS_INITIAL_MESSAGE_TIMEOUT_SEC,
-            )
-        except asyncio.TimeoutError:
-            pass
-        except WebSocketDisconnect:
-            return
-        except Exception:
-            pass
-
+        # Subscribe before waiting for the optional initial frame so no event
+        # emitted between WS handshake and client catch-up poll can slip through.
         queue = st.eventlog.subscribe(session_id)
         sent_seq = 0
         receive_task: asyncio.Task | None = None
         try:
+            try:
+                await asyncio.wait_for(
+                    websocket.receive_text(),
+                    timeout=_WS_INITIAL_MESSAGE_TIMEOUT_SEC,
+                )
+            except asyncio.TimeoutError:
+                pass
+            except WebSocketDisconnect:
+                return
+            except Exception:
+                pass
+
             receive_task = asyncio.create_task(websocket.receive_text())
             while True:
                 event_task = asyncio.create_task(queue.get())
@@ -1409,29 +1406,24 @@ def create_app(
         if state_flag != "__accepted__":
             await websocket.accept()
 
-        # [2026-06-03] Why: replay is removed. WS is a pure live-forward stream.
-        # Web frontend rebuilds state via loadSessionHistoryIntoStore(); SDK uses
-        # _init_seq() to fast-forward before connecting. No client depends on WS
-        # catch-up replay. How: consume the optional initial message for backward
-        # compat, then go straight to the live loop. Purpose: eliminate full-history
-        # replay that caused 109KB tool_call_end events to blow up browsers and
-        # stale approval_requested events to trigger 404 auto-approve errors.
-        try:
-            await asyncio.wait_for(
-                websocket.receive_text(),
-                timeout=_WS_INITIAL_MESSAGE_TIMEOUT_SEC,
-            )
-        except asyncio.TimeoutError:
-            pass
-        except WebSocketDisconnect:
-            return
-        except Exception:
-            pass
-
+        # Subscribe immediately after accept() before reading the optional initial
+        # frame so clients polling /v1/events after sending last_seq have zero gap.
         queue = st.eventlog.subscribe_global()
         sent_seq = 0
         receive_task: asyncio.Task | None = None
         try:
+            try:
+                await asyncio.wait_for(
+                    websocket.receive_text(),
+                    timeout=_WS_INITIAL_MESSAGE_TIMEOUT_SEC,
+                )
+            except asyncio.TimeoutError:
+                pass
+            except WebSocketDisconnect:
+                return
+            except Exception:
+                pass
+
             receive_task = asyncio.create_task(websocket.receive_text())
             while True:
                 event_task = asyncio.create_task(queue.get())
@@ -1497,22 +1489,19 @@ def create_app(
         after_seq: int = Query(0, ge=0),
         types: str = Query("", description="comma-separated event types to filter"),
         limit: int = Query(5000, ge=1, le=5000),
+        tail: bool = Query(False, description="when true, return the newest `limit` matching events"),
     ) -> list[Event]:
         st: SupervisorState = app.state.state
         evts = st.eventlog.list_all_events(after_seq=after_seq)
         type_filter = {t.strip() for t in types.split(",") if t.strip()} if types else set()
         out: list[Event] = []
-        for e in evts:
+        iterable = reversed(evts) if tail else evts
+        for e in iterable:
             if type_filter and str(e.get("type")) not in type_filter:
                 continue
             if len(out) >= limit:
                 break
             try:
-                # Why: /v1/events may contain large task snapshots even with the
-                # in-memory ring bounded. How: honor the explicit page limit
-                # during conversion instead of materializing every cached Event.
-                # Purpose: prevent polling/debug requests from serializing many
-                # megabytes when the caller asks for a small page.
                 out.append(Event(
                     schema_version=int(e.get("schema_version", 1)),
                     seq=int(e.get("seq", 0)),
@@ -1526,6 +1515,8 @@ def create_app(
                 ))
             except Exception:
                 continue
+        if tail and len(out) > 1:
+            out.reverse()
         return out
 
     @app.post("/v1/sessions/{session_id}/events")
@@ -2415,8 +2406,12 @@ def create_app(
         username = str(body.get("username") or "").strip()
         password = str(body.get("password") or "")
         expire_hours = int(body.get("jwt_expire_hours", 720))
-        result = wa.setup(username, password, jwt_expire_hours=expire_hours)
+        result = await asyncio.to_thread(
+            wa.setup, username, password, jwt_expire_hours=expire_hours,
+        )
         if not result.get("ok"):
+            if result.get("error") == "already configured":
+                raise HTTPException(status_code=409, detail="Setup already completed")
             raise HTTPException(status_code=400, detail=result.get("error", "setup failed"))
         return result
 
@@ -2430,14 +2425,17 @@ def create_app(
         now = time.monotonic()
         with _login_lock:
             fails = [t for t in _login_failures.get(ckey, []) if now - t < _LOGIN_WINDOW_SEC]
-            _login_failures[ckey] = fails
+            if fails:
+                _login_failures[ckey] = fails
+            else:
+                _login_failures.pop(ckey, None)
             if len(fails) >= _LOGIN_MAX_FAILURES:
                 raise HTTPException(status_code=429, detail="Too many failed login attempts; try again later")
 
         body = await request.json()
         username = str(body.get("username") or "").strip()
         password = str(body.get("password") or "")
-        result = wa.login(username, password)
+        result = await asyncio.to_thread(wa.login, username, password)
         if not result.get("ok"):
             with _login_lock:
                 _login_failures.setdefault(ckey, []).append(time.monotonic())
@@ -2464,7 +2462,8 @@ def create_app(
             if jwt_user and jwt_user != username:
                 raise HTTPException(status_code=403, detail="Cannot change password for another user")
         try:
-            changed = wa.change_password(
+            changed = await asyncio.to_thread(
+                wa.change_password,
                 username,
                 new_password,
                 old_password=old_password or None,

@@ -27,45 +27,85 @@ def _persist_ctx(ls: _LoopState, step: int) -> str:
     return persist(ls, step)
 
 
-def _paths_to_attachments_with_missing(paths: list, workspace_root: Path) -> tuple[list[dict], list[str]]:
-    """Convert file paths to attachment dicts and return (attachments, missing_paths)."""
-    from ..attachments import inspect_raster_image_bytes
+def _paths_to_attachments_with_missing(
+    paths: list,
+    workspace_root: Path,
+    *,
+    workspace: Path | None = None,
+    session_id: str = "",
+) -> tuple[list[dict], list[str]]:
+    """Convert file paths to validated attachment dicts and return (attachments, missing_or_rejected)."""
+    from ..attachments import (
+        inspect_raster_image_bytes,
+        read_bounded_attachment_bytes,
+        resolve_safe_attachment_source,
+        save_attachment,
+    )
 
+    ws_root = workspace_root.resolve()
+    att_root = (ws_root / "data" / "attachments").resolve()
     result = []
     missing = []
     for p in paths:
         p_str = str(p).strip()
         if not p_str:
             continue
-        full = Path(p_str) if Path(p_str).is_absolute() else workspace_root / p_str
-        full = full.resolve()
-        if not full.exists() or not full.is_file():
+        try:
+            full = resolve_safe_attachment_source(p_str, ws_root, workspace=workspace)
+        except FileNotFoundError:
             missing.append(p_str)
             continue
+        except (OSError, ValueError, RuntimeError) as exc:
+            missing.append(f"{p_str} ({exc})")
+            continue
+
         mime = _mimetypes.guess_type(str(full))[0] or "application/octet-stream"
-        is_svg = full.suffix.lower() == ".svg" or mime.lower() == "image/svg+xml"
-        att_type = "file"
-        if not is_svg:
+        if full.is_relative_to(att_root):
+            rel_path = full.relative_to(ws_root).as_posix()
+            is_svg = full.suffix.lower() == ".svg" or mime.lower() == "image/svg+xml"
+            att_type = "file"
+            if not is_svg:
+                try:
+                    if full.stat().st_size <= 25 * 1024 * 1024:
+                        real_mime, _ = inspect_raster_image_bytes(read_bounded_attachment_bytes(full, 25 * 1024 * 1024))
+                        if real_mime:
+                            att_type = "image"
+                            mime = real_mime
+                except Exception:
+                    pass
+            result.append({
+                "type": att_type,
+                "path": rel_path,
+                "mime_type": mime,
+                "name": full.name,
+            })
+        else:
             try:
-                if full.stat().st_size <= 25 * 1024 * 1024:
-                    real_mime, _ = inspect_raster_image_bytes(full.read_bytes())
-                    if real_mime:
-                        att_type = "image"
-                        mime = real_mime
-            except Exception:
-                pass
-        result.append({
-            "type": att_type,
-            "path": str(full),
-            "mime_type": mime,
-            "name": full.name,
-        })
+                data_bytes = read_bounded_attachment_bytes(full)
+                saved = save_attachment(
+                    ws_root,
+                    session_id or "pseudo",
+                    data_bytes,
+                    filename=full.name,
+                    mime_type=mime,
+                )
+                result.append(saved)
+            except (OSError, ValueError, RuntimeError) as exc:
+                missing.append(f"{p_str} ({exc})")
     return result, missing
 
 
-def _paths_to_attachments(paths: list, workspace_root: Path) -> list[dict]:
+def _paths_to_attachments(
+    paths: list,
+    workspace_root: Path,
+    *,
+    workspace: Path | None = None,
+    session_id: str = "",
+) -> list[dict]:
     """Convert file paths to attachment dicts for dispatch."""
-    atts, _ = _paths_to_attachments_with_missing(paths, workspace_root)
+    atts, _ = _paths_to_attachments_with_missing(
+        paths, workspace_root, workspace=workspace, session_id=session_id,
+    )
     return atts
 
 
@@ -118,7 +158,12 @@ async def _handle_pseudo_tool(ls: _LoopState, pseudo_call, step: int) -> TaskAct
         reply_text = str(args.get("text") or "").strip()
         _reply_att_paths = args.get("attachment_paths") or args.get("attachments") or []
         _reply_atts, _missing_paths = (
-            _paths_to_attachments_with_missing(_reply_att_paths, ls.rctx.workspace_root)
+            _paths_to_attachments_with_missing(
+                _reply_att_paths,
+                ls.rctx.workspace_root,
+                workspace=getattr(ls.rctx, "workspace", None),
+                session_id=str(getattr(ls.rctx, "session_id", "") or ""),
+            )
             if _reply_att_paths else ([], [])
         )
         if reply_text or _reply_atts:
@@ -216,6 +261,7 @@ async def _handle_pseudo_tool(ls: _LoopState, pseudo_call, step: int) -> TaskAct
                     ls.collected_attachments, _selected_paths,
                     workspace_root=ls.rctx.workspace_root,
                     session_id=ls.rctx.session_id,
+                    workspace=getattr(ls.rctx, "workspace", None),
                 )
 
         _tool_start_payload: dict[str, Any] = {
@@ -724,7 +770,12 @@ async def _handle_pseudo_dispatch(ls: _LoopState, args: dict, pseudo_call) -> No
         ctx_mode = "accumulate"
     ctx_key = str(args.get("context_key") or "").strip() or None
     attachment_paths = args.get("attachment_paths") or []
-    attachments = _paths_to_attachments(attachment_paths, ls.rctx.workspace_root)
+    attachments = _paths_to_attachments(
+        attachment_paths,
+        ls.rctx.workspace_root,
+        workspace=getattr(ls.rctx, "workspace", None),
+        session_id=str(getattr(ls.rctx, "session_id", "") or ""),
+    )
 
     is_ephemeral_worker = (pseudo_call.name == "spawn_worker" or target == "_worker")
 

@@ -176,7 +176,7 @@ async def prepare_request_history(
 
     workspace_root = getattr(rctx, "workspace_root", None)
     if workspace_root is not None:
-        history = prepare_messages_for_llm(history, workspace_root)
+        history = await asyncio.to_thread(prepare_messages_for_llm, history, workspace_root)
     ctx = HookContext(
         messages=history, tools=[], node=node, provider=provider, rctx=rctx, step=step,
         extra={"workspace_root": workspace_root, "workspace": getattr(rctx, "workspace", None),

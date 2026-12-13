@@ -31,6 +31,7 @@ TEMP_MAX_AGE = 24 * 3600              # 24 h
 TEMP_MAX_BYTES = 1024 * 1024 * 1024   # 1 GiB hard cap for data/temp
 ARTIFACT_MAX_AGE = 24 * 3600          # 24 h
 ATTACH_MAX_AGE = 24 * 3600            # 24 h
+ERROR_SNAPSHOT_MAX_AGE = 14 * 24 * 3600  # 14 d
 
 TEMP_GLOBS = [
     "chat_dump_*", "chat_chunk_*", "chat_compact_*", "chat_messages_*",
@@ -246,6 +247,8 @@ def main():
                          max_age=ARTIFACT_MAX_AGE, label="artifacts")),
         (purge_dir, dict(directory=DATA_DIR / "attachments",
                          max_age=ATTACH_MAX_AGE, label="attachments", recursive=True)),
+        (purge_dir, dict(directory=DATA_DIR / "llm_error_snapshots",
+                         max_age=ERROR_SNAPSHOT_MAX_AGE, label="llm_error_snapshots")),
     ]
 
     for fn, kw in tasks:

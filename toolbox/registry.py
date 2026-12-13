@@ -224,9 +224,15 @@ def _make_script_tool(*, script_path: Path, timeout_sec: float | None) -> ToolFu
 
         timeout_val = float(timeout_sec) if timeout_sec is not None else float(default_timeout_sec)
         max_output = 16000
+        max_script_stdout_bytes = 2 * 1024 * 1024
+        max_script_stderr_bytes = 512 * 1024
 
         input_json = json.dumps(args or {}, ensure_ascii=False)
 
+        from ._common import cleanup_subprocess, communicate_bounded
+
+        proc: asyncio.subprocess.Process | None = None
+        waiter: asyncio.Task[Any] | None = None
         try:
             sub_env = _safe_subprocess_env()
             # Runtime identity overrides inherited values from a parent tool process.
@@ -248,51 +254,39 @@ def _make_script_tool(*, script_path: Path, timeout_sec: float | None) -> ToolFu
                 stderr=asyncio.subprocess.PIPE,
                 cwd=str(root) if isinstance(root, Path) else None,
                 env=sub_env,
-                # Fix: run in new session so os.killpg can kill the entire
-                # process tree, preventing orphaned grandchildren from holding
-                # pipe fds and causing communicate() to hang forever.
                 start_new_session=True,
             )
-            waiter = asyncio.create_task(proc.communicate(input=input_json.encode("utf-8")))
+            waiter = asyncio.create_task(
+                communicate_bounded(
+                    proc,
+                    input_bytes=input_json.encode("utf-8"),
+                    max_stdout_bytes=max_script_stdout_bytes,
+                    max_stderr_bytes=max_script_stderr_bytes,
+                )
+            )
             started = asyncio.get_running_loop().time()
             while True:
                 done, _pending = await asyncio.wait({waiter}, timeout=0.2)
                 if waiter in done:
-                    stdout_bytes, stderr_bytes = waiter.result()
+                    stdout_bytes, stderr_bytes, out_trunc, _err_trunc = waiter.result()
                     break
                 try:
                     if hasattr(ctx, "check_cancelled") and await ctx.check_cancelled():
-                        # Fix: kill entire process group, not just the interpreter
-                        _kill_process_group(proc)
-                        # Fix: 5s safety timeout — if killpg didn't clean all
-                        # grandchildren, don't hang forever waiting for pipe EOF
-                        try:
-                            await asyncio.wait_for(asyncio.gather(waiter, return_exceptions=True), timeout=5.0)
-                        except asyncio.TimeoutError:
-                            pass
+                        await cleanup_subprocess(proc, waiter, wait_timeout=5.0)
                         return _error_tool_response("script task cancelled", cancelled=True)
                 except Exception:
                     pass
                 if asyncio.get_running_loop().time() - started >= timeout_val:
-                    _kill_process_group(proc)
-                    try:
-                        await asyncio.wait_for(asyncio.gather(waiter, return_exceptions=True), timeout=5.0)
-                    except asyncio.TimeoutError:
-                        pass
+                    await cleanup_subprocess(proc, waiter, wait_timeout=5.0)
                     return _error_tool_response(f"script timeout after {timeout_val}s")
         except asyncio.CancelledError:
-            try:
-                _kill_process_group(proc)  # type: ignore[union-attr]
-            except Exception:
-                pass
+            await cleanup_subprocess(proc, waiter, wait_timeout=1.5)
             raise
         except asyncio.TimeoutError:
-            try:
-                _kill_process_group(proc)  # type: ignore[union-attr]
-            except Exception:
-                pass
+            await cleanup_subprocess(proc, waiter, wait_timeout=5.0)
             return _error_tool_response(f"script timeout after {timeout_val}s")
         except Exception as e:
+            await cleanup_subprocess(proc, waiter, wait_timeout=1.5)
             return _error_tool_response(f"script execution failed: {e}")
 
         stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
@@ -322,21 +316,22 @@ def _make_script_tool(*, script_path: Path, timeout_sec: float | None) -> ToolFu
                 stdout=stdout_text[:2000] if stdout_text else "",
             )
 
+        if out_trunc and stdout_text.lstrip().startswith(("{", "[")):
+            return _error_tool_response(
+                "script stdout exceeded 2MiB limit; write large payloads to a file instead",
+                stdout=stdout_text[:2000],
+            )
+
         # Decode JSON before truncating: structured results are bounded downstream.
         try:
             result = json.loads(stdout_text)
             if isinstance(result, dict):
                 return _ensure_tool_response_shape(result)
-            # [AutoC 2026-05-31] Why: script tools can print JSON scalars, but the
-            # engine now expects ok/data/error. How: keep the scalar under value and
-            # expose its string form as data.result. Purpose: make every successful
-            # external script output readable through the same contract.
             return {"ok": True, "data": {"result": str(result)[:max_output], "value": result}}
         except json.JSONDecodeError:
-            # [AutoC 2026-05-31] Why: legacy scripts may still print plain text.
-            # How: wrap stdout as both data.result and data.output. Purpose: keep
-            # plain-text scripts usable while conforming to the unified schema.
             stdout_text = stdout_text[:max_output]
+            if out_trunc:
+                stdout_text += "\n...<truncated>"
             return {"ok": True, "data": {"result": stdout_text, "output": stdout_text}}
 
     return _run

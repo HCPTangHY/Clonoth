@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import fnmatch
+import logging
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from clonoth_runtime import classify_path, load_yaml_dict, parse_extra_roots
+from clonoth_runtime import classify_path, parse_extra_roots
 
 from .types import SafetyLevel
+
+
+logger = logging.getLogger(__name__)
 
 
 # [AutoC 2026-06-30] Git push writes to a remote repository. It must keep a
@@ -164,6 +169,21 @@ def _to_safety_level(s: str) -> SafetyLevel:
         return SafetyLevel.deny
 
 
+@dataclass(frozen=True)
+class _CompiledPolicy:
+    extra_roots: tuple[Path, ...]
+    read_default: SafetyLevel
+    write_default: SafetyLevel
+    restart_default: SafetyLevel
+    command_default: SafetyLevel
+    tool_default: SafetyLevel
+    read_rules: tuple[tuple[str, SafetyLevel, str], ...]
+    write_rules: tuple[tuple[str, SafetyLevel, str], ...]
+    tool_rules: tuple[tuple[str, SafetyLevel, str], ...]
+    approval_command_patterns: tuple[re.Pattern[str], ...]
+    deny_command_patterns: tuple[re.Pattern[str], ...]
+
+
 class PolicyEngine:
     """策略引擎。
 
@@ -174,44 +194,33 @@ class PolicyEngine:
     是否真正放行，仍由 Supervisor 的审批流程决定。
     """
 
-    def __init__(self, *, workspace_root: Path, policy_path: Path | None = None):
+    def __init__(
+        self,
+        *,
+        workspace_root: Path,
+        policy_path: Path | None = None,
+        create_if_missing: bool = True,
+    ):
         self._root = workspace_root
         self._policy_path = policy_path or (workspace_root / "data" / "policy.yaml")
-
+        self._lock = threading.RLock()
         self._cached_mtime: float | None = None
+        self._has_loaded_valid_file: bool = False
 
         self._cfg: dict[str, Any] = _default_policy_dict()
+        # [AutoC 2026-09-12] 先编译内置安全默认，再碰文件系统，保证文件缺失、
+        # 不可读或首次启动即损坏时，敏感路径仍受内置规则保护。
+        self._snapshot: _CompiledPolicy = self._build_snapshot(self._cfg)
 
-        self._extra_roots: list[Path] = []
-
-        self._read_default: SafetyLevel = SafetyLevel.auto
-        self._write_default: SafetyLevel = SafetyLevel.auto
-        self._restart_default: SafetyLevel = SafetyLevel.approval_required
-        self._command_default: SafetyLevel = SafetyLevel.approval_required
-        self._tool_default: SafetyLevel = SafetyLevel.approval_required
-
-        self._read_rules: list[tuple[str, SafetyLevel, str]] = []
-        self._write_rules: list[tuple[str, SafetyLevel, str]] = []
-        self._tool_rules: list[tuple[str, SafetyLevel, str]] = []
-        self._approval_command_patterns: list[re.Pattern[str]] = [re.compile(_GIT_REMOTE_PUSH_PATTERN, re.IGNORECASE)]
-        self._deny_command_patterns: list[re.Pattern[str]] = []
-
-        # [AutoC 2026-09-12] 先编译内置安全默认，再碰文件系统。Why: 属性里提前
-        # return 的写法曾让整段初始化成为死代码，_read_default 等从未赋值，任何
-        # evaluate_* 都直接 AttributeError；即便侥幸跳过，未编译的规则集在配置
-        # 文件缺失/不可读时会 fail open。How: 构造期无条件 _compile() 一次，随后
-        # 才尝试创建/读取 policy.yaml。Purpose: 配置不存在、不可读或损坏时，
-        # .env / data/policy.yaml 等敏感读写仍被内置默认拒绝。
-        self._compile()
-
-        self._ensure_policy_file_exists()
-        self._reload_if_needed(force=True)
+        if create_if_missing:
+            self._ensure_policy_file_exists()
+        self._reload_if_needed(force=True, initial=True)
 
     @property
     def extra_roots(self) -> list[Path]:
         """Public read access for attachment trust resolution."""
-        self._reload_if_needed()
-        return list(self._extra_roots)
+        snap = self._get_snapshot()
+        return list(snap.extra_roots)
 
     def _ensure_policy_file_exists(self) -> None:
         if self._policy_path.exists():
@@ -223,9 +232,15 @@ class PolicyEngine:
         except Exception:
             pass
 
-    def _reload_if_needed(self, *, force: bool = False) -> None:
+    def _get_snapshot(self) -> _CompiledPolicy:
+        self._reload_if_needed()
+        return self._snapshot
+
+    def _reload_if_needed(self, *, force: bool = False, initial: bool = False) -> None:
         try:
             st = self._policy_path.stat()
+            if not self._policy_path.is_file():
+                return
             mtime = float(st.st_mtime)
         except Exception:
             return
@@ -233,31 +248,57 @@ class PolicyEngine:
         if not force and self._cached_mtime is not None and mtime == self._cached_mtime:
             return
 
-        data = load_yaml_dict(self._policy_path)
-        if not isinstance(data, dict):
-            data = _default_policy_dict()
-        else:
-            # [AutoC 2026-08-31] 顶层节合并：文件只覆盖它声明的节，缺失的节
-            # 回退到内置默认。Why: 生产的 policy.yaml 写于 tools 节加入默认
-            # 值之前，整体替换导致 tools 缺失时所有杂项工具（含 save_memory）
-            # 回落 approval_required，dream 凌晨卡在人工审批上。How: 浅合并
-            # 顶层键，每节内部仍以文件为准。Purpose: 内置默认新增节（如
-            # tools）对存量部署自动生效。
-            merged = _default_policy_dict()
-            for key, value in data.items():
-                # [AutoC 2026-09-12] 顶层节类型损坏（如 read_file: "oops"）不能被
-                # 当成"回退到 auto"：没有 rules 的 auto 节会让 .env 变成可读。
-                # 保留内置安全节，只让合法映射覆盖它。
-                if key in merged and isinstance(merged[key], dict) and not isinstance(value, dict):
-                    continue
-                merged[key] = value
-            data = merged
+        with self._lock:
+            if not force and self._cached_mtime is not None and mtime == self._cached_mtime:
+                return
 
-        self._cfg = data
-        self._cached_mtime = mtime
-        self._compile()
+            try:
+                raw_text = self._policy_path.read_text(encoding="utf-8")
+                loaded = yaml.safe_load(raw_text)
+            except Exception as exc:
+                logger.warning("policy reload failed (keeping active policy): %s", exc)
+                self._cached_mtime = mtime
+                return
 
-    def _compile_rules(self, section: dict[str, Any]) -> tuple[SafetyLevel, list[tuple[str, SafetyLevel, str]]]:
+            if not isinstance(loaded, dict):
+                if self._has_loaded_valid_file and not initial:
+                    logger.warning(
+                        "policy file %s is empty or not a YAML mapping; keeping last valid policy",
+                        self._policy_path,
+                    )
+                    self._cached_mtime = mtime
+                    return
+                data = _default_policy_dict()
+            else:
+                # [AutoC 2026-08-31] 顶层节合并：文件只覆盖它声明的节，缺失的节
+                # 回退到内置默认。
+                merged = _default_policy_dict()
+                for key, value in loaded.items():
+                    # [AutoC 2026-09-12] 顶层节类型损坏（如 read_file: "oops"）不能被
+                    # 当成"回退到 auto"：保留内置安全节，只让合法映射覆盖它。
+                    if key in merged and isinstance(merged[key], dict) and not isinstance(value, dict):
+                        continue
+                    merged[key] = value
+                data = merged
+
+            try:
+                snapshot = self._build_snapshot(data)
+            except re.error as exc:
+                logger.warning(
+                    "policy regex compilation failed in %s (keeping active policy): %s",
+                    self._policy_path, exc,
+                )
+                self._cached_mtime = mtime
+                return
+
+            self._cfg = data
+            self._snapshot = snapshot
+            self._cached_mtime = mtime
+            if isinstance(loaded, dict):
+                self._has_loaded_valid_file = True
+
+    @staticmethod
+    def _compile_rules(section: dict[str, Any]) -> tuple[SafetyLevel, tuple[tuple[str, SafetyLevel, str], ...]]:
         default_s = str(section.get("default", "deny"))
         default = _to_safety_level(default_s)
 
@@ -273,53 +314,58 @@ class PolicyEngine:
                 if not pat:
                     continue
                 rules.append((pat, dec, reason))
-        return default, rules
+        return default, tuple(rules)
 
-    def _compile(self) -> None:
-        self._extra_roots = parse_extra_roots(self._root, self._cfg.get("extra_roots"))
+    def _build_snapshot(self, cfg: dict[str, Any]) -> _CompiledPolicy:
+        extra_roots = tuple(parse_extra_roots(self._root, cfg.get("extra_roots")))
 
-        read_sec = self._cfg.get("read_file")
+        read_sec = cfg.get("read_file")
         if isinstance(read_sec, dict):
-            self._read_default, self._read_rules = self._compile_rules(read_sec)
+            read_default, read_rules = self._compile_rules(read_sec)
         else:
-            self._read_default, self._read_rules = SafetyLevel.auto, []
+            read_default, read_rules = SafetyLevel.auto, ()
 
-        write_sec = self._cfg.get("write_file")
+        write_sec = cfg.get("write_file")
         if isinstance(write_sec, dict):
-            self._write_default, self._write_rules = self._compile_rules(write_sec)
+            write_default, write_rules = self._compile_rules(write_sec)
         else:
-            self._write_default, self._write_rules = SafetyLevel.auto, []
+            write_default, write_rules = SafetyLevel.auto, ()
 
-        cmd_sec = self._cfg.get("execute_command")
+        cmd_sec = cfg.get("execute_command")
         if isinstance(cmd_sec, dict):
-            self._command_default = _to_safety_level(str(cmd_sec.get("default", "approval_required")))
+            command_default = _to_safety_level(str(cmd_sec.get("default", "approval_required")))
             approval_pats = cmd_sec.get("approval_patterns")
             deny_pats = cmd_sec.get("deny_patterns")
         else:
-            self._command_default = SafetyLevel.approval_required
+            command_default = SafetyLevel.approval_required
             approval_pats = None
             deny_pats = None
 
         approval_sources = [_GIT_REMOTE_PUSH_PATTERN]
-        approval_sources.extend(p for p in (approval_pats if isinstance(approval_pats, list) else []) if isinstance(p, str) and p.strip())
-        self._approval_command_patterns = [re.compile(p, re.IGNORECASE) for p in dict.fromkeys(approval_sources)]
+        approval_sources.extend(
+            p for p in (approval_pats if isinstance(approval_pats, list) else [])
+            if isinstance(p, str) and p.strip()
+        )
+        approval_command_patterns = tuple(
+            re.compile(p, re.IGNORECASE) for p in dict.fromkeys(approval_sources)
+        )
 
-        self._deny_command_patterns = [
+        deny_command_patterns = tuple(
             re.compile(p, re.IGNORECASE)
             for p in (deny_pats if isinstance(deny_pats, list) else [])
             if isinstance(p, str) and p.strip()
-        ]
+        )
 
-        restart_sec = self._cfg.get("restart")
+        restart_sec = cfg.get("restart")
         if isinstance(restart_sec, dict):
-            self._restart_default = _to_safety_level(str(restart_sec.get("default", "approval_required")))
+            restart_default = _to_safety_level(str(restart_sec.get("default", "approval_required")))
         else:
-            self._restart_default = SafetyLevel.approval_required
+            restart_default = SafetyLevel.approval_required
 
-        tool_sec = self._cfg.get("tools")
+        tool_sec = cfg.get("tools")
         if isinstance(tool_sec, dict):
-            self._tool_default = _to_safety_level(str(tool_sec.get("default", "approval_required")))
-            self._tool_rules = []
+            tool_default = _to_safety_level(str(tool_sec.get("default", "approval_required")))
+            t_rules: list[tuple[str, SafetyLevel, str]] = []
             for r in (tool_sec.get("rules") if isinstance(tool_sec.get("rules"), list) else []):
                 if not isinstance(r, dict):
                     continue
@@ -327,16 +373,41 @@ class PolicyEngine:
                 dec = _to_safety_level(str(r.get("decision", "deny")))
                 if not pat:
                     continue
-                self._tool_rules.append((pat, dec, str(r.get("reason", ""))))
+                t_rules.append((pat, dec, str(r.get("reason", ""))))
+            tool_rules = tuple(t_rules)
         else:
-            self._tool_default = SafetyLevel.approval_required
-            self._tool_rules = []
+            tool_default = SafetyLevel.approval_required
+            tool_rules = ()
 
-    def _resolve_relpath(self, path_str: str, *, workspace: Path | None = None) -> tuple[Path | None, str, str]:
-        return classify_path(self._root, self._extra_roots, path_str, workspace=workspace)
+        return _CompiledPolicy(
+            extra_roots=extra_roots,
+            read_default=read_default,
+            write_default=write_default,
+            restart_default=restart_default,
+            command_default=command_default,
+            tool_default=tool_default,
+            read_rules=read_rules,
+            write_rules=write_rules,
+            tool_rules=tool_rules,
+            approval_command_patterns=approval_command_patterns,
+            deny_command_patterns=deny_command_patterns,
+        )
+
+    def _resolve_relpath(
+        self,
+        path_str: str,
+        extra_roots: tuple[Path, ...],
+        *,
+        workspace: Path | None = None,
+    ) -> tuple[Path | None, str, str]:
+        return classify_path(self._root, list(extra_roots), path_str, workspace=workspace)
 
     @staticmethod
-    def _match_rules(rel: str, rules: list[tuple[str, SafetyLevel, str]], default: SafetyLevel) -> PolicyDecision:
+    def _match_rules(
+        rel: str,
+        rules: tuple[tuple[str, SafetyLevel, str], ...] | list[tuple[str, SafetyLevel, str]],
+        default: SafetyLevel,
+    ) -> PolicyDecision:
         for pat, dec, reason in rules:
             if fnmatch.fnmatchcase(rel, pat):
                 return PolicyDecision(dec, reason or f"matched rule: {pat}")
@@ -356,20 +427,9 @@ class PolicyEngine:
         decision: PolicyDecision,
         resolved: Path,
         rel: str,
-        rules: list[tuple[str, SafetyLevel, str]],
+        rules: tuple[tuple[str, SafetyLevel, str], ...] | list[tuple[str, SafetyLevel, str]],
     ) -> PolicyDecision:
-        """Re-apply the rules against the installation-root-relative path.
-
-        [AutoC 2026-09-12] Why: classify_path reports the active workspace first,
-        so when the workspace is set to an install subdirectory (``data/``,
-        ``engine/``) or to an ancestor of the install root, ``data/policy.yaml``
-        and ``engine/**`` are reported as ``policy.yaml`` / ``runner.py`` and
-        every install-root rule silently misses. How: for paths that really sit
-        inside the install root, policy derives that root-relative path itself
-        and matches the same rule list again. Purpose: fixed install-root
-        protection applies no matter which workspace is active, and a stricter
-        deny/approval can never be widened by a looser workspace match.
-        """
+        """Re-apply the rules against the installation-root-relative path."""
         root_rel = self._install_root_rel(resolved)
         if root_rel is None or root_rel == rel:
             return decision
@@ -380,71 +440,71 @@ class PolicyEngine:
         return decision
 
     def evaluate_read_file(self, *, path: str, workspace: Path | None = None) -> PolicyDecision:
-        self._reload_if_needed()
-        resolved, rel, trust_level = self._resolve_relpath(path, workspace=workspace)
+        snap = self._get_snapshot()
+        resolved, rel, trust_level = self._resolve_relpath(path, snap.extra_roots, workspace=workspace)
         if resolved is None:
             return PolicyDecision(SafetyLevel.deny, rel, trust_level="external")
-        default = self._read_default
+        default = snap.read_default
         if trust_level == "external":
             default = SafetyLevel.approval_required
-        decision = self._match_rules(rel, self._read_rules, default)
-        decision = self._with_install_root_rules(decision, resolved, rel, self._read_rules)
+        decision = self._match_rules(rel, snap.read_rules, default)
+        decision = self._with_install_root_rules(decision, resolved, rel, snap.read_rules)
         decision.trust_level = trust_level
         return decision
 
     def evaluate_write_file(self, *, path: str, workspace: Path | None = None) -> PolicyDecision:
-        self._reload_if_needed()
-        resolved, rel, trust_level = self._resolve_relpath(path, workspace=workspace)
+        snap = self._get_snapshot()
+        resolved, rel, trust_level = self._resolve_relpath(path, snap.extra_roots, workspace=workspace)
         if resolved is None:
             return PolicyDecision(SafetyLevel.deny, rel, trust_level="external")
-        default = self._write_default
+        default = snap.write_default
         if trust_level == "external":
             default = SafetyLevel.approval_required
-        decision = self._match_rules(rel, self._write_rules, default)
-        decision = self._with_install_root_rules(decision, resolved, rel, self._write_rules)
+        decision = self._match_rules(rel, snap.write_rules, default)
+        decision = self._with_install_root_rules(decision, resolved, rel, snap.write_rules)
         decision.trust_level = trust_level
         return decision
 
     def evaluate_execute_command(self, *, command: str) -> PolicyDecision:
-        self._reload_if_needed()
+        snap = self._get_snapshot()
         cmd = command.strip()
         if not cmd:
             return PolicyDecision(SafetyLevel.deny, "empty command")
 
-        for pat in self._deny_command_patterns:
+        for pat in snap.deny_command_patterns:
             if pat.search(cmd):
                 return PolicyDecision(SafetyLevel.deny, f"command denied by pattern: {pat.pattern}")
 
-        for pat in self._approval_command_patterns:
+        for pat in snap.approval_command_patterns:
             if pat.search(cmd):
                 return PolicyDecision(SafetyLevel.approval_required, "git push to remote requires approval")
 
-        if self._command_default == SafetyLevel.auto:
+        if snap.command_default == SafetyLevel.auto:
             return PolicyDecision(SafetyLevel.auto, "command auto-allowed by default")
-        if self._command_default == SafetyLevel.deny:
+        if snap.command_default == SafetyLevel.deny:
             return PolicyDecision(SafetyLevel.deny, "command denied by default")
         return PolicyDecision(SafetyLevel.approval_required, "command requires approval")
 
     def evaluate_restart(self, *, target: str) -> PolicyDecision:
-        self._reload_if_needed()
+        snap = self._get_snapshot()
         if target not in {"engine", "all"}:
             return PolicyDecision(SafetyLevel.deny, f"unknown restart target: {target}")
-        if self._restart_default == SafetyLevel.auto:
+        if snap.restart_default == SafetyLevel.auto:
             return PolicyDecision(SafetyLevel.auto, f"restart {target} auto-allowed")
-        if self._restart_default == SafetyLevel.deny:
+        if snap.restart_default == SafetyLevel.deny:
             return PolicyDecision(SafetyLevel.deny, f"restart {target} denied")
         return PolicyDecision(SafetyLevel.approval_required, f"restart {target} requires approval")
 
     def evaluate_tool(self, *, name: str, arguments: dict[str, Any] | None = None) -> PolicyDecision:
         """工具级审批：按工具名匹配 tools 配置段规则。"""
-        self._reload_if_needed()
+        snap = self._get_snapshot()
         name = str(name or "").strip()
         if not name:
             return PolicyDecision(SafetyLevel.deny, "empty tool name")
-        for pat, dec, reason in self._tool_rules:
+        for pat, dec, reason in snap.tool_rules:
             if fnmatch.fnmatchcase(name, pat):
                 return PolicyDecision(dec, reason or f"matched tool rule: {pat}")
-        return PolicyDecision(self._tool_default, "default tool policy")
+        return PolicyDecision(snap.tool_default, "default tool policy")
 
     def evaluate(self, *, op: str, parameters: dict[str, Any], workspace: Path | None = None) -> PolicyDecision:
         if op == "read_file":

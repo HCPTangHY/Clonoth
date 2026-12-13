@@ -28,7 +28,13 @@ class AttachmentCollector:
     priority = 0
 
     @staticmethod
-    def _normalize_attachment(item: Any, *, workspace_root: Path | None, session_id: str) -> dict[str, Any] | None:
+    def _normalize_attachment(
+        item: Any,
+        *,
+        workspace_root: Path | None,
+        session_id: str,
+        workspace: Path | None = None,
+    ) -> dict[str, Any] | None:
         """Normalize tool attachment values to web-servable attachment dicts.
 
         Tools may still return plain workspace paths such as data/temp/a.png.
@@ -48,37 +54,44 @@ class AttachmentCollector:
 
         if not path:
             return raw if isinstance(item, dict) else None
+        if "\x00" in path:
+            return None
 
         normalized = path.replace("\\", "/")
         if normalized.startswith("data/attachments/"):
+            if workspace_root is not None:
+                from engine.attachments import _resolve_attachment_path
+
+                try:
+                    _resolve_attachment_path(normalized, workspace_root)
+                except (OSError, ValueError, RuntimeError):
+                    return None
             raw["path"] = normalized
         elif workspace_root is not None:
-            source = Path(normalized)
-            if not source.is_absolute():
-                source = workspace_root / source
+            from engine.attachments import (
+                read_bounded_attachment_bytes,
+                resolve_safe_attachment_source,
+                save_attachment,
+            )
+
             try:
-                source.resolve().relative_to(workspace_root.resolve())
-            except ValueError:
-                # ponytail: absolute paths outside workspace are allowed if they
-                # exist — the serving endpoint enforces session-level access control.
-                if not source.resolve().is_file():
-                    return None
-            if source.is_file():
-                try:
-                    from engine.attachments import save_attachment
-                    copied = save_attachment(
-                        workspace_root,
-                        session_id or "tool",
-                        source.read_bytes(),
-                        filename=source.name,
-                        mime_type=mimetypes.guess_type(str(source))[0] or "",
-                    )
-                    raw.update(copied)
-                except Exception:
-                    raw["path"] = normalized
-            else:
-                raw["path"] = normalized
+                source = resolve_safe_attachment_source(
+                    normalized, workspace_root, workspace=workspace,
+                )
+                data_bytes = read_bounded_attachment_bytes(source)
+                copied = save_attachment(
+                    workspace_root,
+                    session_id or "tool",
+                    data_bytes,
+                    filename=source.name,
+                    mime_type=mimetypes.guess_type(str(source))[0] or "",
+                )
+                raw.update(copied)
+            except (OSError, ValueError, RuntimeError):
+                return None
         else:
+            if Path(normalized).is_absolute() or ".." in Path(normalized).parts:
+                return None
             raw["path"] = normalized
 
         path_for_name = str(raw.get("path") or normalized)
@@ -116,11 +129,20 @@ class AttachmentCollector:
             return None
 
         ls = ctx.extra.get("loop_state")
-        workspace_root = getattr(getattr(ls, "rctx", None), "workspace_root", None) if ls is not None else None
-        session_id = str(getattr(getattr(ls, "rctx", None), "session_id", "") or "") if ls is not None else ""
+        rctx = getattr(ls, "rctx", None) if ls is not None else None
+        workspace_root = getattr(rctx, "workspace_root", None) if rctx is not None else None
+        workspace = getattr(rctx, "workspace", None) if rctx is not None else None
+        session_id = str(getattr(rctx, "session_id", "") or "") if rctx is not None else ""
         attachments = [
             normalized for item in raw_attachments
-            if (normalized := self._normalize_attachment(item, workspace_root=workspace_root, session_id=session_id)) is not None
+            if (
+                normalized := self._normalize_attachment(
+                    item,
+                    workspace_root=workspace_root,
+                    session_id=session_id,
+                    workspace=workspace,
+                )
+            ) is not None
         ]
         if not attachments:
             return None

@@ -20,7 +20,7 @@ SDK 是纯协议层，不包含任何平台（Discord / Telegram 等）相关逻
 from __future__ import annotations
 
 import json
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Awaitable, Callable
 
 import httpx
 
@@ -187,6 +187,7 @@ class ClonothClient:
         after_seq: int = 0,
         types: str | None = None,
         limit: int | None = None,
+        tail: bool = False,
     ) -> list[Event]:
         """从全局事件流拉取新事件。
 
@@ -197,6 +198,8 @@ class ClonothClient:
             after_seq: 只返回 seq 大于此值的事件
             types: 逗号分隔的事件类型过滤器（可选），如
                 "inbound_message,outbound_message,approval_requested"
+            limit: 最大返回条数（可选）
+            tail: 为 True 时从末尾截取最新 limit 条事件
 
         Returns:
             事件列表，按 seq 升序排列
@@ -206,12 +209,19 @@ class ClonothClient:
             params["types"] = types
         if limit:
             params["limit"] = limit
+        if tail:
+            params["tail"] = "true"
 
         resp = await self._http().get(f"{self._base_url}/v1/events", params=params)
         resp.raise_for_status()
         return [Event.from_dict(e) for e in resp.json()]
 
-    async def ws_connect(self, last_seq: int = 0) -> AsyncGenerator[dict[str, Any], None]:
+    async def ws_connect(
+        self,
+        last_seq: int = 0,
+        *,
+        on_connected: Callable[[], Awaitable[None]] | None = None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
         """连接全局 WebSocket 事件流，逐条 yield 解析后的事件字典。
 
         对应 WS /v1/ws。调用方发送 {"last_seq": N} 作为协议兼容帧，
@@ -253,6 +263,8 @@ class ClonothClient:
 
         async with websockets.connect(ws_url, **connect_kwargs) as ws:
             await ws.send(json.dumps({"last_seq": int(last_seq or 0)}))
+            if on_connected is not None:
+                await on_connected()
             async for message in ws:
                 data = json.loads(message)
                 if not isinstance(data, dict):

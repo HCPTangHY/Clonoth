@@ -195,10 +195,12 @@ def _select_attachments(
     selected_paths: Any,
     workspace_root: "Path | None" = None,
     session_id: str = "",
+    workspace: "Path | None" = None,
 ) -> list[dict[str, Any]]:
     """Select attachments by path from collected, or read from disk as fallback.
 
-    Disk fallback is restricted to paths under workspace_root for security.
+    Disk fallback is restricted to authorized workspace paths that pass
+    read_file policy and data-directory credential protection.
     """
     if not isinstance(selected_paths, list) or not selected_paths:
         return collected
@@ -221,29 +223,46 @@ def _select_attachments(
             "type": "image" if suffix in image_exts else "file",
         }
 
-    selected = [a if isinstance(a, dict) else _attachment_from_path(str(a).strip()) for a in collected if _attachment_path(a) in path_set]
+    selected = [
+        a if isinstance(a, dict) else _attachment_from_path(str(a).strip())
+        for a in collected
+        if _attachment_path(a) in path_set
+    ]
+    if workspace_root:
+        from ..attachments import _resolve_attachment_path, resolve_safe_attachment_source
+
+        safe_selected: list[dict[str, Any]] = []
+        for att in selected:
+            att_p = _attachment_path(att)
+            if not att_p:
+                continue
+            try:
+                norm_p = att_p.replace("\\", "/")
+                if norm_p.startswith("data/attachments/"):
+                    _resolve_attachment_path(norm_p, workspace_root)
+                else:
+                    resolve_safe_attachment_source(norm_p, workspace_root, workspace=workspace)
+                safe_selected.append(att)
+            except (OSError, ValueError, RuntimeError):
+                continue
+        selected = safe_selected
+
     found_paths = {_attachment_path(a) for a in selected}
 
     if workspace_root:
-        from ..attachments import save_attachment
+        from ..attachments import (
+            read_bounded_attachment_bytes,
+            resolve_safe_attachment_source,
+            save_attachment,
+        )
+
         for raw in sorted(path_set - found_paths):
             if not raw:
                 continue
-            p = Path(raw)
-            if not p.is_absolute():
-                p = workspace_root / p
-            # Security: only allow paths within workspace
             try:
-                p.resolve().relative_to(workspace_root.resolve())
-            except ValueError:
-                continue
-            if not p.is_file():
-                continue
-            try:
-                if p.stat().st_size > 25 * 1024 * 1024:
-                    continue
-                data_bytes = p.read_bytes()
-            except Exception:
+                p = resolve_safe_attachment_source(raw, workspace_root, workspace=workspace)
+                data_bytes = read_bounded_attachment_bytes(p)
+            except (OSError, ValueError, RuntimeError):
                 continue
             att = save_attachment(workspace_root, session_id, data_bytes, filename=p.name)
             selected.append(att)

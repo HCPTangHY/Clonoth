@@ -1,6 +1,8 @@
 """Shared utilities and constants for built-in tools."""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -26,13 +28,119 @@ def kill_process_group(proc: "asyncio.subprocess.Process") -> None:
     forever. Using start_new_session=True + os.killpg kills the whole tree.
     """
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        pgid = os.getpgid(proc.pid)
+        if pgid > 1 and pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            proc.kill()
     except (ProcessLookupError, PermissionError, OSError):
         # Fallback: kill just the direct process if killpg fails
         try:
             proc.kill()
         except ProcessLookupError:
             pass
+
+
+async def _read_stream_bounded(
+    stream: asyncio.StreamReader | None,
+    max_bytes: int,
+) -> tuple[bytes, bool]:
+    """Read stream until EOF while retaining at most max_bytes in memory.
+
+    Continues draining after reaching max_bytes so the child process never
+    deadlocks on a full OS pipe buffer.
+    """
+    if stream is None:
+        return b"", False
+    chunks: list[bytes] = []
+    retained = 0
+    truncated = False
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        if not truncated:
+            remaining = max_bytes - retained
+            if len(chunk) <= remaining:
+                chunks.append(chunk)
+                retained += len(chunk)
+            else:
+                if remaining > 0:
+                    chunks.append(chunk[:remaining])
+                    retained += remaining
+                truncated = True
+    return b"".join(chunks), truncated
+
+
+async def _feed_stdin(
+    stdin: asyncio.StreamWriter | None,
+    input_bytes: bytes | None,
+) -> None:
+    if stdin is None:
+        return
+    try:
+        if input_bytes:
+            stdin.write(input_bytes)
+            await stdin.drain()
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
+    finally:
+        with contextlib.suppress(Exception):
+            stdin.close()
+        with contextlib.suppress(Exception):
+            await stdin.wait_closed()
+
+
+async def communicate_bounded(
+    proc: asyncio.subprocess.Process,
+    *,
+    input_bytes: bytes | None = None,
+    max_stdout_bytes: int = 2 * 1024 * 1024,
+    max_stderr_bytes: int = 512 * 1024,
+) -> tuple[bytes, bytes, bool, bool]:
+    """Bounded replacement for proc.communicate().
+
+    Returns (stdout_bytes, stderr_bytes, stdout_truncated, stderr_truncated).
+    """
+    _, (out_b, out_trunc), (err_b, err_trunc) = await asyncio.gather(
+        _feed_stdin(proc.stdin, input_bytes),
+        _read_stream_bounded(proc.stdout, max_stdout_bytes),
+        _read_stream_bounded(proc.stderr, max_stderr_bytes),
+    )
+    await proc.wait()
+    return out_b, err_b, out_trunc, err_trunc
+
+
+async def cleanup_subprocess(
+    proc: asyncio.subprocess.Process | None,
+    waiter: asyncio.Task[Any] | None = None,
+    *,
+    wait_timeout: float = 5.0,
+) -> None:
+    """Kill subprocess group, bound pipe/task reaping, and close parent pipes."""
+    if proc is None:
+        return
+    kill_process_group(proc)
+    try:
+        if waiter is not None:
+            if not waiter.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(waiter), timeout=wait_timeout)
+                except (asyncio.TimeoutError, Exception):
+                    waiter.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(waiter, timeout=0.5)
+            else:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    waiter.result()
+        if proc.returncode is None:
+            with contextlib.suppress(asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+    finally:
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                transport.close()
 
 
 # ---------------------------------------------------------------------------

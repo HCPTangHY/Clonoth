@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import re
 import time
@@ -96,6 +97,7 @@ class EventRouter:
     # [2026-06-03] WS is the sole transport. No HTTP poll fallback.
     _WS_RETRY_DELAY = 2.0        # initial retry delay (seconds)
     _WS_MAX_RETRY_DELAY = 30.0   # exponential backoff cap
+    _WS_STABLE_RESET_SEC = 30.0  # reset backoff after stable WS uptime
     _WS_SWEEP_INTERVAL = 3.0
 
     def __init__(
@@ -126,6 +128,8 @@ class EventRouter:
         self._approval = approval_tracker or ApprovalTracker()
         self._entry_node_id = entry_node_id or config.entry_node_id
         self._after_seq = 0
+        self._seq_initialized = False
+        self._ws_connected_at: float | None = None
         self._running = False
         # Workers register independently. Comparing one worker's generation with
         # another's must not clear deliveries belonging to a planned restart.
@@ -173,6 +177,7 @@ class EventRouter:
 
         retry_delay = self._WS_RETRY_DELAY
         while self._running:
+            self._ws_connected_at = None
             try:
                 await self._run_ws()
                 retry_delay = self._WS_RETRY_DELAY  # reset on clean close
@@ -181,6 +186,11 @@ class EventRouter:
             except Exception as e:
                 if not self._running:
                     break
+                if (
+                    self._ws_connected_at is not None
+                    and (time.monotonic() - self._ws_connected_at) >= self._WS_STABLE_RESET_SEC
+                ):
+                    retry_delay = self._WS_RETRY_DELAY
                 logger.warning(
                     "WS connection failed: %s; retrying in %.1fs",
                     e, retry_delay,
@@ -195,21 +205,87 @@ class EventRouter:
         """通知主循环停止。下一轮 poll 结束后退出。"""
         self._running = False
 
+    async def _on_ws_connected(self) -> None:
+        """Synchronize cursor or catch up missed events once WS is subscribed."""
+        self._ws_connected_at = time.monotonic()
+        if self._client is None or not hasattr(self._client, "poll_events"):
+            self._seq_initialized = True
+            return
+
+        if not self._seq_initialized:
+            # Cold start: align _after_seq with latest server seq without replaying
+            # historical events, unless active triggers were already registered.
+            triggers = getattr(self._state, "triggers", None)
+            min_trigger_seq = min(triggers.keys()) if isinstance(triggers, dict) and triggers else None
+            try:
+                latest = await self._client.poll_events(after_seq=0, limit=1, tail=True)
+            except Exception as exc:
+                logger.warning("WS cold-start cursor sync failed: %s", exc)
+                return
+            latest_seq = int(latest[-1].seq) if latest else 0
+            if min_trigger_seq is not None and min_trigger_seq > 0:
+                self._after_seq = max(self._after_seq, min(latest_seq, min_trigger_seq - 1))
+                self._seq_initialized = True
+                if latest_seq > self._after_seq:
+                    await self._catch_up_missed_events()
+            else:
+                self._after_seq = max(self._after_seq, latest_seq)
+                self._seq_initialized = True
+            return
+
+        await self._catch_up_missed_events()
+
+    async def _catch_up_missed_events(self) -> None:
+        """Fetch and dispatch events missed while the WebSocket was disconnected."""
+        if self._client is None or not self._seq_initialized or self._after_seq <= 0:
+            return
+        try:
+            missed = await self._client.poll_events(after_seq=self._after_seq)
+        except Exception as exc:
+            logger.warning("WS reconnect catch-up poll failed (after_seq=%d): %s", self._after_seq, exc)
+            return
+        for ev in missed:
+            if not self._running:
+                break
+            if ev.seq > 0 and ev.seq <= self._after_seq:
+                continue
+            if ev.seq > 0:
+                self._after_seq = ev.seq
+            await self._dispatch(ev)
+
+    def _open_ws_stream(self):
+        """Invoke client.ws_connect, passing on_connected when supported."""
+        ws_fn = self._client.ws_connect
+        try:
+            sig = inspect.signature(ws_fn)
+            supports_cb = (
+                "on_connected" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            supports_cb = False
+        if supports_cb:
+            return ws_fn(last_seq=self._after_seq, on_connected=self._on_ws_connected), True
+        return ws_fn(last_seq=self._after_seq), False
+
     async def _run_ws(self) -> None:
         """WebSocket 模式主循环。断线或连接结束时抛异常交给 run()。"""
-        # [SDK WS 2026-05-19] Why: WS receive can block for a long time when no
-        # events arrive, but typing refresh and progress updates must continue.
-        # How: run a small periodic sweep task beside the socket iterator and
-        # cancel it in finally. Purpose: keep adapter UI behavior equivalent to
-        # the old poll loop.
         sweep_task = asyncio.create_task(self._run_ws_sweep_loop())
         try:
-            async for raw_event in self._client.ws_connect(last_seq=self._after_seq):
+            stream, cb_attached = self._open_ws_stream()
+            synced_fallback = cb_attached
+            async for raw_event in stream:
                 if not self._running:
                     break
+                if not synced_fallback:
+                    synced_fallback = True
+                    self._ws_connected_at = time.monotonic()
+                    self._seq_initialized = True
                 if raw_event.get("type") == "ping":
                     continue
                 event = Event.from_dict(raw_event)
+                if event.seq > 0 and event.seq <= self._after_seq:
+                    continue
                 self._after_seq = max(self._after_seq, event.seq)
                 await self._dispatch(event)
             if self._running:
@@ -233,13 +309,33 @@ class EventRouter:
         await self._cleanup_stale_triggers()
         await self._refresh_active_states()
 
+    async def _cancel_stale_trigger_task(self, trigger: TriggerInfo) -> None:
+        """Best-effort cancel of the backend task associated with a timed-out trigger."""
+        if self._client is None:
+            return
+        try:
+            if trigger.task_id:
+                await self._client.cancel_task(trigger.task_id)
+                return
+            if trigger.session_id and trigger.inbound_seq:
+                running = await self._client.get_running_tasks(trigger.session_id)
+                for rt in running:
+                    if rt.source_inbound_seq == trigger.inbound_seq and rt.task_id:
+                        await self._client.cancel_task(rt.task_id)
+        except Exception as e:
+            logger.warning(
+                "Failed to cancel stale trigger task (seq=%s, task_id=%s): %s",
+                trigger.inbound_seq, trigger.task_id, e,
+            )
+
     async def _cleanup_stale_triggers(self) -> None:
-        """清理超时 trigger，并通知适配器删除对应状态消息。"""
+        """清理超时 trigger，同步取消后端关联任务，并通知适配器更新状态消息。"""
         # [SDK WS 2026-05-19] Why: stale-trigger cleanup used to be tied to poll
         # ticks. How: isolate it so both HTTP poll and WS sweep can call it.
         # Purpose: switching transports does not leave old status messages behind.
         stale = self._state.cleanup_stale_triggers(timeout=600.0)
         for trigger in stale:
+            await self._cancel_stale_trigger_task(trigger)
             if trigger.platform_data.get("background"):
                 await self._finalize_background_progress(
                     trigger, trigger.platform_data.get("_stale_main_state"), "⚠️ 请求超时",

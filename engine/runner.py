@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import signal
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -771,7 +772,15 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
             _active.difference_update(_done)
             metrics.reaped += len(_done)
 
+        _ws_control_connected = False
+        _last_reload_check_mono = 0.0
+        _last_cancel_check_mono = 0.0
+        _RELOAD_POLL_INTERVAL_SEC = 5.0
+        _WS_FALLBACK_CANCEL_POLL_SEC = 5.0
+        _WS_ACTIVE_CANCEL_POLL_SEC = 2.0
+
         async def _watch_supervisor_control_ws() -> None:
+            nonlocal _ws_control_connected
             try:
                 import websockets
             except Exception:
@@ -785,6 +794,7 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
             )
             ws_url = f"{ws_base}/v1/ws"
             ws_headers = {"Authorization": f"Bearer {_admin_token}"} if _admin_token else {}
+            _last_ws_warn_mono = 0.0
             while not stop_event.is_set():
                 try:
                     async with websockets.connect(
@@ -796,83 +806,105 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
                         close_timeout=1.0,
                         max_size=2 * 1024 * 1024,
                     ) as ws:
-                        async for raw in ws:
-                            if stop_event.is_set():
-                                break
-                            try:
-                                evt = json.loads(raw)
-                            except Exception:
-                                continue
-                            if not isinstance(evt, dict):
-                                continue
-                            et = evt.get("type")
-                            payload = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
-                            if et in ("task_cancel_requested", "task_cancelled"):
-                                tid = str(payload.get("task_id") or "")
-                                if _cancel_task_now(tid, manual=True):
-                                    print(f"[engine] instant cancel push received for task {tid[:12]}", flush=True)
-                            elif et == "cancel_requested":
-                                sid = str(evt.get("session_id") or payload.get("session_id") or "")
-                                _cancel_session_tasks_now(sid)
-                            elif et == "async_tool_cancel_requested":
-                                target_wid = str(payload.get("worker_id") or "")
-                                aid = str(payload.get("async_id") or "")
-                                if aid and (not target_wid or target_wid == wid):
-                                    mark_async_tool_cancelled(aid)
-                                    print(f"[engine] instant cancel push received for async tool {aid[:12]}", flush=True)
-                            elif et == "engine_restarting":
-                                if str(payload.get("target") or "") in ("all", "engine"):
-                                    _request_stop()
-                                    return
+                        if hasattr(ws, "send"):
+                            await ws.send('{"last_seq": 0}')
+                        _ws_control_connected = True
+                        try:
+                            async for raw in ws:
+                                if stop_event.is_set():
+                                    break
+                                try:
+                                    evt = json.loads(raw)
+                                except Exception:
+                                    continue
+                                if not isinstance(evt, dict):
+                                    continue
+                                et = evt.get("type")
+                                payload = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
+                                if et in ("task_cancel_requested", "task_cancelled"):
+                                    tid = str(payload.get("task_id") or "")
+                                    if _cancel_task_now(tid, manual=True):
+                                        print(f"[engine] instant cancel push received for task {tid[:12]}", flush=True)
+                                elif et == "cancel_requested":
+                                    sid = str(evt.get("session_id") or payload.get("session_id") or "")
+                                    _cancel_session_tasks_now(sid)
+                                elif et == "async_tool_cancel_requested":
+                                    target_wid = str(payload.get("worker_id") or "")
+                                    aid = str(payload.get("async_id") or "")
+                                    if aid and (not target_wid or target_wid == wid):
+                                        mark_async_tool_cancelled(aid)
+                                        print(f"[engine] instant cancel push received for async tool {aid[:12]}", flush=True)
+                                elif et == "engine_restarting":
+                                    if str(payload.get("target") or "") in ("all", "engine"):
+                                        _request_stop()
+                                        return
+                        finally:
+                            _ws_control_connected = False
                 except asyncio.CancelledError:
                     return
-                except Exception:
+                except Exception as exc:
                     if stop_event.is_set():
                         return
+                    now_warn = time.monotonic()
+                    if now_warn - _last_ws_warn_mono >= 60.0:
+                        _last_ws_warn_mono = now_warn
+                        print(f"[engine] control WS disconnected ({exc}); falling back to HTTP poll", flush=True)
                     try:
                         await asyncio.wait_for(stop_event.wait(), timeout=0.5)
                     except asyncio.TimeoutError:
                         pass
 
         async def _poll_once() -> bool:
-            nonlocal _last_reload_seq
-            # 1) Always drain pending task + async-tool cancels first (short timeout)
-            try:
-                cr = await http.get(
-                    f"{supervisor_url}/v1/async_tools/pending_cancels",
-                    params={"worker_id": wid},
-                    timeout=3.0,
-                )
-                if cr.status_code == 200:
-                    cdata = cr.json()
-                    for _tid in (cdata.get("task_ids") or []):
-                        if _cancel_task_now(str(_tid), manual=True):
-                            print(f"[engine] task {_tid} cancel requested via poll", flush=True)
-                    for _aid in (cdata.get("async_ids") or []):
-                        mark_async_tool_cancelled(str(_aid))
-                        print(f"[engine] async tool {_aid} cancel requested", flush=True)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                pass
+            nonlocal _last_reload_seq, _last_reload_check_mono, _last_cancel_check_mono
+            now_mono = time.monotonic()
+
+            # 1) Drain pending task + async-tool cancels (throttled when control WS is live)
+            cancel_interval = (
+                0.0
+                if not _ws_control_connected
+                else (_WS_ACTIVE_CANCEL_POLL_SEC if _active else _WS_FALLBACK_CANCEL_POLL_SEC)
+            )
+            if now_mono - _last_cancel_check_mono >= cancel_interval:
+                _last_cancel_check_mono = now_mono
+                try:
+                    cr = await http.get(
+                        f"{supervisor_url}/v1/async_tools/pending_cancels",
+                        params={"worker_id": wid},
+                        timeout=3.0,
+                    )
+                    if cr.status_code == 200:
+                        cdata = cr.json()
+                        for _tid in (cdata.get("task_ids") or []):
+                            if _cancel_task_now(str(_tid), manual=True):
+                                print(f"[engine] task {_tid} cancel requested via poll", flush=True)
+                        for _aid in (cdata.get("async_ids") or []):
+                            mark_async_tool_cancelled(str(_aid))
+                            print(f"[engine] async tool {_aid} cancel requested", flush=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
 
             if stop_event.is_set():
                 return False
 
-            # 2) Tools hot-reload check (short timeout)
-            try:
-                rr = await http.get(f"{supervisor_url}/v1/tools/reload-seq", timeout=5.0)
-                if rr.status_code == 200:
-                    new_seq = int(rr.json().get("seq", 0))
-                    if new_seq > _last_reload_seq:
-                        _last_reload_seq = new_seq
-                        count = registry.reload()
-                        remote_count = await registry.load_remote_tools(supervisor_url)
-                        print(f"[engine] tools reloaded ({count} local tools, {remote_count} remote tools)", flush=True)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                pass
+            # 2) Tools hot-reload check (throttled to _RELOAD_POLL_INTERVAL_SEC)
+            now_mono = time.monotonic()
+            if now_mono - _last_reload_check_mono >= _RELOAD_POLL_INTERVAL_SEC:
+                _last_reload_check_mono = now_mono
+                try:
+                    rr = await http.get(f"{supervisor_url}/v1/tools/reload-seq", timeout=5.0)
+                    if rr.status_code == 200:
+                        new_seq = int(rr.json().get("seq", 0))
+                        if new_seq > _last_reload_seq:
+                            _last_reload_seq = new_seq
+                            count = registry.reload()
+                            remote_count = await registry.load_remote_tools(supervisor_url)
+                            print(f"[engine] tools reloaded ({count} local tools, {remote_count} remote tools)", flush=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
 
             if stop_event.is_set():
                 return False

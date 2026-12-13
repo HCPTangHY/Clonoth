@@ -148,6 +148,33 @@ class BackgroundRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.cb.edit_status_message.assert_not_called()
         self.cb.delete_status_message.assert_not_called()
 
+    async def test_stale_trigger_cleanup_cancels_backend_task(self):
+        from types import SimpleNamespace
+        client = SimpleNamespace(
+            cancel_task=AsyncMock(return_value=True),
+            get_running_tasks=AsyncMock(return_value=[
+                SimpleNamespace(task_id="fallback_task", source_inbound_seq=20),
+            ]),
+        )
+        self.router._client = client
+
+        # Case 1: trigger has task_id populated
+        t1 = TriggerInfo(10, "test:room", "session", False, task_id="root_task", platform_data={"message": object()})
+        t1.created_at = 0
+        self.state.register_trigger(t1)
+
+        # Case 2: trigger has no task_id yet -> falls back to get_running_tasks by source_inbound_seq
+        t2 = TriggerInfo(20, "test:room", "session", False, task_id=None, platform_data={"message": object()})
+        t2.created_at = 0
+        self.state.register_trigger(t2)
+
+        await self.router._cleanup_stale_triggers()
+        self.assertEqual(
+            [c.args[0] for c in client.cancel_task.await_args_list],
+            ["root_task", "fallback_task"],
+        )
+        self.assertEqual(self.cb.delete_status_message.await_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

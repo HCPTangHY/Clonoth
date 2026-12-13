@@ -14,10 +14,26 @@ SYSTEM_SESSION_ID = "__system__"
 _MAX_MEMORY_EVENTS = 1000
 _MAX_MEMORY_EVENT_BYTES = 16 * 1024 * 1024
 _TAIL_READ_BLOCK_BYTES = 1024 * 1024
+_SUBSCRIBER_QUEUE_MAXSIZE = 2048
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _enqueue_bounded(queue: asyncio.Queue, evt: dict[str, Any]) -> None:
+    """Enqueue an event on its owning event loop without unbounded growth."""
+    try:
+        queue.put_nowait(evt)
+    except asyncio.QueueFull:
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        try:
+            queue.put_nowait(evt)
+        except asyncio.QueueFull:
+            pass
 
 
 @dataclass(frozen=True)
@@ -44,13 +60,13 @@ class EventLog:
         # asyncio.Queue subscribers beside the append-only memory buffer. Purpose:
         # append() can fan out each new event without changing persistence or the
         # existing polling API.
-        self._subscribers: dict[str, list[asyncio.Queue]] = {}
+        self._subscribers: dict[str, list[tuple[asyncio.Queue, asyncio.AbstractEventLoop | None]]] = {}
         # [WS events 2026-05-19] Why: the web client needs an all-session stream
         # in addition to the existing per-session stream. How: keep a separate
         # subscriber list that append() fans out to after the session-specific
         # queues. Purpose: add global observation without changing session
         # isolation for subscribe()/unsubscribe().
-        self._global_subscribers: list[asyncio.Queue] = []
+        self._global_subscribers: list[tuple[asyncio.Queue, asyncio.AbstractEventLoop | None]] = []
 
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._load_existing()
@@ -62,6 +78,11 @@ class EventLog:
     @property
     def events(self) -> list[dict[str, Any]]:
         return self._events
+
+    @property
+    def current_seq(self) -> int:
+        with self._lock:
+            return self._seq
 
     @property
     def path(self) -> Path:
@@ -165,99 +186,91 @@ class EventLog:
             # Trim with hysteresis to prevent unbounded memory growth
             if len(self._events) > _MAX_MEMORY_EVENTS + 100:
                 self._events = self._events[-_MAX_MEMORY_EVENTS:]
-            # [WS events 2026-05-17] Why: broadcasting while holding the threading
-            # lock would make subscriber callbacks part of the critical section.
-            # How: copy the current session queues and fan out after leaving the
-            # lock. Purpose: keep append() fast and avoid awaiting under this lock.
-            subscribers = list(self._subscribers.get(session_id, []))
-            # [WS events 2026-05-19] Why: /v1/ws must see every EventLog row.
-            # How: snapshot global subscribers under the same lock used for
-            # per-session subscribers, then fan out outside the critical section.
-            # Purpose: avoid races with subscribe_global()/unsubscribe_global()
-            # while preserving the existing append() lock behavior.
-            global_subscribers = list(self._global_subscribers)
 
-        for queue in subscribers:
-            try:
-                queue.put_nowait(evt)
-            except asyncio.QueueFull:
-                # The current queues are unbounded, but this keeps future bounded
-                # queues from breaking event persistence if a client falls behind.
-                continue
-        for queue in global_subscribers:
-            try:
-                queue.put_nowait(evt)
-            except asyncio.QueueFull:
-                # [WS events 2026-05-19] Why: global observers are optional
-                # consumers and must not block persistence. How: mirror the
-                # per-session overflow behavior. Purpose: a slow global client
-                # cannot affect EventLog writes or session-specific streams.
-                continue
+            # Dispatch under self._lock via loop.call_soon_threadsafe so
+            # concurrent callers across worker threads and the event loop
+            # enqueue strictly in monotonic seq order without cross-thread
+            # asyncio.Queue corruption.
+            for queue, loop in self._subscribers.get(session_id, ()):
+                self._schedule_enqueue(queue, loop, evt)
+            for queue, loop in self._global_subscribers:
+                self._schedule_enqueue(queue, loop, evt)
+
         return evt
 
-    def subscribe(self, session_id: str) -> asyncio.Queue:
-        """Subscribe to new events for one session.
+    @staticmethod
+    def _schedule_enqueue(
+        queue: asyncio.Queue,
+        loop: asyncio.AbstractEventLoop | None,
+        evt: dict[str, Any],
+    ) -> None:
+        if loop is not None:
+            if loop.is_closed():
+                return
+            try:
+                loop.call_soon_threadsafe(_enqueue_bounded, queue, evt)
+            except RuntimeError:
+                return
+        else:
+            _enqueue_bounded(queue, evt)
 
-        [WS events 2026-05-17] Why: the WebSocket endpoint needs a live channel
-        but EventLog must remain the only event source. How: callers receive an
-        asyncio.Queue that append() fills with matching session events. Purpose:
-        consumers can combine catch-up reads with live delivery.
-        """
-        queue: asyncio.Queue = asyncio.Queue()
+    @staticmethod
+    def _current_loop_or_none() -> asyncio.AbstractEventLoop | None:
+        try:
+            return asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
+    def subscribe(self, session_id: str) -> asyncio.Queue:
+        """Subscribe to new events for one session."""
+        queue: asyncio.Queue = asyncio.Queue(maxsize=_SUBSCRIBER_QUEUE_MAXSIZE)
+        loop = self._current_loop_or_none()
         with self._lock:
-            self._subscribers.setdefault(session_id, []).append(queue)
+            self._subscribers.setdefault(session_id, []).append((queue, loop))
         return queue
 
     def unsubscribe(self, session_id: str, queue: asyncio.Queue) -> None:
         """Remove a queue previously returned by subscribe()."""
-        # [WS events 2026-05-17] Why: disconnected WebSocket clients must not
-        # keep receiving events or retain memory. How: remove the exact queue and
-        # drop the session list when it becomes empty. Purpose: make cleanup
-        # deterministic even when multiple clients watch the same session.
         with self._lock:
-            queues = self._subscribers.get(session_id)
-            if not queues:
+            entries = self._subscribers.get(session_id)
+            if not entries:
                 return
-            try:
-                queues.remove(queue)
-            except ValueError:
-                return
-            if not queues:
+            kept = [item for item in entries if item[0] is not queue]
+            if kept:
+                self._subscribers[session_id] = kept
+            else:
                 self._subscribers.pop(session_id, None)
 
     def subscribe_global(self) -> asyncio.Queue:
         """Subscribe to all new events across all sessions."""
-        queue: asyncio.Queue = asyncio.Queue()
-        # [WS events 2026-05-19] Why: global subscribers must not be mixed into
-        # the per-session mapping. How: append their queues to a dedicated list.
-        # Purpose: unsubscribe_global() can clean up without knowing a session id.
+        queue: asyncio.Queue = asyncio.Queue(maxsize=_SUBSCRIBER_QUEUE_MAXSIZE)
+        loop = self._current_loop_or_none()
         with self._lock:
-            self._global_subscribers.append(queue)
+            self._global_subscribers.append((queue, loop))
         return queue
 
     def unsubscribe_global(self, queue: asyncio.Queue) -> None:
         """Remove a queue previously returned by subscribe_global()."""
-        # [WS events 2026-05-19] Why: disconnected global WebSocket clients should
-        # not retain queues. How: remove the exact queue if it is still present.
-        # Purpose: keep cleanup deterministic and independent of session streams.
         with self._lock:
-            try:
-                self._global_subscribers.remove(queue)
-            except ValueError:
-                pass
+            self._global_subscribers = [
+                item for item in self._global_subscribers if item[0] is not queue
+            ]
 
     def list_events(self, *, session_id: str, after_seq: int = 0) -> list[dict[str, Any]]:
-        # 简单线性过滤（MVP）。后续可按 session 建索引或 snapshot。
+        with self._lock:
+            snapshot = list(self._events)
         return [
             e
-            for e in self._events
+            for e in snapshot
             if e.get("session_id") == session_id and int(e.get("seq", 0)) > after_seq
         ]
 
     def list_all_events(self, *, after_seq: int = 0) -> list[dict[str, Any]]:
         """返回所有 session 中 seq > after_seq 的事件。"""
+        with self._lock:
+            snapshot = list(self._events)
         return [
-            e for e in self._events
+            e for e in snapshot
             if int(e.get("seq", 0)) > after_seq
         ]
 
