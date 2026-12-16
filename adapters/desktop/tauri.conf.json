@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Clonoth",
+  "version": "0.4.0",
+  "build": { "frontendDist": ["panel", "../web/frontend/dist-standalone"] },
+  "identifier": "app.clonoth.desktop",
+  "app": {
+    "windows": [],
+    "security": {
+      "capabilities": [
+        {
+          "identifier": "desktop-panel",
+          "windows": ["panel"],
+          "permissions": ["desktop-controls", "core:window:allow-start-dragging"]
+        },
+        {
+          "identifier": "desktop-chooser",
+          "windows": ["chooser"],
+          "permissions": ["desktop-chooser"]
+        },
+        {
+          "identifier": "desktop-local",
+          "local": false,
+          "remote": { "urls": ["http://127.0.0.1:*"] },
+          "windows": ["local-*"],
+          "permissions": ["desktop-status"]
+        },
+        {
+          "identifier": "desktop-remote",
+          "local": true,
+          "windows": ["remote-*"],
+          "permissions": ["desktop-status"]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.ico"]
+  }
+}

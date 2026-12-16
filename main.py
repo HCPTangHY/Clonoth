@@ -54,7 +54,7 @@ def _ensure_port_free(port: int, max_wait: int = 5) -> None:
                 # Port is free
                 return
         except OSError:
-            if attempt == max_wait - 2:
+            if sys.platform != 'win32' and attempt == max_wait - 2:
                 # Second-to-last attempt: try fuser -k
                 print(f"[launcher] port {port} still occupied, running fuser -k", flush=True)
                 try:
@@ -67,9 +67,26 @@ def _ensure_port_free(port: int, max_wait: int = 5) -> None:
 
 
 def main() -> None:
+    args = sys.argv[1:]
+    options = {}
+    if '--desktop' in args and sys.platform == 'win32':
+        # Keep the Tauri control pipe and log handles across Supervisor restarts.
+        options = dict(stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+    python = [sys.executable, '-B']
+    if sys.platform == 'win32':
+        # Embedded Python does not inherit -X utf8 or read PYTHONUTF8.
+        python.extend(['-X', 'utf8'])
     while True:
-        result = subprocess.call([sys.executable, "-B", "-m", "supervisor.main", *sys.argv[1:]])
+        result = subprocess.call([*python, '-m', 'supervisor.main', *args], **options)
         if result == RESTART_EXIT_CODE:
+            if '--desktop' in args:
+                # Keep the same browser origin across a planned restart. The desktop
+                # listener will reject a port conflict without touching its owner.
+                with open('data/desktop.port', encoding='ascii') as saved:
+                    port = int(saved.read().strip())
+                args = ['--desktop', '--port', str(port)]
+                continue
             port = _read_port_file()
             print(f"[launcher] supervisor exited with code {RESTART_EXIT_CODE}, ensuring port {port} is free...", flush=True)
             _ensure_port_free(port)

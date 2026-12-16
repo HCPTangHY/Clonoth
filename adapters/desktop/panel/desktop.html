@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Clonoth · 桌面应用</title>
+  <link rel="stylesheet" href="panel.css">
+  <script src="panel.js" defer></script>
+</head>
+<body>
+  <header data-tauri-drag-region><i></i>CLONOTH <span>DESKTOP</span><button aria-label="关闭" data-action="cancel">×</button></header>
+  <main>
+    <h1 id="title">桌面应用</h1>
+    <p id="summary" role="status"></p>
+    <section id="choice" hidden>
+      <label class="option"><input type="radio" name="close" value="tray" checked><span>最小化到系统托盘<small>任务继续运行。单击托盘图标可恢复窗口。</small></span></label>
+      <label class="option"><input type="radio" name="close" value="exit"><span>退出 Clonoth<small id="exit-help">停止本地服务，中断未完成的任务并撤销计算机授权。</small></span></label>
+      <label class="remember"><input id="remember" type="checkbox">记住我的选择</label>
+    </section>
+    <section id="settings" hidden>
+      <fieldset><legend>关闭最后一个窗口时</legend>
+        <label><input type="radio" name="mode" value="ask">每次询问</label>
+        <label><input type="radio" name="mode" value="tray">最小化到托盘</label>
+        <label><input type="radio" name="mode" value="exit">直接退出</label>
+      </fieldset>
+      <label>本地服务启动方式<select id="startupMode">
+        <option value="demand">首次使用时启动</option>
+        <option value="always">随桌面程序启动</option>
+        <option value="manual">仅手动启动</option>
+      </select></label>
+      <label>启动时最小化到系统托盘<input type="checkbox" role="switch" id="hidden"></label>
+      <label>登录 Windows 后自动启动<input type="checkbox" role="switch" id="startup"></label>
+      <label>退出时检查未完成的任务和授权<input type="checkbox" role="switch" id="protect"></label>
+      <label>接收后台通知，不显示消息正文<input type="checkbox" role="switch" id="notices"></label>
+      <label>在托盘图标上显示状态标记<input type="checkbox" role="switch" id="badges"></label>
+    </section>
+    <p id="destination" hidden></p>
+    <p id="warning" hidden></p>
+    <p role="alert" id="error"></p>
+  </main>
+  <footer>
+    <button data-action="cancel">取消</button>
+    <button data-action="tray" id="tray" hidden>最小化到托盘</button>
+    <button id="accept" hidden>确定</button>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,14 @@
+[[permission]]
+identifier = "desktop-status"
+description = "Chat windows can report their own state, open web links and request navigation to a configured service."
+commands.allow = ["desktop_status", "desktop_downloads", "desktop_open_link", "desktop_notice", "desktop_settings", "desktop_connect", "desktop_list", "desktop_open", "desktop_context"]
+
+[[permission]]
+identifier = "desktop-chooser"
+description = "Only the built-in chooser manages connections and requests local service actions."
+commands.allow = ["chooser_state", "chooser_action"]
+
+[[permission]]
+identifier = "desktop-controls"
+description = "Only the embedded desktop panel may save preferences or confirm an exit."
+commands.allow = ["panel_state", "panel_action"]

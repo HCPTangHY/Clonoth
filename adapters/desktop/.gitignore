@@ -1,0 +1,4 @@
+/target/
+/gen/
+/dist/
+!test_desktop.py

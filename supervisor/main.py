@@ -116,6 +116,7 @@ def main() -> None:
     load_dotenv(override=True)
 
     parser = argparse.ArgumentParser(description="Clonoth Supervisor")
+    parser.add_argument('--desktop', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument("--host", default=os.getenv("CLONOTH_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.getenv("CLONOTH_PORT", "8765")))
     parser.add_argument("--no-shell", action="store_true", help="deprecated no-op; shell UI has been removed")
@@ -155,7 +156,14 @@ def main() -> None:
     # restart chain.
     _port_ready = False
     _resolved_port = args.port
-    if args.port == 0:
+    desktop_socket = None
+    if args.desktop:
+        from . import desktop
+        args.host = '127.0.0.1'
+        desktop_socket = desktop.bind_local(data_dir, args.port)
+        _resolved_port = desktop_socket.getsockname()[1]
+        _port_ready = True
+    elif args.port == 0:
         # --port 0: let OS pick a free port, no retry needed
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
@@ -179,7 +187,7 @@ def main() -> None:
                     _log(f"[supervisor] 端口 {args.host}:{args.port} 被占用，等待释放...")
                 time.sleep(1)
 
-        if not _port_ready:
+        if not _port_ready and sys.platform != 'win32':
             _log(f"[supervisor] 端口 {args.host}:{args.port} 等待 10s 仍未释放，尝试强制清理")
             try:
                 import subprocess as _sp
@@ -214,7 +222,8 @@ def main() -> None:
 
     eventlog = EventLog(events_path, run_id=run_id)
     policy = PolicyEngine(workspace_root=workspace_root)
-    state = SupervisorState(workspace_root=workspace_root, eventlog=eventlog, policy=policy)
+    state = SupervisorState(workspace_root=workspace_root, eventlog=eventlog, policy=policy,
+                            desktop_url=f"http://127.0.0.1:{args.port}" if desktop_socket else None)
     _preflight_check_nodes(workspace_root, _log)
 
     config_store = ConfigStore(path=config_path)
@@ -433,7 +442,10 @@ def main() -> None:
     _loop = asyncio.new_event_loop()
     asyncio.set_event_loop(_loop)
     try:
-        _loop.run_until_complete(_uvi_server.serve())
+        if desktop_socket is not None:
+            _loop.run_until_complete(desktop.serve(_uvi_server, desktop_socket, process_manager))
+        else:
+            _loop.run_until_complete(_uvi_server.serve())
     finally:
         _loop.close()
 

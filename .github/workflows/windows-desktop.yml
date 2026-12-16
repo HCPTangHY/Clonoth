@@ -1,0 +1,72 @@
+name: Windows desktop
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: adapters/web/frontend/package-lock.json
+      - name: Build the shared web client
+        working-directory: adapters/web/frontend
+        run: |
+          npm ci
+          npm run build
+          npm run build:standalone
+          $env:CLONOTH_OFFLINE_OUT = Join-Path $env:RUNNER_TEMP 'offline.mjs'
+          node test/build.mjs
+          node $env:CLONOTH_OFFLINE_OUT
+      - name: Build the native x64 window and standalone Python environment
+        working-directory: adapters/desktop
+        run: |
+          cargo build --locked --release
+          python package_windows.py
+      - name: Check a disposable extraction and the native WebView window
+        working-directory: adapters/desktop
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'Clonoth 测试'
+          Expand-Archive -LiteralPath dist/Clonoth-Windows-x64-Portable.zip -DestinationPath $dir
+          $app = Join-Path $dir Clonoth
+          & (Join-Path $app 'runtime/python.exe') -B -X utf8 ../../tests/test_cross_platform_shells.py ExecuteCommandShellTests.test_commands_do_not_inherit_worker_stdin
+          if ($LASTEXITCODE -ne 0) { throw 'Non-interactive shell test failed' }
+          & (Join-Path $app 'runtime/python.exe') -B -X utf8 ../../tests/windows_consent_smoke.py
+          if ($LASTEXITCODE -ne 0) { throw 'Native Computer Use consent check failed' }
+          node ../../tests/test_computer_use_frontend.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Computer Use UI test failed' }
+          python smoke.py $app
+          if ($LASTEXITCODE -ne 0) { throw 'Backend smoke test failed' }
+          $proc = Start-Process -FilePath (Join-Path $app 'Clonoth.exe') -PassThru
+          try {
+            $ready = $false
+            for ($i=0; $i -lt 100; $i++) {
+              Start-Sleep 1
+              $proc.Refresh()
+              if ($proc.HasExited) { throw 'Desktop process exited early' }
+              $portFile = Join-Path $app 'app/data/supervisor.port'
+              if ($proc.MainWindowTitle -like '*Clonoth*' -and (Test-Path $portFile)) {
+                $port = Get-Content $portFile
+                $health = Invoke-RestMethod "http://127.0.0.1:$port/v1/health"
+                if ($health.run_id) { $ready = $true; break }
+              }
+            }
+            if (-not $ready) { throw 'Window or service did not start' }
+            if (-not $proc.CloseMainWindow() -or -not $proc.WaitForExit(75000)) { throw 'Window did not close' }
+            if ($proc.ExitCode -ne 0) { throw 'Desktop process failed' }
+          } finally {
+            if (-not $proc.HasExited) { $proc.Kill() }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Clonoth-Windows-x64-Portable
+          path: adapters/desktop/dist/*.zip
+          if-no-files-found: error

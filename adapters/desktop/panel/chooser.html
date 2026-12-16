@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Clonoth · 连接服务器</title>
+  <link rel="stylesheet" href="chooser.css">
+  <script src="chooser.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>连接服务器</h1>
+    <section aria-label="本地服务" id="local"></section>
+    <form id="connect" novalidate>
+      <div class="fields">
+        <label>服务器地址<input type="url" id="origin" spellcheck="false" autocomplete="off" placeholder="https://example.com" required aria-describedby="hint"></label>
+        <label>名称（可选）<input id="name" autocomplete="off" maxlength="64" placeholder="使用服务器地址"></label>
+      </div>
+      <p id="hint">请使用 HTTPS 地址。本机可使用 http://127.0.0.1 加端口。只连接你信任的服务器。</p>
+      <div class="actions">
+        <button type="submit" value="new" id="new" class="primary">在新窗口打开</button>
+        <button type="submit" value="replace" id="replace" hidden>在当前窗口打开</button>
+        <button type="submit" value="save" id="save">保存连接</button>
+        <button type="button" id="reset" hidden>取消编辑</button>
+      </div>
+    </form>
+    <section aria-labelledby="saved">
+      <h2 id="saved">已保存的服务器</h2>
+      <div id="servers"></div>
+    </section>
+  </main>
+  <footer>
+    <p id="feedback" role="status" aria-live="polite"></p>
+    <button id="cancel" type="button">关闭</button>
+  </footer>
+</body>
+</html>

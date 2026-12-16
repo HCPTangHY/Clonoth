@@ -1,0 +1,54 @@
+* { box-sizing: border-box; }
+[hidden], :empty:is(p) { display: none !important; }
+:root { --ink: #252525; --muted: #60605d; --gold: #feaf2c; --paper: #f1f0ee; --panel: #e8e7e5; --edge: #25252521; }
+body { margin: 0; height: 100vh; display: flex; flex-direction: column; color: var(--ink); background: var(--paper); font: 14px/1.5 'Microsoft YaHei UI','Microsoft YaHei',sans-serif; user-select: none; }
+header { flex: none; display: flex; align-items: center; gap: 12px; padding-left: 24px; background: var(--ink); color: var(--paper); font: bold 12px/1 Consolas,monospace; letter-spacing: .14em; }
+header i { width: 12px; height: 12px; background: var(--gold); }
+header span { color: #b8b7b4; font-weight: normal; }
+header :is(span,i) { pointer-events: none; }
+button, input, label, select { cursor: pointer; }
+button, input, select { font: inherit; color: inherit; margin: 0; border: 0; transition: background-color .15s; }
+select { padding: 4px 8px; background: var(--panel); border: 1px solid var(--edge); border-radius: 0; }
+button { background: transparent; padding: 8px 20px; font-weight: 600; }
+button:hover { background: #25252512; }
+:focus-visible { outline: 2px solid #995b00; outline-offset: 3px; }
+header button { padding: 0; margin-left: auto; width: 48px; height: 40px; font: 20px/1 Arial; }
+header button:focus-visible { outline-color: var(--gold); outline-offset: -4px; }
+header button:hover { background: #494947; }
+main { flex: 1; padding: 20px 24px 12px; overflow: auto; }
+h1 { margin: 0; font-size: 20px; letter-spacing: -.02em; line-height: 1.4; }
+p { margin: 4px 0 0; color: var(--muted); }
+#choice, #warning, #settings { margin-top: 16px; }
+.option { display: flex; gap: 12px; padding: 8px 16px; background: var(--panel); font-weight: 600; }
+.option + .option { margin-top: 8px; }
+.option:hover, fieldset label:hover { background: #dfdeda; }
+.option:has(:checked) { background: #faf9f7; box-shadow: inset 4px 0 var(--gold); }
+small { display: block; font-size: 12px; font-weight: 400; margin-top: 4px; color: var(--muted); }
+input { appearance: none; width: 16px; height: 16px; margin-top: 4px; border: 1px solid #7f7f7c; }
+input:checked { border-color: var(--ink); background: var(--ink); }
+input[type=radio] { border-radius: 50%; }
+input[type=radio]:checked { box-shadow: inset 0 0 0 3px #faf9f7; }
+.remember { display: flex; align-items: center; gap: 8px; margin-top: 16px; }
+.remember input { margin-top: 0; }
+.remember input:checked::after { content: ''; display: block; width: 4px; height: 8px; margin: 0 auto; transform: rotate(45deg); border: solid var(--gold); border-width: 0 2px 2px 0; }
+#destination { margin-top: 12px; font: 600 14px/1.5 Consolas, monospace; overflow-wrap: anywhere; color: var(--ink); user-select: text; max-height: 3em; overflow: auto; }
+#warning { color: #474642; white-space: pre-line; line-height: 1.7; padding-left: 12px; border-left: 4px solid var(--gold); }
+fieldset { display: flex; gap: 4px; border: 0; padding: 0; margin: 0 0 12px; }
+legend { padding: 0 0 8px; }
+fieldset label { position: relative; flex: 1; padding: 8px 4px; background: var(--panel); text-align: center; }
+fieldset input { position: absolute; opacity: 0; }
+fieldset label:has(:focus-visible) { outline: 2px solid #995b00; }
+fieldset label:has(:checked) { background: var(--ink); color: #faf9f7; box-shadow: inset 0 -3px var(--gold); }
+#settings > label { display: flex; align-items: center; justify-content: space-between; height: 40px; border-top: 1px solid var(--edge); }
+input[role=switch] { position: relative; width: 36px; height: 20px; border: 0; margin: 0; background: #cccac6; }
+input[role=switch]::before { content: ''; position: absolute; top: 4px; left: 4px; width: 12px; height: 12px; background: #faf9f7; transition: transform .15s; }
+input[role=switch]:checked { background: var(--ink); }
+input[role=switch]:checked::before { background: var(--gold); transform: translateX(16px); }
+footer { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 24px; border-top: 1px solid var(--edge); }
+#accept { min-width: 96px; background: var(--gold); }
+#accept:hover { background: #ffbe51; }
+#accept[data-action=confirm] { background: var(--ink); color: var(--paper); }
+#accept[data-action=confirm]:hover { background: #464541; }
+#tray { background: var(--gold); }
+#error { color: #903822; font-size: 12px; user-select: text; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
