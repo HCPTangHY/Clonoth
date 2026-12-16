@@ -10,6 +10,8 @@ import threading
 
 import yaml
 
+from clonoth_runtime import preserve_file_mode
+
 WRITE_LOCK = threading.RLock()
 
 
@@ -33,10 +35,7 @@ def write_raw(root: Path, raw: str) -> None:
         fd, name = tempfile.mkstemp(dir=temp, prefix='runtime-', suffix='.tmp')
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                try:
-                    os.fchmod(stream.fileno(), path.stat().st_mode & 0o777)
-                except FileNotFoundError:
-                    pass
+                preserve_file_mode(stream.fileno(), path)
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())

@@ -11,6 +11,7 @@ from typing import Any
 import yaml
 
 from clonoth_runtime import classify_path, parse_extra_roots
+from toolbox.shells import PRIVILEGED_SHELLS, canonical_name as canonical_shell_name
 
 from .types import SafetyLevel
 
@@ -465,7 +466,7 @@ class PolicyEngine:
         decision.trust_level = trust_level
         return decision
 
-    def evaluate_execute_command(self, *, command: str) -> PolicyDecision:
+    def evaluate_execute_command(self, *, command: str, shell: Any = None) -> PolicyDecision:
         snap = self._get_snapshot()
         cmd = command.strip()
         if not cmd:
@@ -474,6 +475,13 @@ class PolicyEngine:
         for pat in snap.deny_command_patterns:
             if pat.search(cmd):
                 return PolicyDecision(SafetyLevel.deny, f"command denied by pattern: {pat.pattern}")
+
+        # Privileged shells run under another identity (Shizuku = Android shell
+        # user, which can reach Android/data and pm/am). command_default: auto
+        # must not silently extend to them.
+        shell_name = canonical_shell_name(shell)
+        if shell_name in PRIVILEGED_SHELLS:
+            return PolicyDecision(SafetyLevel.approval_required, f"{shell_name} shell runs with elevated identity and requires approval")
 
         for pat in snap.approval_command_patterns:
             if pat.search(cmd):
@@ -512,7 +520,10 @@ class PolicyEngine:
         if op == "write_file":
             return self.evaluate_write_file(path=str(parameters.get("path", "")), workspace=workspace)
         if op == "execute_command":
-            return self.evaluate_execute_command(command=str(parameters.get("command", "")))
+            return self.evaluate_execute_command(
+                command=str(parameters.get("command", "")),
+                shell=parameters.get("shell"),
+            )
         if op == "restart":
             return self.evaluate_restart(target=str(parameters.get("target", "")))
         if op == "tool_call":

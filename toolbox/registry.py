@@ -12,6 +12,7 @@ from typing import Any, Awaitable, Callable, NamedTuple
 from clonoth_runtime import get_float, load_runtime_config
 
 from . import builtins as _builtins
+from . import shells as _shells
 from ._common import kill_process_group as _kill_process_group
 from ._common import safe_subprocess_env as _safe_subprocess_env
 
@@ -248,13 +249,13 @@ def _make_script_tool(*, script_path: Path, timeout_sec: float | None) -> ToolFu
                 else:
                     sub_env.pop(key, None)
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, str(script_path),
+                sys.executable, *(['-B', '-X', 'utf8'] if sys.platform == 'win32' else []), str(script_path),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=str(root) if isinstance(root, Path) else None,
                 env=sub_env,
-                start_new_session=True,
+                start_new_session=sys.platform != 'win32',
             )
             waiter = asyncio.create_task(
                 communicate_bounded(
@@ -540,15 +541,15 @@ class ToolRegistry:
             ),
             (
                 "execute_command",
-                "Execute a shell command in workspace root (policy+approval guarded; secrets are stripped from env; default timeout 90s; long-running commands may upgrade to background execution).",
-                {
+                "Execute a shell command in workspace root (policy+approval guarded; secrets are stripped from env; default timeout 90s; long-running commands may upgrade to background execution). Write the command in the syntax of the selected shell.",
+                _shells.extend_schema({
                     "type": "object",
                     "properties": {
                         "command": {"type": "string"},
                         "timeout_sec": {"type": "number", "description": "Timeout in seconds (default 90s)."},
                     },
                     "required": ["command"],
-                },
+                }),
                 _builtins.execute_command,
             ),
             (
@@ -688,7 +689,7 @@ class ToolRegistry:
         _cmd_spec = self._tool_specs.get("execute_command")
         if isinstance(_cmd_spec, dict):
             _cmd_spec["guard_op"] = "execute_command"
-            _cmd_spec["guard_params"] = ["command"]
+            _cmd_spec["guard_params"] = ["command", "shell"]
 
     def reload(self) -> int:
         """Reload external tools under tools/.

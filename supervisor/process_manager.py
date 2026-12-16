@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from clonoth_runtime import get_float, get_int, load_runtime_config
+from clonoth_runtime import engine_stop_timeout, get_int, load_runtime_config
 
 
 def _timestamp() -> str:
@@ -68,13 +68,7 @@ class ProcessManager:
 
         runtime_cfg = load_runtime_config(workspace_root)
 
-        self.stop_wait_timeout_sec = get_float(
-            runtime_cfg,
-            "supervisor.process_manager.stop_wait_timeout_sec",
-            20.0,
-            min_value=0.1,
-            max_value=60.0,
-        )
+        self.stop_wait_timeout_sec = engine_stop_timeout(runtime_cfg)
         self.engine_workers = get_int(
             runtime_cfg,
             "supervisor.process_manager.engine_workers",
@@ -144,15 +138,25 @@ class ProcessManager:
         if self.admin_token and not env.get("CLONOTH_ADMIN_TOKEN", "").strip():
             env["CLONOTH_ADMIN_TOKEN"] = self.admin_token
 
-        cmd = [sys.executable, "-m", module, "--supervisor", self.supervisor_url]
+        cmd = [sys.executable]
+        if sys.platform == 'win32':
+            cmd.extend(['-B', '-X', 'utf8'])
+        cmd.extend(['-m', module, '--supervisor', self.supervisor_url])
         if extra_args:
             cmd.extend(extra_args)
 
         creationflags = 0
         preexec_fn = None
+        control_pipe = sys.platform == 'win32' and module == 'engine'
+        if control_pipe:
+            # Windows terminate() does not run Python cleanup. Closing this pipe
+            # gives the worker a chance to report its checkpoint even without WS.
+            env['CLONOTH_ENGINE_CONTROL_PIPE'] = '1'
         if sys.platform == "win32" and new_console:
             creationflags = subprocess.CREATE_NEW_CONSOLE
-        elif sys.platform != "win32":
+        elif sys.platform == 'win32':
+            creationflags = subprocess.CREATE_NO_WINDOW
+        else:
             # Linux/macOS: 父进程退出时子进程自动收到 SIGTERM
             preexec_fn = _make_child_preexec()
 
@@ -160,11 +164,12 @@ class ProcessManager:
             cmd,
             cwd=str(self.workspace_root),
             env=env,
+            stdin=subprocess.PIPE if control_pipe else None,
             stdout=stdout,
             stderr=stderr,
             creationflags=creationflags,
             preexec_fn=preexec_fn,
-            start_new_session=True,  # engine 独立进程组，杀 engine 不波及 supervisor
+            start_new_session=sys.platform != 'win32',
         )
         self._log(f"[process_manager] spawned {name} pid={p.pid}")
         return ManagedProcess(name=name, popen=p, log_path=log_path)
@@ -190,7 +195,10 @@ class ProcessManager:
         for proc in procs:
             if proc.popen.poll() is None:
                 try:
-                    proc.popen.terminate()
+                    if sys.platform == 'win32' and getattr(proc.popen, 'stdin', None) is not None:
+                        proc.popen.stdin.close()
+                    else:
+                        proc.popen.terminate()
                 except Exception:
                     pass
                 live.append(proc)

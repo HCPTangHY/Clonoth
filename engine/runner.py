@@ -15,6 +15,7 @@ import httpx
 import yaml
 
 from clonoth_runtime import (
+    engine_stop_timeout,
     fetch_llm_secret,
     get_bool,
     get_entry_node_id,
@@ -651,6 +652,14 @@ async def wait_supervisor(
         await asyncio.sleep(interval)
 
 
+def _shutdown_budgets(config: dict[str, Any]) -> tuple[float, float]:
+    """Allow three completion attempts, 1s/2s backoff and time for process exit."""
+    outer = engine_stop_timeout(config)
+    drain = outer - min(5.0, outer / 4)
+    # Scale both requests and backoff for installations with shorter stop windows.
+    return drain, min(1.0, drain / 36.0)
+
+
 async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: str = "") -> None:
     wid = worker_id or str(uuid.uuid4())
     generation_id = str(uuid.uuid4())  # Direction 2: unique generation per engine startup
@@ -667,6 +676,7 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
 
     sup_timeout = get_float(runtime_cfg, "engine.http.client_timeout_sec", 60.0, min_value=5.0, max_value=600.0)
     llm_timeout = get_float(runtime_cfg, "providers.openai.timeout_sec", 60.0, min_value=5.0, max_value=600.0)
+    drain_timeout, shutdown_scale = _shutdown_budgets(runtime_cfg)
     poll_sec = get_float(runtime_cfg, "engine.poll_interval_sec", 1.0, min_value=0.1, max_value=60.0)
     max_workers = get_int(runtime_cfg, "engine.max_workers", 4, min_value=1, max_value=32)
 
@@ -800,6 +810,19 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
                 _loop.add_signal_handler(_sig, _request_stop)
             except (NotImplementedError, RuntimeError):
                 pass  # Windows or non-main thread
+
+        if os.environ.pop('CLONOTH_ENGINE_CONTROL_PIPE', '') == '1':
+            import threading
+
+            def watch_parent() -> None:
+                # Only a managed Windows worker has a dedicated stdin pipe.
+                try:
+                    os.read(0, 1)
+                finally:
+                    if not _loop.is_closed():
+                        _loop.call_soon_threadsafe(_request_stop)
+
+            threading.Thread(target=watch_parent, name='engine-parent', daemon=True).start()
 
         def _reap_done_tasks() -> None:
             _done = {t for t in _active if t.done()}
@@ -979,6 +1002,7 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
                             _handle_task(
                                 http, llm_http, supervisor_url, workspace_root, registry, item, wid,
                                 is_manual_cancel=lambda k: k in _manual_cancelled_tasks,
+                                shutdown_scale=shutdown_scale,
                             )
                         )
                         _active.add(_t)
@@ -1041,7 +1065,9 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
                     task.cancel()
             pending_all = {t for t in (_active | background) if not t.done()}
             if pending_all:
-                await asyncio.wait(pending_all, timeout=15.0)
+                _, unfinished = await asyncio.wait(pending_all, timeout=drain_timeout)
+                if unfinished:
+                    print(f"[engine] shutdown timeout after {drain_timeout:g}s, {len(unfinished)} tasks unfinished", flush=True)
             _reap_done_tasks()
         finally:
             metrics.close()
@@ -1083,12 +1109,14 @@ async def _handle_task(
     worker_id: str,
     *,
     is_manual_cancel: Any = None,
+    shutdown_scale: float = 1.0,
 ) -> None:
     task_id = str(item.get("task_id") or "").strip()
     execution_id = str(item.get("execution_id") or "")
     kind = str(item.get("kind") or "").strip()
     session_id = str(item.get("session_id") or "").strip()
     _hb: asyncio.Task | None = None
+    report_scale = 1.0
     sticky_token = _current_sticky_sid_var.set("")
     restart_token = current_context.set(None)
     try:
@@ -1141,6 +1169,7 @@ async def _handle_task(
         else:
             # Direction 1: engine graceful shutdown — write terminal state before exiting
             print(f"[engine] task {task_id} cancelled (engine shutdown)", flush=True)
+            report_scale = shutdown_scale
             result = cancelled_task_result(current_context.get(), str(item.get("node_id") or ""))
     except Exception as exc:
         import traceback as _tb
@@ -1158,20 +1187,26 @@ async def _handle_task(
             await asyncio.gather(_hb, return_exceptions=True)
         except asyncio.CancelledError:
             pass
+
+    report_timeout = 10.0 * report_scale
+
     async def _post_complete_shielded() -> httpx.Response:
-        _post_task = asyncio.create_task(
+        # Bound the entire request, including pool and connection waits.
+        _post_task = asyncio.create_task(asyncio.wait_for(
             http.post(
                 f"{sup_url}/v1/tasks/{task_id}/complete",
                 json={"worker_id": worker_id, "result": result,
                       **({"execution_id": execution_id} if execution_id else {})},
-                timeout=10.0,
-            )
-        )
+                timeout=report_timeout,
+            ), timeout=report_timeout,
+        ))
         while True:
             try:
                 return await asyncio.shield(_post_task)
             except asyncio.CancelledError:
-                # Never abort an already-started /complete report; finish awaiting it.
+                if _post_task.cancelled():
+                    raise
+                # A second cancellation of the caller must not interrupt an in-flight report.
                 continue
 
     # 重试 complete_task POST，防止因网络/超时导致 task 永久孤立
@@ -1184,7 +1219,7 @@ async def _handle_task(
             print(f"[engine] task {task_id} complete POST failed (attempt {_complete_attempt + 1}/3): {_ce}", flush=True)
             if _complete_attempt < 2:
                 try:
-                    await asyncio.sleep(2 ** _complete_attempt)  # 1s, 2s
+                    await asyncio.sleep((2 ** _complete_attempt) * report_scale)
                 except asyncio.CancelledError:
                     pass
     else:

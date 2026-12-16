@@ -20,6 +20,7 @@ from engine.builtin.loader import auto_discover_and_register
 from engine.hooks import HookRegistry
 from .policy import PolicyEngine
 from .session_approval import approval_action, stored_approval_rules, validate_approval_rules
+from toolbox.shells import PRIVILEGED_SHELLS, canonical_name as canonical_shell_name
 from .session import SessionMixin
 from .session_store import SessionStore
 from .task_router import TaskRouterMixin
@@ -1728,7 +1729,11 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
                                         reason=decision.reason, approval_id=pending.approval_id, trust_level=_tl)
             rules, source = self._effective_approval_rules_locked(session_id, task_id)
             name = str(parameters.get("tool_name") or "") if op == "tool_call" else str(tool_name or op)
-            if rules is not None and approval_action(rules, tool=name, operation=op, trust_level=_tl) == "allow":
+            # Privileged shells (Shizuku) keep a human step even under smart/yolo
+            # session presets: they run as another, more powerful identity.
+            privileged_shell = op == "execute_command" and canonical_shell_name(parameters.get("shell")) in PRIVILEGED_SHELLS
+            if (rules is not None and not privileged_shell
+                    and approval_action(rules, tool=name, operation=op, trust_level=_tl) == "allow"):
                 return OpRequestOut(safety_level=SafetyLevel.auto,
                                     reason=f"auto-approved: session rules ({source})", trust_level=_tl)
 

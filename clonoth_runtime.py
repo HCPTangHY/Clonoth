@@ -9,6 +9,26 @@ import httpx
 import yaml
 
 
+def sync_parent_directory(path: Path) -> None:
+    """Persist a replacement's directory entry where POSIX directory descriptors exist."""
+    if not hasattr(os, 'O_DIRECTORY'):
+        return  # Windows still flushes file contents before os.replace.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def preserve_file_mode(fd: int, path: Path) -> None:
+    """Retain Unix mode bits for an existing configuration file."""
+    if hasattr(os, 'fchmod'):
+        try:
+            os.fchmod(fd, path.stat().st_mode & 0o777)
+        except FileNotFoundError:
+            pass  # Keep the private temporary file mode for a new config.
+
+
 DEFAULT_RUNTIME_CONFIG: dict[str, Any] = {
     "version": 1,
     "engine": {
@@ -103,7 +123,7 @@ DEFAULT_RUNTIME_CONFIG: dict[str, Any] = {
     },
     "supervisor": {
         "process_manager": {
-            "stop_wait_timeout_sec": 20.0,
+            "stop_wait_timeout_sec": 45.0,
             "engine_workers": 2,
         },
     },
@@ -203,6 +223,12 @@ def get_float(data: dict[str, Any], dotted_key: str, default: float, *, min_valu
     if max_value is not None:
         val = min(max_value, val)
     return val
+
+
+def engine_stop_timeout(config: dict[str, Any]) -> float:
+    """Shared outer limit for the process manager and the Engine drain budget."""
+    return get_float(config, "supervisor.process_manager.stop_wait_timeout_sec", 45.0,
+                     min_value=0.1, max_value=60.0)
 
 
 def get_bool(data: dict[str, Any], dotted_key: str, default: bool = False) -> bool:

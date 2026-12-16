@@ -1,0 +1,27 @@
+name: cross-platform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  core-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest pytest-asyncio
+      # ponytail: Windows runs only the cross-platform suite for now; widen the
+      # list as further modules are verified on Windows.
+      - name: Cross-platform tests
+        run: python -m pytest -q tests/test_cross_platform_shells.py

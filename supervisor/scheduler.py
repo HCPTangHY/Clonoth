@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import signal
 import subprocess
 import threading
 import time
@@ -22,7 +20,7 @@ from typing import Any, TYPE_CHECKING
 import yaml
 
 from engine.context_store import cleanup_old_contexts
-from toolbox._common import safe_subprocess_env
+from toolbox._common import decode_process_output, kill_process_tree, safe_subprocess_env
 
 
 if TYPE_CHECKING:
@@ -291,7 +289,7 @@ class SchedulerThread:
                 log.warning(f"[scheduler] script {sid}: still running, skipping")
                 return
             self._running_scripts.add(sid)
-        proc: subprocess.Popen[str] | None = None
+        proc: subprocess.Popen[bytes] | None = None
         try:
             timeout = int(s.get("timeout") or 30)
             silent = bool(s.get("silent", True))
@@ -303,17 +301,14 @@ class SchedulerThread:
                 shell=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
                 cwd=str(self._workspace_root),
                 env=safe_subprocess_env(),
                 start_new_session=True,
             )
             try:
-                stdout_raw, stderr_raw = proc.communicate(timeout=timeout)
+                stdout_bytes, stderr_bytes = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
+                if not kill_process_tree(proc.pid):
                     try:
                         proc.kill()
                     except Exception:
@@ -324,6 +319,8 @@ class SchedulerThread:
                     pass
                 log.error(f"[scheduler] script {sid}: timed out after {timeout}s")
                 return
+            stdout_raw = decode_process_output(stdout_bytes)
+            stderr_raw = decode_process_output(stderr_bytes)
             if stderr_raw and stderr_raw.strip():
                 log.warning(f"[scheduler] script {sid} stderr: {stderr_raw.strip()[:500]}")
             if proc.returncode != 0:

@@ -58,6 +58,14 @@ def test_admin_restart_seals_after_stop_only_and_deduplicates_request(tmp_path, 
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('outer', [0.1, 10.0, 20.0, 45.0, 60.0])
+def test_completion_retries_fit_within_the_engine_drain_and_process_deadline(outer):
+    from engine.runner import _shutdown_budgets
+    drain, scale = _shutdown_budgets({'supervisor': {'process_manager': {'stop_wait_timeout_sec': outer}}})
+    assert 0 < (3 * 10 + 1 + 2) * scale < drain < outer
+    assert _shutdown_budgets({}) == (40.0, 1.0)
+
+
 def test_process_manager_stops_engines_in_parallel_and_kills_only_survivors(tmp_path):
     from subprocess import TimeoutExpired
     from supervisor.process_manager import ManagedProcess, ProcessManager
@@ -90,7 +98,7 @@ def test_process_manager_stops_engines_in_parallel_and_kills_only_survivors(tmp_
 
     with patch('supervisor.process_manager.atexit.register'), patch.object(ProcessManager, '_install_signal_handlers'):
         pm = ProcessManager(supervisor_url='http://127.0.0.1:8765', workspace_root=tmp_path, log_dir=tmp_path / 'logs')
-    assert pm.stop_wait_timeout_sec == 20.0
+    assert pm.stop_wait_timeout_sec == 45.0
     pm.stop_wait_timeout_sec = 0.05
     p1 = FakePopen(101, hangs=False)
     p2 = FakePopen(102, hangs=True)

@@ -128,5 +128,5 @@ shell:
 
 supervisor:
   process_manager:
-    stop_wait_timeout_sec: 20.0
+    stop_wait_timeout_sec: 45.0  # Engine 默认用 40 秒收尾，留出 5 秒退出进程
     engine_workers: 2

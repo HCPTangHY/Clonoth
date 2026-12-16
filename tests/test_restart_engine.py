@@ -163,6 +163,35 @@ def test_handle_task_cancellation_reports_runtime_not_only_terminal_error(tmp_pa
     asyncio.run(run())
 
 
+def test_short_shutdown_wait_still_allows_three_checkpoint_attempts(tmp_path, monkeypatch):
+    async def run():
+        started = asyncio.Event()
+        reports = []
+        drain, scale = runner._shutdown_budgets({'supervisor': {'process_manager': {'stop_wait_timeout_sec': 2}}})
+
+        async def node(**kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        async def request(req):
+            reports.append(req.extensions['timeout']['read'])
+            if len(reports) < 3:
+                await asyncio.Event().wait()
+            return httpx.Response(200, json={})
+
+        monkeypatch.setattr(runner, '_run_node_task', node)
+        monkeypatch.setattr(runner, 'fetch_llm_secret', AsyncMock(return_value={}))
+        monkeypatch.setattr(runner, 'normalize_llm_secret', lambda _: ('', '', ''))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(request)) as http:
+            work = asyncio.create_task(runner._handle_task(http, http, 'http://sup', tmp_path, None,
+                {'task_id': 't', 'kind': 'node', 'node_id': 'n', 'session_id': 's'}, 'w', shutdown_scale=scale))
+            await asyncio.wait_for(started.wait(), 1)
+            work.cancel()
+            await asyncio.wait_for(work, drain)
+        assert reports == [10 * scale] * 3
+    asyncio.run(run())
+
+
 def test_worker_loop_manual_cancel_and_restart_immediately_interrupt_inflight_requests(tmp_path, monkeypatch):
     import json
     import time
@@ -424,6 +453,9 @@ def test_duplicate_manual_cancels_and_shutdown_do_not_abort_complete_post(tmp_pa
         ws_queue: asyncio.Queue = asyncio.Queue()
 
         class FakeWS:
+            async def send(self, message):
+                assert json.loads(message) == {'last_seq': 0}
+
             async def __aenter__(self):
                 return self
 

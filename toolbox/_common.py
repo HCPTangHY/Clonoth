@@ -4,8 +4,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import locale
 import os
 import signal
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -19,26 +22,95 @@ from .context import APPROVAL_FAILURE_STATUSES, ToolContext
 # ---------------------------------------------------------------------------
 
 
+def kill_process_tree(pid: int) -> bool:
+    """Kill one process and its descendants. Returns True when a kill was sent."""
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1:
+        return False
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+            return True
+        except (OSError, subprocess.SubprocessError):
+            return False
+    try:
+        pgid = os.getpgid(pid)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    if pgid <= 1 or pgid == os.getpgrp():
+        return False
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
 def kill_process_group(proc: "asyncio.subprocess.Process") -> None:
-    """Kill the entire process group to avoid orphaned children holding pipes.
+    """Kill the entire process tree to avoid orphaned children holding pipes.
 
     Why: proc.kill() only kills the direct child (shell). Grandchild processes
     (e.g. PM2 daemon) inherit stdout/stderr pipe fds. communicate() waits for
     pipe EOF, so if grandchildren still hold the pipe, the gather(waiter) hangs
-    forever. Using start_new_session=True + os.killpg kills the whole tree.
+    forever. How: POSIX kills the session created by start_new_session, Windows
+    uses taskkill /T. Purpose: one call covers both platforms.
     """
+    if kill_process_tree(getattr(proc, "pid", 0) or 0):
+        return
+    with contextlib.suppress(Exception):
+        proc.kill()
+
+
+def _output_encodings() -> tuple[str, ...]:
+    encodings = ["utf-8"]
+    candidates = []
     try:
-        pgid = os.getpgid(proc.pid)
-        if pgid > 1 and pgid != os.getpgrp():
-            os.killpg(pgid, signal.SIGKILL)
-        else:
-            proc.kill()
-    except (ProcessLookupError, PermissionError, OSError):
-        # Fallback: kill just the direct process if killpg fails
+        candidates.append(locale.getpreferredencoding(False))
+    except Exception:
+        pass
+    if sys.stdout is not None:
+        candidates.append(getattr(sys.stdout, "encoding", "") or "")
+    if os.name == "nt":
+        # Legacy code pages for non-Python children: cmd writes pipes in the
+        # OEM (console) code page, many native tools use the ANSI one. On
+        # Chinese Windows both are cp936.
+        candidates.extend(("oem", "mbcs"))
+    seen = {"utf8"}
+    for enc in candidates:
+        key = str(enc or "").strip().lower().replace("-", "").replace("_", "")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        encodings.append(str(enc))
+    return tuple(encodings)
+
+
+def decode_process_output(data: bytes) -> str:
+    """Decode child output: UTF-8 first, then the host's legacy code page.
+
+    Why: a Windows console emits the OEM/ANSI code page (for example cp936)
+    while a UTF-8 toolchain emits UTF-8; decoding everything as UTF-8 turned
+    Chinese Windows output into replacement characters. How: try each candidate
+    encoding in order and keep the first that decodes cleanly. Purpose: readable
+    output on both platforms without changing what children emit.
+    """
+    if not data:
+        return ""
+    for enc in _output_encodings():
         try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
+            return data.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode("utf-8", errors="replace")
 
 
 async def _read_stream_bounded(
@@ -167,6 +239,9 @@ def safe_subprocess_env() -> dict[str, str]:
     accidental leakage from command execution.
     """
     env = os.environ.copy()
+    # Python children of another interpreter would otherwise write their JSON
+    # output in the host code page (for example cp936) instead of UTF-8.
+    env.setdefault("PYTHONUTF8", "1")
     for k in list(env.keys()):
         ku = k.upper()
         if ku in _SENSITIVE_ENV_KEYS_UPPER:

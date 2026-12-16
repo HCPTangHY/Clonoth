@@ -17,7 +17,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 
-from clonoth_runtime import resolve_env_ref
+from clonoth_runtime import preserve_file_mode, resolve_env_ref
 
 logger = logging.getLogger(__name__)
 
@@ -260,10 +260,7 @@ def save_raw_config_content(workspace_root: Path, text: str) -> None:
             prefix=f".{p.name}.", suffix=".tmp", delete=False,
         ) as stream:
             tmp = Path(stream.name)
-            try:
-                os.fchmod(stream.fileno(), p.stat().st_mode & 0o777)
-            except FileNotFoundError:
-                pass  # New configs retain the temporary file's private mode.
+            preserve_file_mode(stream.fileno(), p)
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())

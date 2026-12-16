@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
 
-from clonoth_runtime import get_int, load_runtime_config
+from clonoth_runtime import get_int, load_runtime_config, sync_parent_directory
 
 from engine.hooks.types import HookResult
 from .goal_review import ReviewInputError, build_input, review_cache_blocks
@@ -172,11 +172,7 @@ class GoalService:
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(name, path)
-                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                sync_parent_directory(path)
             finally:
                 Path(name).unlink(missing_ok=True)
             data.update(revision=saved["revision"], updated_at=saved["updated_at"])

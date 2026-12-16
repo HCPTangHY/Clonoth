@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import atexit
-import fcntl
 import json
 import logging
 import os
@@ -15,6 +14,32 @@ from typing import Any
 import yaml
 
 log = logging.getLogger(__name__)
+
+try:  # POSIX
+    import fcntl as _fcntl
+except ImportError:  # Windows
+    _fcntl = None
+    import msvcrt as _msvcrt
+
+
+def _lock_exclusive(handle) -> None:
+    """Block until this process holds the cross-process sidecar lock.
+
+    POSIX uses flock; Windows locks the first byte with msvcrt (the lock file
+    is opened in append mode and may be empty, which locking allows). Both are
+    released when the handle closes.
+    """
+    if _fcntl is not None:
+        _fcntl.flock(handle, _fcntl.LOCK_EX)
+        return
+    handle.seek(0)
+    while True:
+        try:
+            _msvcrt.locking(handle.fileno(), _msvcrt.LK_LOCK, 1)
+            return
+        except OSError:
+            # LK_LOCK gives up after ~10 s of retries; keep waiting like flock.
+            continue
 _lock = threading.Lock()
 _pending: dict[Path, dict[str, str | None]] = {}
 _last_flush: dict[Path, float] = {}
@@ -73,7 +98,7 @@ def _flush_locked(root: Path) -> None:
     # Merge only our changes under a process-shared lock; Dream never rewrites
     # a filtered view of the file. Other namespaces' timestamps stay intact.
     with (directory / ".hit_cache.lock").open("a") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX)
+        _lock_exclusive(guard)
         data = read_hits(root)
         for key, timestamp in changes.items():
             if timestamp is None or not _scoped_entry_exists(root, key):

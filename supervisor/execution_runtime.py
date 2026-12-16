@@ -17,6 +17,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
+from clonoth_runtime import sync_parent_directory
+
 from .types import TaskKind, TaskStatus
 
 log = logging.getLogger(__name__)
@@ -153,11 +155,7 @@ class ExecutionRuntime:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(path, self._path)
-            directory = os.open(self._path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            sync_parent_directory(self._path)
         finally:
             Path(path).unlink(missing_ok=True)
 

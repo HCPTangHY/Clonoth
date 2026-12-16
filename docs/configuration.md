@@ -63,6 +63,15 @@ provider 实现由 `providers/` 包自动发现。新增 provider 文件时，�
 
 - `execute_command.default_timeout_sec`：命令默认超时。
 - `execute_command.max_output_chars`：命令输出最大内联字符数。
+
+`execute_command` 的 `shell` 参数由模型按次选择，取值只包含本机检测到的 shell，缺省时使用平台默认：
+
+| 平台 | 默认 | 其他可用值（检测到才出现） |
+|---|---|---|
+| Linux / macOS / Android | `sh` | `bash`；Android 上检测到 `rish` 时还有 `shizuku` |
+| Windows | `cmd` | `powershell`、`pwsh`、`gitbash`（Git for Windows 的 bash；请求 `bash` 时自动对应） |
+
+`shizuku` 通过 Shizuku 的 `rish` 以 Android shell 用户身份执行命令，可访问 `Android/data` 等目录。该 shell 在策略层和会话自动审批规则中都强制人工审批，`execute_command.default: auto` 与 smart/yolo 预设均不会放行。
 - `git.diff_max_chars`：Git diff 最大字符数。
 - `search.max_file_size_bytes`：搜索时单文件大小上限。
 - `search.max_matches`：搜索最大匹配数量。

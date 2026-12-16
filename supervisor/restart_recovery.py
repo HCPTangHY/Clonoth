@@ -14,6 +14,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from clonoth_runtime import sync_parent_directory
+
 from ._helpers import _now
 from .types import Approval, Task, TaskKind, TaskStatus
 
@@ -40,11 +42,7 @@ class RestartRecovery:
                 out.flush()
                 os.fsync(out.fileno())
             os.replace(filename, self.path)
-            directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            sync_parent_directory(self.path)
         finally:
             Path(filename).unlink(missing_ok=True)
 

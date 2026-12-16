@@ -16,6 +16,8 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
+from clonoth_runtime import sync_parent_directory
+
 from engine.hooks.types import HookResult
 
 STATUSES = ("pending", "in_progress", "completed", "blocked", "cancelled")
@@ -222,11 +224,7 @@ def save_list(root: Path, data: dict) -> None:
             target.flush()
             os.fsync(target.fileno())
         os.replace(name, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_parent_directory(path)
     finally:
         Path(name).unlink(missing_ok=True)
 
