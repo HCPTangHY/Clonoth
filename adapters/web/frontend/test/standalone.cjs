@@ -74,11 +74,10 @@ async function supervisor(t, site, name) {
   return { name, origin, token, requests, ws: origin.replace(/^http/, 'ws') + '/v1/ws' };
 }
 
-test('standalone Web keeps each server, panel and event stream separate', { timeout: 45000 }, async t => {
+async function serveClient(t, staticRequests = []) {
   const root = path.resolve(__dirname, '../dist-standalone');
-  const staticRequests = [];
   const mime = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.png': 'image/png', '.jpg': 'image/jpeg' };
-  const site = await listen(t, async (req, res) => {
+  return listen(t, async (req, res) => {
     const pathname = new URL(req.url, 'http://localhost').pathname;
     staticRequests.push({ pathname, auth: req.headers.authorization });
     const file = path.resolve(root, '.' + (pathname === '/' ? '/index.html' : pathname));
@@ -88,6 +87,11 @@ test('standalone Web keeps each server, panel and event stream separate', { time
       res.writeHead(200, { 'Content-Type': mime[path.extname(file)] || 'application/octet-stream' }).end(body);
     } catch { res.writeHead(404).end(); }
   });
+}
+
+test('standalone Web keeps each server, panel and event stream separate', { timeout: 45000 }, async t => {
+  const staticRequests = [];
+  const site = await serveClient(t, staticRequests);
   const a = await supervisor(t, site, 'alpha');
   const b = await supervisor(t, site, 'beta');
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium' });
@@ -169,4 +173,52 @@ test('standalone Web keeps each server, panel and event stream separate', { time
   }
   assert.deepEqual(staticRequests.filter(r => r.pathname.startsWith('/v1/') || r.auth), []);
   assert.deepEqual(errors, []);
+});
+
+test('desktop focus retries health and only replaces a stale socket', { timeout: 15000 }, async t => {
+  const site = await serveClient(t);
+  const server = await supervisor(t, site, 'desktop');
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium' });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(6000);
+  let sockets = 0;
+  let onReplacement;
+  await page.routeWebSocket(/.*/, () => {
+    sockets++;
+    onReplacement?.();
+  });
+  await page.addInitScript(({ origin, token }) => {
+    window.__CLONOTH_DESKTOP_SERVER__ = origin;
+    window.__CLONOTH_WINDOW_ID__ = 'remote-test';
+    window.clonothDesktop = { list: async () => ({ servers: [] }) };
+    localStorage.setItem('clonoth_admin_token:' + origin, token);
+  }, { origin: server.origin, token: server.token });
+  await page.goto(site);
+  const status = page.getByRole('button', { name: /^服务器连接，/ });
+  await page.getByRole('button', { name: /服务器连接，.*已连接/ }).waitFor();
+  const probe = async (ok, label) => {
+    await page.evaluate(async ok => {
+      const fetch = window.fetch;
+      window.fetch = (url, init) => String(url).endsWith('/v1/health')
+        ? Promise.resolve(new Response('{}', { status: ok ? 200 : 503 })) : fetch(url, init);
+      window.dispatchEvent(new Event('focus'));
+      window.fetch = fetch;
+      await new Promise(requestAnimationFrame);
+    }, ok);
+    assert.equal((await status.getAttribute('aria-label')).split('，').at(-1), label);
+  };
+  for (const ok of [false, false, true, false, false]) await probe(ok, '已连接');
+  await probe(false, '已断开');
+  await probe(true, '已连接');
+  assert.equal(sockets, 1);
+  const replaced = new Promise(resolve => { onReplacement = resolve; });
+  await page.evaluate(() => {
+    const now = Date.now() + 66000;
+    Date.now = () => now;
+    window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await replaced;
+  assert.equal(sockets, 2);
 });

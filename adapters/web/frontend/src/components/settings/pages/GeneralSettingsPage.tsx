@@ -6,7 +6,7 @@ import { useEffect, useState } from 'react';
 
 import { checkAdminAuth, checkHealth, getModelConfig, getNodes } from '../../../api/supervisorClient';
 import { android, androidCall } from '../../../api/android';
-import { remoteOrigin, serverOrigin } from '../../../api/connection';
+import { desktop, remoteOrigin, serverOrigin } from '../../../api/connection';
 import { ServerPicker } from '../../auth/ServerPicker';
 import { useChatStore } from '../../../store/chatStore';
 import { closeDesktopNotifications, DESKTOP_PREF, desktopEnabled } from '../../../store/notifications';
@@ -88,6 +88,8 @@ export const GeneralSettingsPage = () => {
     // should not show a stale status immediately after navigation. How: call the
     // same health endpoint on mount and update the shared connection flag. Purpose:
     // the status card reflects the current Supervisor state.
+    // On desktop only the main window's health loop counts consecutive failures.
+    if (desktop) return;
     checkHealth()
       .then(() => setConnected(true))
       .catch(() => setConnected(false));

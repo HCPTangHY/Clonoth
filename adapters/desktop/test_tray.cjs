@@ -136,7 +136,15 @@ async function bridge(browser) {
   assert.deepEqual(calls.filter(([name]) => name === 'desktop_open_link'),
     Array(3).fill(['desktop_open_link', {url:'https://example.org/doc?v=2&lang=zh#part'}]));
   assert.equal(page.url(), origin + '/web/');
-  await page.evaluate(() => window.clonothDesktop.poll(17));
+  await page.evaluate(async () => {
+    const timeout = AbortSignal.timeout;
+    window.timeouts = [];
+    AbortSignal.timeout = ms => { window.timeouts.push(ms); return timeout(ms); };
+    await window.clonothDesktop.poll(0);
+    await window.clonothDesktop.poll(17);
+    AbortSignal.timeout = timeout;
+  });
+  assert.deepEqual(await page.evaluate(() => window.timeouts), [5000, 5000, 2200, 2200]);
   assert.deepEqual(calls.at(-1),['desktop_status',{status,request:17,stopFailed:false}]);
   await page.evaluate(() => window.clonothDesktop.downloads(2, 45, 49152, 109226));
   assert.deepEqual(calls.at(-1), ['desktop_downloads', {count:2,percent:45,received:49152,total:109226}]);

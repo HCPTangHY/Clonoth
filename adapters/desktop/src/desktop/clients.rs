@@ -361,6 +361,9 @@ fn spawn(app: &AppHandle, slot: Saved, replace: Option<String>, minimized: bool)
     if server.origin.is_empty() && matches!(s.local, Local::Stopped | Local::Failed) {
         s.local = Local::Starting;
     }
+    if !s.clients.values().any(|c| c.server.id == server.id) {
+        s.outages.remove(&server.id);
+    }
     s.clients.insert(
         slot.id.clone(),
         Client {
@@ -546,11 +549,9 @@ pub(super) fn tick(app: &AppHandle) {
         }
         // Poll one client per server. Probe its peers only if all reports went stale.
         let stale = c.updated.elapsed() > Duration::from_secs(18);
-        if stale && c.status.service != Service::Offline {
-            c.status = Status {
-                service: Service::Offline,
-                ..Default::default()
-            };
+        // A suspended WebView cannot report. Probe again without counting an HTTP failure.
+        if stale && c.status.service == Service::Online {
+            c.status = Status::default();
             changed = true;
         }
         if !c.saved.hidden {

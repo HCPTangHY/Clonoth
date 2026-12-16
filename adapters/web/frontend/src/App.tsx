@@ -10,11 +10,11 @@
 // remains a small composition root instead of a business-routing file.
 import { useEffect } from 'react';
 
-import { checkHealth, disconnectGlobalWS, resetConversation } from './api/supervisorClient';
+import { checkHealth, disconnectGlobalWS, needsSocketRecovery, resetConversation } from './api/supervisorClient';
 import { android } from './api/android';
 import { startEventPump } from './store/eventPump';
 import { LoginPage } from './components/auth/LoginPage';
-import { desktopWindowId, needsServer, tokenKey } from './api/connection';
+import { desktop, desktopWindowId, needsServer, tokenKey } from './api/connection';
 import { reportWindowContext } from './store/desktopWindow';
 import { ServerPicker } from './components/auth/ServerPicker';
 import { AppLayout } from './components/layout';
@@ -87,18 +87,21 @@ const MainApp = () => {
   // 完成（停泵 + 清私有会话缓存 + startupLoaded=false）；MainApp 不重复建 socket。
   useEffect(() => {
     useChatStore.getState().loadStartup();
-    if (!android) return;
+    if (!android && !desktop) return;
     // A suspended WebView may report OPEN long after the server has closed
     // the socket. Reuse the store's history, notification and approval recovery.
     const resume = () => {
       if (document.hidden || !useSettingsStore.getState().isAuthenticated) return;
+      if (desktop && !needsSocketRecovery()) return;
       disconnectGlobalWS();
       useChatStore.setState({ connectionStatus: 'reconnecting' });
       startEventPump(useChatStore.setState, useChatStore.getState);
     };
     document.addEventListener('visibilitychange', resume);
     window.addEventListener('online', resume);
+    if (desktop) window.addEventListener('focus', resume);
     return () => {
+      if (desktop) window.removeEventListener('focus', resume);
       document.removeEventListener('visibilitychange', resume);
       window.removeEventListener('online', resume);
     };
@@ -118,17 +121,28 @@ const MainApp = () => {
   // Sidebar and SettingsSidebar share a current Supervisor health indicator.
   const { setConnected } = useSettingsStore();
   useEffect(() => {
+    let failures = 0;
+    let revision = 0;
     const check = async () => {
+      const current = ++revision;
       try {
-        await checkHealth();
+        await checkHealth(desktop ? AbortSignal.timeout(5000) : undefined);
+        if (desktop && current !== revision) return;
+        failures = 0;
         setConnected(true);
       } catch {
-        setConnected(false);
+        if (desktop && current !== revision) return;
+        if (!desktop || ++failures >= 3) setConnected(false);
       }
     };
     check();
     const iv = setInterval(check, 10000);
-    return () => clearInterval(iv);
+    if (desktop) window.addEventListener('focus', check);
+    return () => {
+      ++revision;
+      clearInterval(iv);
+      if (desktop) window.removeEventListener('focus', check);
+    };
   }, [setConnected]);
 
   const handleSend = async (text: string, attachments?: Attachment[]) => {

@@ -1,5 +1,42 @@
 //! Taskbar policy shared by the Windows host and portable regression tests.
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    Retry,
+    Offline,
+    Alert,
+}
+
+// One streak per server. Only a fresh failed probe can trigger a notification.
+pub struct Outage {
+    first: Instant,
+    failures: u8,
+    notify: bool,
+}
+
+impl Outage {
+    pub fn new(now: Instant, was_online: bool) -> Self {
+        Self {
+            first: now,
+            failures: 0,
+            notify: was_online,
+        }
+    }
+
+    pub fn failed(&mut self, now: Instant) -> Failure {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures < 3 {
+            return Failure::Retry;
+        }
+        if self.notify && now.duration_since(self.first) >= Duration::from_secs(30) {
+            self.notify = false;
+            return Failure::Alert;
+        }
+        Failure::Offline
+    }
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Flash {
@@ -82,6 +119,24 @@ impl Attention {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnect_needs_three_failures_and_thirty_seconds() {
+        use Failure::*;
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut outage = Outage::new(start, true);
+        assert_eq!(outage.failed(start), Retry);
+        assert_eq!(outage.failed(at(6)), Retry);
+        assert_eq!(outage.failed(at(12)), Offline);
+        assert_eq!(outage.failed(at(29)), Offline);
+        assert_eq!(outage.failed(at(30)), Alert);
+        assert_eq!(outage.failed(at(60)), Offline);
+        let mut startup = Outage::new(start, false);
+        assert_eq!(startup.failed(start), Retry);
+        assert_eq!(startup.failed(at(31)), Retry);
+        assert_eq!(startup.failed(at(37)), Offline);
+    }
 
     #[test]
     fn user_events_only() {

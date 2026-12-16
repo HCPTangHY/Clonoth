@@ -129,6 +129,7 @@ struct State {
     checking: Option<String>,
     remember_exit: bool,
     notices: VecDeque<(String, String)>,
+    outages: BTreeMap<String, attention::Outage>,
     exiting: bool,
 }
 
@@ -232,6 +233,7 @@ pub fn install(
             checking: None,
             remember_exit: false,
             notices: VecDeque::new(),
+            outages: BTreeMap::new(),
             exiting: false,
         }),
     });
@@ -307,6 +309,7 @@ pub fn window_event(window: &Window, event: &WindowEvent) {
                 s.last = Some(id.into());
                 drop(s);
                 tray::stop_flash(app, id, None);
+                eval(app, id, "poll(0)");
             }
         }
         WindowEvent::Destroyed => {
@@ -481,22 +484,43 @@ pub fn desktop_status(
     if request != 0 && !checked {
         return enabled;
     }
-    let Some(c) = s.clients.get_mut(window.label()) else {
+    let Some(c) = s.clients.get(window.label()) else {
         return false;
     };
-    if !c.server.origin.is_empty() {
-        status.local = false;
-    }
-    let changed = c.status != status;
-    let disconnected = c.status.service == Service::Online && status.service == Service::Offline;
     let local = c.server.origin.is_empty();
     let server = c.server.id.clone();
-    c.status = status;
-    c.updated = Instant::now();
-    if changed && status.service == Service::Online {
-        s.notices
-            .retain(|(key, event)| key != &server || event != "disconnect");
+    if !local {
+        status.local = false;
     }
+    // A failed exit check must require confirmation even during the grace period.
+    if checked && status.service == Service::Offline {
+        drop(s);
+        panel::checked(app, request, Status::default());
+        return enabled;
+    }
+    let now = Instant::now();
+    let previous = s
+        .latest(&server)
+        .map(|peer| peer.status)
+        .unwrap_or_default();
+    let mut disconnected = false;
+    if status.service == Service::Offline {
+        let outage = s
+            .outages
+            .entry(server.clone())
+            .or_insert_with(|| attention::Outage::new(now, previous.service == Service::Online));
+        match outage.failed(now) {
+            attention::Failure::Retry => status = previous,
+            attention::Failure::Offline => (),
+            attention::Failure::Alert => disconnected = true,
+        }
+    } else {
+        s.outages.remove(&server);
+    }
+    let c = s.clients.get_mut(window.label()).unwrap();
+    let changed = previous != status || c.status != status;
+    c.status = status;
+    c.updated = now;
     drop(s);
     if checked {
         panel::checked(app, request, status);
@@ -506,14 +530,8 @@ pub fn desktop_status(
         panel::update(app);
     }
     if disconnected {
-        tray::notice(
-            app,
-            window.label(),
-            "disconnect",
-            0,
-            Some("disconnect".into()),
-            None,
-        );
+        // Outage already limits this to one notification across all windows.
+        tray::notice(app, window.label(), "disconnect", 0, None, None);
     }
     if stop_failed && local {
         crate::report(

@@ -36,11 +36,11 @@
   const cu = '/plugins/computer_use/';
   let revision = 0;
 
-  async function api(path, method = 'GET') {
+  async function api(path, method = 'GET', timeout = 2200) {
     const auth = token();
     if (!auth) throw 401;
     const response = await fetch(server + '/v1' + path, {
-      method, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(2200),
+      method, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(timeout),
       headers: { Authorization: `Bearer ${auth}` },
     });
     if (!response.ok) throw response.status;
@@ -53,8 +53,11 @@
     const status = { service: 'locked', tasks: 0, approvals: 0, granted: false, local: false, cu_known: false };
     if (auth) {
       try {
+        // Exit checks have a separate three-second native deadline.
+        const timeout = request ? 2200 : 5000;
         const [summary, device] = await Promise.all([
-          api('/admin/state'), api(cu + 'status').catch(error => error === 404 ? { running: false } : null),
+          api('/admin/state', 'GET', timeout),
+          api(cu + 'status', 'GET', timeout).catch(error => error === 404 ? { running: false } : null),
         ]);
         const { running, pending, suspended } = summary.tasks;
         const approvals = summary.approvals.pending;

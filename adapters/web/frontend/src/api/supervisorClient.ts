@@ -210,6 +210,13 @@ export async function postInbound(params: {
 // route each SupervisorEvent by event.session_id. Purpose: realtime delivery no
 // longer depends on the fragile in-memory polling buffer or on the selected chat.
 let _globalWs: WebSocket | null = null;
+let lastSocketActivity = 0;
+
+// The Supervisor sends a ping every 30 seconds on an idle stream. Allow two
+// missed heartbeats before replacing a socket the WebView still reports open.
+export function needsSocketRecovery(): boolean {
+  return !_globalWs || _globalWs.readyState >= 2 || Date.now() - lastSocketActivity > 65_000;
+}
 let _globalWsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let _globalWsReconnectDelay = 1000;
 
@@ -232,8 +239,11 @@ export function connectGlobalWS(
   const _wsToken = getStoredAdminToken();
   const ws = new WebSocket(supervisorSocketUrl(serverOrigin || window.location.origin));
   _globalWs = ws;
+  lastSocketActivity = Date.now();
 
   ws.onopen = () => {
+    if (_globalWs !== ws) return;
+    lastSocketActivity = Date.now();
     // [2026-06-03] Why: /v1/ws uses a global sequence cursor, unlike the old
     // per-session endpoint. How: authenticate via first-frame JSON before
     // sending the latest known EventLog seq so JWT never leaks into URL logs.
@@ -246,9 +256,11 @@ export function connectGlobalWS(
   };
 
   ws.onmessage = (msgEvent) => {
+    if (_globalWs !== ws) return;
+    lastSocketActivity = Date.now();
     try {
       const data = JSON.parse(msgEvent.data);
-      if (_globalWs !== ws || data.type === 'ping') return;
+      if (data.type === 'ping') return;
       onEvent(data as SupervisorEvent);
     } catch {
       // [2026-06-03] Why: the global stream is append-only and should tolerate
@@ -321,8 +333,8 @@ export interface HealthState {
   uptime_seconds?: number;
 }
 
-export async function checkHealth(): Promise<HealthState> {
-  const resp = await apiFetch('/health');
+export async function checkHealth(signal?: AbortSignal): Promise<HealthState> {
+  const resp = await apiFetch('/health', { signal });
   return resp.json();
 }
 
