@@ -575,8 +575,33 @@ class ResponsesTransportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(retried_items[1]["call_id"], "call_x")
                 self.assertEqual(retried_items[2]["call_id"], "call_x")
 
+    async def test_terminal_event_does_not_wait_for_http_eof(self):
+        class TruncatedTail(httpx.AsyncByteStream):
+            def __init__(self, event):
+                self.event = event
+                self.read_past_completion = False
+
+            async def __aiter__(self):
+                yield ("data: " + json.dumps(self.event) + "\n\n").encode()
+                self.read_past_completion = True
+                raise httpx.RemoteProtocolError("incomplete chunked read")
+
+        for kind in ("response.completed", "response.done"):
+            with self.subTest(kind=kind):
+                stream = TruncatedTail({"type": kind, "response": completion([output_call()])})
+                transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+                async with httpx.AsyncClient(transport=transport) as http:
+                    response = await provider(http).chat_stream(messages=[])
+                self.assertTrue(response.ok, response.error)
+                self.assertFalse(stream.read_past_completion)
+                self.assertEqual([t.id for t in response.tool_calls], ["call_a"])
+                self.assertEqual(response.usage["prompt_tokens"], 10)
+
     async def test_incomplete_and_truncated_streams_fail(self):
         for events in (
+            [{"type": "response.output_item.done", "output_index": 0, "item": output_call()}],
+            [{"type": "response.done", "response": {"status": "failed", "output": [output_call()]}}],
+            [{"type": "response.completed", "response": None}],
             [{"type": "response.output_text.delta", "delta": "partial"}],
             [{"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}}],
         ):

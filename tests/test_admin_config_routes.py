@@ -90,6 +90,29 @@ class AdminConfigRouteTests(unittest.TestCase):
         self._env_patch.stop()
         self._tmp.cleanup()
 
+    def test_uploaded_image_reaches_responses_as_image(self) -> None:
+        from io import BytesIO
+        from PIL import Image
+        from engine.attachments import build_multimodal_content, prepare_messages_for_llm
+        from providers.openai_responses import OpenAIResponsesProvider
+
+        image = BytesIO()
+        Image.new('RGB', (8, 8), 'red').save(image, 'PNG')
+        response = self.client.post(
+            '/v1/attachments/upload', params={'conversation_key': r'web:测试\session'},
+            files={'file': ('image.png', image.getvalue(), 'image/png')}, headers=self.jwt_hdr,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        attachment = response.json()
+        self.assertTrue(attachment['path'].startswith('data/attachments/web_测试_session/'))
+        self.assertNotIn('\\', attachment['path'])
+        content = build_multimodal_content('image?', [attachment], workspace_root=self.ws)
+        messages = prepare_messages_for_llm([{'role': 'user', 'content': content}], self.ws)
+        provider = OpenAIResponsesProvider(http=None, api_key='test', base_url='https://example.invalid/v1', model='test')
+        parts = provider.build_payload(messages)['input'][0]['content']
+        self.assertEqual([p['type'] for p in parts], ['input_text', 'input_image'])
+        self.assertTrue(parts[1]['image_url'].startswith('data:image/'))
+
     def test_http_header_token_required(self) -> None:
         r = self.client.get("/v1/config?token=test-machine-token-xyz")
         self.assertEqual(r.status_code, 401)

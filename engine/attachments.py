@@ -149,6 +149,11 @@ def _is_claimed_raster_image(ext: str, declared_mime: str, declared_type: str) -
     )
 
 
+def _upload_path(path: str) -> str:
+    """Read legacy Windows upload references before applying the usual path checks."""
+    return path.replace("\\", "/") if path.startswith("data\\attachments\\") else path
+
+
 def _is_allowed_attachment_path(rel_path: str) -> bool:
     """Accept relative data/ paths; resolved containment is checked before I/O."""
     path = Path(rel_path)
@@ -205,6 +210,7 @@ def _is_protected_data_target(data_rel: Path) -> bool:
 
 def _resolve_attachment_path(rel_path: str, workspace_root: Path) -> Path:
     """Reject traversal, symlinks leaving data/, and protected credential/state files."""
+    rel_path = _upload_path(rel_path)
     if not _is_allowed_attachment_path(rel_path):
         raise ValueError("path is outside allowed data/ directory")
     root = workspace_root.resolve()
@@ -384,7 +390,7 @@ def attachments_to_content_parts(
     for att in attachments:
         if not isinstance(att, dict):
             continue
-        path = str(att.get("path") or "").strip()
+        path = _upload_path(str(att.get("path") or "").strip())
         if not path or not _is_allowed_attachment_path(path):
             continue
 

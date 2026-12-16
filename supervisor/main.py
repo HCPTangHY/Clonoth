@@ -156,6 +156,8 @@ def main() -> None:
     # restart chain.
     _port_ready = False
     _resolved_port = args.port
+    # Workers inherit the launch mode even when the supervisor respawns them.
+    os.environ['_CLONOTH_DESKTOP'] = '1' if args.desktop and sys.platform == 'win32' else '0'
     desktop_socket = None
     if args.desktop:
         from . import desktop

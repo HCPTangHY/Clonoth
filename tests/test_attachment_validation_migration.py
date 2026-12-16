@@ -56,6 +56,16 @@ class AttachmentValidationTests(unittest.TestCase):
         }]}]
         return prepare_messages_for_llm(messages, self.root)[0]["content"][0]
 
+    def test_legacy_windows_upload_reaches_model_and_history(self):
+        path = self.write("web_旧会话/picture.png", self.png)
+        legacy = path.replace("/", "\\")
+        content = build_multimodal_content("look", [{"path": legacy, "type": "image"}], self.root)
+        self.assertEqual(content[1]["image_url"]["url"], "file://" + path)
+        self.assertTrue(self.resolve(legacy)["image_url"]["url"].startswith("data:image/"))
+        text = self.write("web_旧会话/notes.txt", b"uploaded text")
+        part = attachments_to_content_parts([{"path": text.replace("/", "\\"), "type": "file"}], self.root)
+        self.assertIn("uploaded text", part[0]["text"])
+
     def test_save_uses_real_bytes_despite_spoofed_mime(self):
         saved = save_attachment(self.root, "session", self.png, filename="opaque.bin", mime_type="text/plain")
         self.assertEqual(saved["type"], "image")
@@ -144,6 +154,7 @@ class AttachmentValidationTests(unittest.TestCase):
     def test_path_traversal_and_absolute_paths_are_rejected_before_reads(self):
         (self.root / "private.txt").write_text("fixture-not-for-attachments")
         bad_paths = ["data/../private.txt", "data/../../outside/private.txt",
+                     r"data\attachments\..\..\private.txt", r"data\attachments\../private.txt",
                      str(self.root / "private.txt"), "/data/private.txt", "data\\..\\private.txt"]
         with patch.object(Path, "open", side_effect=AssertionError("rejected paths must not be read")):
             for path in bad_paths:

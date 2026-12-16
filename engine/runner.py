@@ -688,9 +688,11 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
     if _admin_token:
         _sup_headers["Authorization"] = f"Bearer {_admin_token}"
 
+    # Only desktop model traffic follows the system proxy. Supervisor RPC stays direct.
+    desktop = os.environ.get('_CLONOTH_DESKTOP') == '1'
     async with (
         httpx.AsyncClient(timeout=sup_timeout, trust_env=False, headers=_sup_headers) as http,
-        httpx.AsyncClient(timeout=llm_timeout, trust_env=False, headers={"User-Agent": "Clonoth"}) as llm_http,
+        httpx.AsyncClient(timeout=llm_timeout, trust_env=desktop, headers={"User-Agent": "Clonoth"}) as llm_http,
     ):
         await wait_supervisor(http, supervisor_url)
 

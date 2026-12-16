@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 from datetime import datetime, timezone
 import io
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -307,6 +308,16 @@ class PreemptStoreTests(unittest.TestCase):
 
 
 class HostAsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_desktop_model_client_uses_system_proxy(self):
+        for desktop in (False, True):
+            with self.subTest(desktop=desktop), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, {'_CLONOTH_DESKTOP': '1' if desktop else '0'}), \
+                    patch.object(runner.httpx, 'AsyncClient') as clients, \
+                    patch.object(runner, 'wait_supervisor', AsyncMock(side_effect=asyncio.CancelledError)):
+                with self.assertRaises(asyncio.CancelledError):
+                    await runner.worker_loop(supervisor_url='http://127.0.0.1:8765', workspace_root=Path(directory))
+                self.assertEqual([c.kwargs['trust_env'] for c in clients.call_args_list], [False, desktop])
+
     async def test_worker_exit_closes_metrics_and_http_clients(self):
         from engine import runtime_metrics
         loop = asyncio.get_running_loop()

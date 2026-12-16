@@ -511,7 +511,7 @@ def create_app(
         """Upload a file attachment. Returns path relative to workspace root."""
         verify_admin_token(request)
         st: SupervisorState = app.state.state
-        safe_key = conversation_key.replace(":", "_").replace("/", "_").replace("..", "_")
+        safe_key = conversation_key.replace(":", "_").replace("/", "_").replace("\\", "_").replace("..", "_")
         att_dir = st.workspace_root / "data" / "attachments" / safe_key
         att_dir.mkdir(parents=True, exist_ok=True)
 
@@ -524,7 +524,8 @@ def create_app(
             raise HTTPException(status_code=413, detail="File too large (max 50MB)")
         save_path.write_bytes(content)
 
-        rel_path = str(save_path.relative_to(st.workspace_root))
+        # Attachment references use forward slashes on every platform, including Windows.
+        rel_path = save_path.relative_to(st.workspace_root).as_posix()
         from engine.attachments import inspect_raster_image_bytes, _is_claimed_raster_image, _guess_mime
         real_img_mime, img_err = inspect_raster_image_bytes(content)
         if real_img_mime:

@@ -684,8 +684,13 @@ class OpenAIResponsesProvider(BaseProvider):
 
                         # --- response completed: extract usage + raw output ---
                         elif etype in ("response.completed", "response.done"):
+                            resp_obj = event.get("response")
+                            if not isinstance(resp_obj, dict):
+                                return ProviderResponse(ok=False, error="Invalid Responses completion")
+                            status = resp_obj.get("status", "completed")
+                            if status != "completed" or resp_obj.get("error"):
+                                return ProviderResponse(ok=False, error=f"Responses completion failed: {resp_obj.get('error') or status}")
                             completed = True
-                            resp_obj = event.get("response", {})
                             u = resp_obj.get("usage", {})
                             if u:
                                 usage = u
@@ -693,6 +698,8 @@ class OpenAIResponsesProvider(BaseProvider):
                             _raw_out = resp_obj.get("output")
                             if _raw_out and isinstance(_raw_out, list):
                                 raw_output_items = _raw_out
+                            # The response is final. Some gateways never send a trailing [DONE].
+                            break
 
                         # --- error / failure ---
                         elif etype == "response.failed":
