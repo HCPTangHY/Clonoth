@@ -228,6 +228,42 @@ class ExecutionRuntime:
             return {**info, "task_id": task_id, "is_system_task": bool(task.input.get("_system_task")),
                     "node_id": task.node_id, "execution_id": task.execution_id}
 
+    def remote_task_session(self, context: dict, allowed_nodes: frozenset[str]) -> tuple[str, int] | None:
+        """Resolve a live claim to its user session using only Supervisor routing facts."""
+        with self.transaction():
+            tid = context.get("task_id")
+            task = self.state.tasks.get(tid) if isinstance(tid, str) else None
+            if (not task or not task.execution_id or task.execution_id != context.get("execution_id")
+                    or not task.worker_id or task.worker_id != context.get("worker_id")
+                    or task.session_generation != context.get("session_generation")
+                    or task.status != TaskStatus.running or task.cancel_requested
+                    or task.input.get("_system_task") or task.node_id not in allowed_nodes):
+                return None
+            sid = self.state._route_session_id_for_session_locked(task.session_id)
+            if sid != context.get("session_id") or self.state.is_task_cancelled(tid):
+                return None
+            origin = task.input.get("_dispatch_origin") or {}
+            if origin:
+                # Async dispatch creates a separate session. Never trust its declared
+                # parent without matching the originating claim and registry link.
+                parent = self.state.tasks.get(str(origin.get("origin_task_id") or ""))
+                child = self.state._session_store._registry.get(sid) or {}
+                if (not parent or not parent.execution_id or parent.execution_id != origin.get("origin_execution_id")
+                        or parent.input.get("_system_task") or self.state.is_task_cancelled(parent.task_id)
+                        or parent.node_id != origin.get("caller_node_id")):
+                    return None
+                sid = self.state._route_session_id_for_session_locked(parent.session_id)
+                if child.get("parent_session_id") != sid or sid != origin.get("parent_session_id"):
+                    return None
+                task = parent
+            try:
+                info = self.session_info(sid)
+            except ValueError:
+                return None
+            if not info["is_child"] and info["generation"] == task.session_generation:
+                return sid, info["generation"]
+            return None
+
     def _related(self, roots) -> set[str]:
         selected = set(roots)
         changed = True

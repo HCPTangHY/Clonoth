@@ -243,7 +243,9 @@ class RuntimeResponseInfoTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(ai_step.hook_registry, "afire", side_effect=fire), \
                  patch.object(ai_step, "_handle_tool_calls", new=AsyncMock(return_value=action)), \
                  patch.object(ai_step, "_fire_task_end_hook_if_finish", new=AsyncMock(return_value=action)):
-                result = await ai_step.run_ai_node(rctx=rctx, provider=primary, registry=Mock(), node=node, instruction="q", history=[])
+                registry = Mock()
+                registry.list_specs.return_value = []
+                result = await ai_step.run_ai_node(rctx=rctx, provider=primary, registry=registry, node=node, instruction="q", history=[])
             self.assertIs(result, action)
             self.assertEqual(rctx.response_info, INFO)
             self.assertIs(loop.response_provider, accepted)

@@ -16,6 +16,10 @@ ToolFunc = Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]
 logger = logging.getLogger(__name__)
 
 
+class ControlRejected(Exception):
+    """A device refusal with a short reason code, never an exception traceback."""
+
+
 @dataclass
 class ToolDef:
     name: str
@@ -36,6 +40,9 @@ class RemoteWorker:
     heartbeat_interval_sec: float = 15.0
     capabilities: dict[str, Any] = field(default_factory=dict)
     tools: dict[str, ToolDef] = field(default_factory=dict)
+    on_control: Callable[[dict], Awaitable[bool]] | None = None
+    on_disconnect: Callable[[], None] | None = None
+    authorize: Callable[[str, dict], bool] | None = None
 
     def tool(
         self,
@@ -105,7 +112,11 @@ class RemoteWorker:
         while True:
             try:
                 headers = {"Authorization": f"Bearer {self.token}"}
-                async with websockets.connect(ws_url, extra_headers=headers, ping_interval=None) as ws:
+                params = inspect.signature(websockets.connect).parameters
+                options = {"additional_headers" if "additional_headers" in params else "extra_headers": headers}
+                if "proxy" in params:
+                    options["proxy"] = None
+                async with websockets.connect(ws_url, **options, ping_interval=15, ping_timeout=20) as ws:
                     await ws.send(json.dumps(self._hello(), ensure_ascii=False))
                     ack = json.loads(await ws.recv())
                     if not ack.get("accepted"):
@@ -122,6 +133,18 @@ class RemoteWorker:
 
     async def _serve(self, ws: Any) -> None:
         running: dict[str, asyncio.Task[None]] = {}
+        control: asyncio.Task | None = None
+
+        async def handle_control(frame: dict) -> None:
+            reply = {"type": "control_ack", "id": frame["id"], "ok": False}
+            try:
+                reply["ok"] = await self.on_control(frame["payload"]) is True
+            except ControlRejected as exc:
+                reply["reason"] = str(exc)
+            except Exception:
+                logger.exception("worker control request failed")
+                reply["reason"] = "worker_error"
+            await self._send_result(ws, reply)
 
         async def heartbeat_loop() -> None:
             while True:
@@ -138,7 +161,15 @@ class RemoteWorker:
             async for raw in ws:
                 msg = json.loads(raw)
                 typ = msg.get("type")
-                if typ == "tool_call":
+                if typ == "control" and self.on_control is not None:
+                    # A new control request supersedes both pending approval and live work.
+                    for task in tuple(running.values()):
+                        task.cancel()
+                    if control is not None and not control.done():
+                        control.cancel()
+                    await asyncio.gather(*running.values(), *([control] if control else []), return_exceptions=True)
+                    control = asyncio.create_task(handle_control(msg))
+                elif typ == "tool_call":
                     call_id = str(msg.get("call_id") or uuid.uuid4())
                     if len(running) >= max(1, int(self.max_concurrency or 1)):
                         await self._send_result(ws, {
@@ -162,9 +193,13 @@ class RemoteWorker:
                     continue
         finally:
             heartbeat_task.cancel()
+            if control is not None:
+                control.cancel()
+            if self.on_disconnect is not None:
+                self.on_disconnect()
             for task in running.values():
                 task.cancel()
-            await asyncio.gather(*running.values(), heartbeat_task, return_exceptions=True)
+            await asyncio.gather(*running.values(), heartbeat_task, *([control] if control else []), return_exceptions=True)
 
     async def _send_result(self, ws: Any, payload: dict[str, Any]) -> None:
         await ws.send(json.dumps(payload, ensure_ascii=False, default=str))
@@ -186,6 +221,8 @@ class RemoteWorker:
 
         started = time.monotonic()
         try:
+            if self.authorize is not None and not self.authorize(tool_name, msg.get("context") or {}):
+                raise PermissionError("worker authorization required")
             result = tool.func(args)
             if inspect.isawaitable(result):
                 result = await asyncio.wait_for(result, timeout=tool.timeout_sec)

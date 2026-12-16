@@ -13,6 +13,7 @@ import { CancelW400 } from '@material-symbols-svg/react/icons/cancel';
 import { CheckCircleW400 } from '@material-symbols-svg/react/icons/check-circle';
 import { CheckW400 } from '@material-symbols-svg/react/icons/check';
 import { InfoW400 } from '@material-symbols-svg/react/icons/info';
+import { ComputerW400 } from '@material-symbols-svg/react/icons/computer';
 import { ContentCopyW400 } from '@material-symbols-svg/react/icons/content-copy';
 import { ChevronLeftW400 } from '@material-symbols-svg/react/icons/chevron-left';
 import { ChevronRightW400 } from '@material-symbols-svg/react/icons/chevron-right';
@@ -112,6 +113,7 @@ const ICON_MAP: Record<string, SvgIcon> = {
   cancel: CancelW400,
   check: CheckW400,
   check_circle: CheckCircleW400,
+  computer: ComputerW400,
   content_copy: ContentCopyW400,
   info: InfoW400,
   chevron_left: ChevronLeftW400,

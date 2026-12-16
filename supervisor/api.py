@@ -25,6 +25,7 @@ from .remote_workers import (
     RemoteWorkerBusy,
     RemoteWorkerManager,
     RemoteWorkerUnavailable,
+    send_worker_json as _send_worker_ws_json,
 )
 from .state import SupervisorState
 from .types import (
@@ -222,20 +223,6 @@ _WS_HEARTBEAT_SEC = 30.0
 _WS_INITIAL_MESSAGE_TIMEOUT_SEC = 0.5
 
 _WS_MAX_EVENT_BYTES = 65_536  # 64 KiB soft cap for individual WS events
-_WORKER_WS_MAX_FRAME_BYTES = 2 * 1024 * 1024
-
-
-async def _send_worker_ws_json(websocket: WebSocket, payload: dict[str, Any]) -> None:
-    """Send one remote-worker protocol JSON frame without changing payload fields."""
-    # [AutoC 2026-08-01] Keep worker protocol frames separate from UI event frames.
-    # Why: _send_ws_json intentionally truncates large event payloads for browsers,
-    # but workers must receive exact tool_call and cancel messages. How: serialize
-    # with a hard frame-size guard and no field rewriting. Purpose: remote tool calls
-    # stay protocol-correct while still limiting accidental oversized frames.
-    text = json.dumps(payload, ensure_ascii=False, default=str)
-    if len(text.encode("utf-8")) > _WORKER_WS_MAX_FRAME_BYTES:
-        raise ValueError("worker websocket frame too large")
-    await websocket.send_text(text)
 
 
 async def _send_ws_json(websocket: WebSocket, payload: dict[str, Any]) -> None:
@@ -295,12 +282,12 @@ def create_app(
     app.state.state = state
     app.state.process_manager = process_manager
     app.state.config_store = config_store
-    app.state.remote_workers = RemoteWorkerManager(
-        workspace_root=state.workspace_root,
-        eventlog=state.eventlog,
-        send_json=_send_worker_ws_json,
-        on_tools_changed=state.bump_tools_reload,
-    )
+    if not hasattr(state, "remote_workers"):
+        state.remote_workers = RemoteWorkerManager(
+            workspace_root=state.workspace_root, eventlog=state.eventlog, send_json=_send_worker_ws_json,
+            on_tools_changed=state.bump_tools_reload,
+        )
+    app.state.remote_workers = state.remote_workers
 
     # ── Global auth middleware ──────────────────────────────────────────
     # [AutoC 2026-08-16] Why: many /v1/ endpoints were unprotected, exposing
@@ -1320,6 +1307,10 @@ def create_app(
     @app.websocket("/v1/ws/worker")
     async def worker_ws(websocket: WebSocket) -> None:
         """Remote worker protocol WebSocket endpoint."""
+        # The worker protocol is for device processes, never browser pages.
+        if "origin" in websocket.headers:
+            await websocket.close(code=1008, reason="browser workers are not supported")
+            return
         mgr: RemoteWorkerManager = app.state.remote_workers
         token = ""
         auth_header = str(websocket.headers.get("authorization") or "")
@@ -1370,9 +1361,16 @@ def create_app(
         mgr: RemoteWorkerManager = app.state.remote_workers
         return RemoteToolsOut(tools=await mgr.list_tools_async())
 
+    @app.post("/v1/remote/scope")
+    async def remote_scope(body: dict[str, Any], request: Request) -> dict[str, str]:
+        verify_admin_token(request, allow_jwt=False)
+        return state.remote_workers.scope_for(body)
+
     @app.post("/v1/remote/calls", response_model=RemoteCallCreateOut)
-    async def remote_call_create(body: RemoteCallCreateIn) -> RemoteCallCreateOut:
+    async def remote_call_create(body: RemoteCallCreateIn, request: Request) -> RemoteCallCreateOut:
         mgr: RemoteWorkerManager = app.state.remote_workers
+        if any(body.registered_name.startswith(f"remote_{name}_") for name in mgr.policies):
+            verify_admin_token(request, allow_jwt=False)
         try:
             call = await mgr.create_call(
                 registered_name=body.registered_name,

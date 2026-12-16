@@ -1,0 +1,7 @@
+# Standalone worker. Windows Desktop bundles these dependencies at build time.
+PyAutoGUI==0.9.54
+mss==10.2.0
+pyperclip==1.11.0
+Pillow==13.0.0
+websockets==17.4
+pywin32==312; sys_platform == "win32"

@@ -1081,6 +1081,13 @@ def _filter_tool_specs(node: "Node", all_specs: list[dict[str, Any]]) -> list[di
     return filtered
 
 
+def build_scoped_tool_specs(registry: Any, node: "Node", scope: dict[str, str]) -> list[dict]:
+    """Refresh only scoped definitions, preserving the task's other tools and node restrictions."""
+    specs = [s for s in registry.list_specs()
+             if s["name"] in scope and (s.get("remote") or {}).get("scoped")]
+    return _to_openai_tools(_filter_tool_specs(node, specs))
+
+
 def build_node_tool_specs(
     *,
     registry: Any,
@@ -1089,9 +1096,12 @@ def build_node_tool_specs(
     switch_info: list[dict[str, str]] | None = None,
     task_context: dict[str, Any] | None = None,
     has_active_children: bool = False,
+    remote_scope: dict[str, str] | None = None,
 ) -> tuple[set[str], list[dict]]:
     """Build the model-visible tool list and the allowed real-tool name set."""
-    tool_specs = _filter_tool_specs(node, registry.list_specs())
+    specs = [s for s in registry.list_specs()
+             if not (s.get("remote") or {}).get("scoped") or s["name"] in (remote_scope or {})]
+    tool_specs = _filter_tool_specs(node, specs)
     allowed = {s.get("name") for s in tool_specs if s.get("name")}
     # Authorize legacy alias names only if both their consolidated tool and their specific action are allowed
     for leg_name, cons_name in _LEGACY_TO_CONSOLIDATED.items():

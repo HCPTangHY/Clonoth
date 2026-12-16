@@ -671,6 +671,8 @@ class SessionMixin:
             if sid not in self.sessions:
                 return False
             generation = self._next_session_generation_locked(sid)
+            if runtime := getattr(self, "execution_runtime", None):
+                runtime.notify("session_cancelled", sid)
             self._cancelled_sessions.add(sid)
             self._cancel_session_tasks_locked(sid)
             # [Fork/Merge 2026-05-12] 主 session 取消必须覆盖所有入口分支。

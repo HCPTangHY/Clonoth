@@ -68,6 +68,8 @@ class ToolContext:
     workspace_name: str = ""
     # Preserve the outer tool identity through its internal path/command guards.
     tool_name: str = ""
+    execution_id: str = ""
+    remote_scope: dict[str, str] | None = None
 
     @property
     def effective_workspace(self) -> Path:

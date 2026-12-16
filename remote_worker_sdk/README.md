@@ -18,7 +18,7 @@ from clonoth_remote_worker import RemoteWorker
 
 worker = RemoteWorker(
     worker_id="win-pc-01",
-    namespace="computer",
+    namespace="example",
     token=os.environ["CLONOTH_WORKER_TOKEN"],
     worker_name="Windows PC",
     max_concurrency=1,
@@ -39,16 +39,8 @@ The worker token is not the Admin Token. Configure it on the Supervisor side in 
 
 The SDK sends a `hello` message after connecting, keeps a heartbeat loop running, dispatches `tool_call` messages to functions registered with `@worker.tool(...)`, and cancels in-flight asyncio tasks when Supervisor sends `cancel_tool_call`.
 
-## Computer-use example
+## Computer Use
 
-See `examples/computer_use.py`. It requires optional local packages:
+The [Computer Use plugin](../plugins/computer_use/README.md) owns the `computer` namespace, its trusted schemas, device confirmation and desktop dependencies. The old `workers/computer_use.py` and `examples/computer_use.py` commands forward to its worker when run in a full checkout. Install `plugins/computer_use/requirements.txt` for standalone operation.
 
-```bash
-python3.11 -m pip install pyautogui mss pillow
-```
-
-Run it with:
-
-```bash
-CLONOTH_WORKER_TOKEN=... CLONOTH_SUPERVISOR_URL=http://127.0.0.1:8765 python3.11 examples/computer_use.py
-```
+The optional `on_control`, `on_disconnect` and `authorize` callbacks let a managed worker handle host requests separately from model calls, discard per-connection state and check each invocation locally.

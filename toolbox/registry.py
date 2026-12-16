@@ -894,7 +894,7 @@ class ToolRegistry:
         finally:
             self._clear_tool_approval(ctx)
 
-    async def load_remote_tools(self, supervisor_url: str) -> int:
+    async def load_remote_tools(self, supervisor_url: str, http=None) -> int:
         """Load remote-worker tools from Supervisor and register wrappers."""
         # [AutoC 2026-08-01] Register Supervisor-brokered remote tools as first-class
         # ToolRegistry entries. Why: AI/tool tasks should call remote workers through
@@ -906,7 +906,7 @@ class ToolRegistry:
 
         count = 0
         try:
-            tools = await remote_runtime.list_remote_tools(supervisor_url)
+            tools = await remote_runtime.list_remote_tools(supervisor_url, http)
         except Exception:
             logging.warning("[registry] remote tool list unavailable, skipping")
             return 0

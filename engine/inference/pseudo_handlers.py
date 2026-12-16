@@ -15,7 +15,7 @@ from typing import Any
 from .resume_builder import _select_attachments
 from ..compact_flow import prepare_compaction
 from ..protocol import TaskAction, ACTION_ASK, ACTION_DISPATCH, ACTION_FINISH
-from .loop_state import _LoopState, _short
+from .loop_state import _LoopState, _short, snapshot_messages
 from providers.tool_format import ParsedToolCall
 from .pseudo_tools import _dispatch_target_from_tool_name
 from .message_model import MessageMeta, set_message_meta
@@ -722,7 +722,7 @@ def _extract_cache_warm_fork_prefix(ls: _LoopState) -> list[dict[str, Any]]:
     Strips any trailing tool results emitted earlier in the current step and the
     current step's assistant tool_call message, plus any _ephemeral messages.
     """
-    raw_msgs = getattr(ls, "messages", None)
+    raw_msgs = snapshot_messages(ls)
     if not isinstance(raw_msgs, list) or not raw_msgs:
         return []
     end = len(raw_msgs)
@@ -839,7 +839,8 @@ async def _handle_pseudo_dispatch(ls: _LoopState, args: dict, pseudo_call) -> No
                 snap_path = snap_dir / snap_name
                 snap_payload = {
                     "messages": prefix_msgs,
-                    "openai_tools": copy.deepcopy(getattr(ls, "openai_tools", None) or []),
+                    "openai_tools": [copy.deepcopy(t) for t in (getattr(ls, "openai_tools", None) or [])
+                                     if (t.get("function") or {}).get("name") not in (getattr(ls, "remote_scope", None) or {})],
                     "sticky_session_id": parent_sticky_sid,
                 }
                 snap_path.write_text(json.dumps(snap_payload, ensure_ascii=False), encoding="utf-8")

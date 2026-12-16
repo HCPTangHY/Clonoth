@@ -133,3 +133,5 @@ tools/
 
 # Include source regression tests added by subsequent migrations.
 !/tests/test_*.py
+!/tests/test_computer_use_frontend.cjs
+!/tests/windows_consent_smoke.py

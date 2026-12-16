@@ -40,7 +40,9 @@ from .types import (
 class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
     """Supervisor 核心状态。管理会话、inbound 队列、task 队列与审批。"""
 
-    def __init__(self, *, workspace_root: Path, eventlog: EventLog, policy: PolicyEngine) -> None:
+    def __init__(self, *, workspace_root: Path, eventlog: EventLog, policy: PolicyEngine,
+                 desktop_url: str | None = None) -> None:
+        self.desktop_url = desktop_url
         self.workspace_root = workspace_root
         self.eventlog = eventlog
         self.policy = policy
@@ -135,6 +137,14 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         _supervisor_ctx = EngineContext(hooks=self.hook_registry)
         _supervisor_ctx.contributions.mount("routes", self.routes_face)
         _supervisor_ctx.contributions.mount("execution", self.execution_runtime)
+        from .remote_workers import RemoteWorkerManager, send_worker_json
+        self.remote_workers = RemoteWorkerManager(
+            workspace_root=workspace_root, eventlog=self.eventlog, send_json=send_worker_json,
+            on_tools_changed=self.bump_tools_reload,
+        )
+        _supervisor_ctx.contributions.mount("remote_workers", self.remote_workers)
+        if self.desktop_url:
+            _supervisor_ctx.contributions.mount("desktop", self.desktop_url)
         # [AutoC 2026-08-30] nodes face: plugins declare nodes visible to the
         # supervisor node list and switch-node discovery in this process.
         from engine.faces.nodes import PluginNodesFace

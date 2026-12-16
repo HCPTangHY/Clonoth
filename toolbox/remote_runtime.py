@@ -67,7 +67,7 @@ def _normalize_tool_result(payload: Any) -> dict[str, Any]:
     return response
 
 
-async def list_remote_tools(supervisor_url: str) -> list[dict[str, Any]]:
+async def list_remote_tools(supervisor_url: str, http: httpx.AsyncClient | None = None) -> list[dict[str, Any]]:
     # [AutoC 2026-08-01] Discover remote-worker tools through Supervisor HTTP.
     # Why: engine workers should not connect directly to NAT-side worker machines.
     # How: call the Phase 1 broker endpoint with a short-lived httpx AsyncClient and
@@ -75,7 +75,7 @@ async def list_remote_tools(supervisor_url: str) -> list[dict[str, Any]]:
     # first-class model-visible tools during startup and hot reload.
     base_url = supervisor_url.rstrip("/")
     try:
-        http = _get_http_client()
+        http = http or _get_http_client()
         resp = await http.get(f"{base_url}/v1/remote/tools", timeout=10.0)
         resp.raise_for_status()
         payload = resp.json()
@@ -100,13 +100,25 @@ def _context_payload(ctx: Any) -> dict[str, Any]:
         except Exception:
             route_session_id = ""
     return {
-        "session_id": route_session_id or str(getattr(ctx, "session_id", "") or ""),
+        "session_id": route_session_id or getattr(ctx, "parent_session_id", "") or str(getattr(ctx, "session_id", "") or ""),
+        "execution_id": getattr(ctx, "execution_id", ""),
+        "session_generation": getattr(ctx, "session_generation", 0),
         "task_id": str(getattr(ctx, "task_id", "") or getattr(ctx, "run_id", "") or ""),
         "tool_call_id": str(getattr(ctx, "tool_call_id", "") or ""),
         "node_id": str(getattr(ctx, "node_id", "") or getattr(ctx, "_node_id", "") or ""),
         "conversation_key": str(getattr(ctx, "conversation_key", "") or ""),
         "worker_id": str(getattr(ctx, "worker_id", "") or ""),
     }
+
+
+async def remote_scope(ctx: Any) -> dict[str, str]:
+    try:
+        response = await ctx.http.post(f"{ctx.supervisor_url}/v1/remote/scope", json=_context_payload(ctx), timeout=3)
+        response.raise_for_status()
+        scope = response.json()
+        return scope if isinstance(scope, dict) else {}
+    except (httpx.HTTPError, ValueError):
+        return {}
 
 
 async def _cancel_remote_call(http: httpx.AsyncClient, base_url: str, call_id: str, reason: str) -> None:
@@ -128,7 +140,11 @@ async def call_remote_tool(ctx: Any, registered_name: str, args: dict[str, Any],
     deadline = time.monotonic() + timeout_sec
     call_id = ""
 
-    http = _get_http_client()
+    http = getattr(ctx, "http", None) or _get_http_client()
+    context = _context_payload(ctx)
+    scope = (getattr(ctx, "remote_scope", None) or {}).get(registered_name)
+    if scope:
+        context["scope"] = scope
     try:
         create_resp = await http.post(
             f"{base_url}/v1/remote/calls",
@@ -136,7 +152,7 @@ async def call_remote_tool(ctx: Any, registered_name: str, args: dict[str, Any],
                 "registered_name": registered_name,
                 "arguments": args or {},
                 "timeout_sec": timeout_sec,
-                "context": _context_payload(ctx),
+                "context": context,
             },
         )
         create_resp.raise_for_status()

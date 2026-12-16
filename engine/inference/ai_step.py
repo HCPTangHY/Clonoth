@@ -11,7 +11,10 @@ from typing import Any, TYPE_CHECKING
 
 from toolbox.registry import ToolRegistry
 
-from .pseudo_tools import _is_pseudo_tool_name, build_node_tool_specs, allowed_pseudo_names, refresh_dispatch_to_spec, resolve_effective_action, is_tool_action_allowed
+from .pseudo_tools import (
+    _is_pseudo_tool_name, allowed_pseudo_names, build_node_tool_specs, build_scoped_tool_specs,
+    is_tool_action_allowed, refresh_dispatch_to_spec, resolve_effective_action,
+)
 from .resume_builder import apply_resume_messages, collect_resume_attachments
 from .loop_state import _LoopState, _build_loop_state, _persist_ctx as _persist_ctx_base, _short
 from .llm_call import _call_llm_with_retry, _build_failure_action, _is_retryable_error, _RETRYABLE_STATUS_CODES, call_provider_once
@@ -751,6 +754,8 @@ async def _execute_real_tools(
         registry=ls.registry,
         task_id=ls.rctx.task_id,
         session_generation=ls.rctx.session_generation,
+        execution_id=getattr(ls.rctx, "execution_id", ""),
+        remote_scope=getattr(ls, "remote_scope", None),
         workspace=getattr(ls.rctx, 'workspace', None),
         workspace_name=getattr(ls.rctx, 'workspace_name', '') or '',
         # [Fork/Merge 2026-05-17] Why: real tools may call supervisor APIs while
@@ -1240,6 +1245,35 @@ async def _fire_task_end_hook_if_finish(ls: _LoopState, action: TaskAction, step
     return action
 
 
+async def _refresh_remote_tools(ls: _LoopState, base_tools: list[dict], base_prompt: str) -> None:
+    """Allow first consent during a task, then only remove tools from that grant."""
+    from toolbox.remote_runtime import remote_scope
+
+    current = await remote_scope(ls.rctx)
+    if ls.remote_scope:
+        current = {k: epoch for k, epoch in ls.remote_scope.items() if current.get(k) == epoch}
+    if current == ls.remote_scope:
+        return
+
+    # The device can connect before the engine's periodic registry reload.
+    if any(ls.registry.get_spec(name) is None for name in current):
+        await ls.registry.load_remote_tools(ls.rctx.supervisor_url, ls.rctx.http)
+    tools = build_scoped_tool_specs(ls.registry, ls.node, current)
+    visible = {tool["function"]["name"] for tool in tools}
+    ls.allowed_real_tools.difference_update(ls.remote_scope)
+    ls.allowed_real_tools.update(visible)
+    if ls.formatter.mode == "json":
+        system = next((m for m in ls.messages if m.get("role") == "system"), None)
+        if system is not None:
+            if ls.unscoped_system_content is None:
+                ls.unscoped_system_content = system.get("content", "")
+            system["content"], _ = ls.formatter.inject_tool_definitions(base_tools + tools, base_prompt)
+    else:
+        ls.openai_tools[:] = [t for t in ls.openai_tools if t["function"]["name"] not in ls.remote_scope]
+        ls.openai_tools.extend(tools)
+    ls.remote_scope = {name: current[name] for name in visible}
+
+
 async def run_ai_node(
     *,
     rctx: "RunContext",
@@ -1440,6 +1474,9 @@ async def run_ai_node(
     await wait_mcp_initial_discovery(registry=registry)
 
     # ---- 构建工具列表 ----
+    watch_scope = (not getattr(rctx, "is_system_task", False) and _cache_warm_fork_tools is None
+                   and bool(getattr(rctx, "execution_id", "")))
+    base_prompt = ""
     _allowed_real_tools, _node_openai_tools = build_node_tool_specs(
         registry=registry, node=node,
         downstream_info=downstream_info, switch_info=switch_info,
@@ -1449,7 +1486,8 @@ async def run_ai_node(
     if _cache_warm_fork_tools is not None:
         # Keep the exact same tools array in the API payload to preserve 100% of parent's Prefix KV Cache,
         # while enforcing the worker node's authorization set (and blocking switch_node/dispatch_to).
-        openai_tools = _cache_warm_fork_tools
+        scoped_names = {spec["name"] for spec in registry.list_specs() if (spec.get("remote") or {}).get("scoped")}
+        openai_tools = [t for t in _cache_warm_fork_tools if (t.get("function") or {}).get("name") not in scoped_names]
         _allowed_pseudo_tools = allowed_pseudo_names(_node_openai_tools, node) - {"switch_node", "dispatch_to"}
     else:
         openai_tools = _node_openai_tools
@@ -1458,9 +1496,8 @@ async def run_ai_node(
         if openai_tools:
             for msg in messages:
                 if msg.get("role") == "system":
-                    msg["content"], _api_tools = formatter.inject_tool_definitions(
-                        openai_tools, msg.get("content", ""),
-                    )
+                    base_prompt = msg.get("content", "")
+                    msg["content"], _api_tools = formatter.inject_tool_definitions(openai_tools, base_prompt)
                     openai_tools = _api_tools or []
                     break
 
@@ -1523,6 +1560,12 @@ async def run_ai_node(
         # prompt 生成前的可插拔检查。做法：把完整 loop state 放入 HookContext.extra，
         # 由 PreemptChecker 与 CompactChecker 按优先级执行。目的：减少 ai_step.py
         # 中的硬编码控制流，同时保持旧行为顺序不变。
+        if watch_scope:
+            had_grant = bool(ls.remote_scope)
+            await _refresh_remote_tools(ls, _node_openai_tools, base_prompt)
+            # An old plan must never follow a later grant to a different device.
+            if had_grant and not ls.remote_scope:
+                watch_scope = False
         _step_ctx = HookContext(
             messages=ls.messages,
             tools=ls.openai_tools,

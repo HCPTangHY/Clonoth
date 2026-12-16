@@ -34,6 +34,17 @@ def test_builtin_icon_names_have_svg_registrations():
     assert not missing, f'Unregistered built-in icons: {missing}'
 
 
+def test_computer_use_tab_has_a_dedicated_registered_icon():
+    from plugins.computer_use import PLUGIN_META
+    panel = next(p for p in PLUGIN_META['web']['panels'] if p['slot'] == 'settings')
+    icon = panel['icon']
+    assert icon == 'computer'
+    tabs = (SRC / 'components/settings/settingsTabs.ts').read_text()
+    assert icon not in re.findall(r"icon:\s*'([^']+)'", tabs)
+    icons = (SRC / 'components/common/Icon.tsx').read_text()
+    assert f'{icon}: ComputerW400' in icons
+
+
 def test_unknown_icons_do_not_render_internal_names_as_text():
     text = (SRC / 'components/common/Icon.tsx').read_text()
     render = text.split('export const Icon =', 1)[1]

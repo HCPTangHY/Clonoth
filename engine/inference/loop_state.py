@@ -136,6 +136,8 @@ class _LoopState:
 
     # ---- 已授权的真工具名集合（由 _filter_tool_specs 输出决定）----
     allowed_real_tools: set = field(default_factory=set)
+    remote_scope: dict[str, str] = field(default_factory=dict)
+    unscoped_system_content: str | None = None
 
     # [fix 2026-09-03] 已授权的伪工具名集合（由 build_node_tool_specs 实际注入
     # 的 spec 推导，含 finish 宽免）。None = 不校验（直接构造 _LoopState 的旧调用方）。
@@ -150,6 +152,19 @@ class _LoopState:
     # 自动创建和销毁。插件通过 ls.plugin_data.setdefault("my_plugin", {})
     # 读写，无需向 _LoopState dataclass 添加字段。
     plugin_data: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+def snapshot_messages(ls: _LoopState) -> list[dict[str, Any]]:
+    """Fork and resume snapshots must not inherit live JSON tool definitions."""
+    unscoped = getattr(ls, "unscoped_system_content", None)
+    if unscoped is None:
+        return ls.messages
+    messages = list(ls.messages)
+    for index, message in enumerate(messages):
+        if message.get("role") == "system":
+            messages[index] = {**message, "content": unscoped}
+            break
+    return messages
 
 
 def _persist_ctx(ls: _LoopState, step_count: int) -> str:
@@ -182,7 +197,7 @@ def _persist_ctx(ls: _LoopState, step_count: int) -> str:
     # 旧路径（flag 关闭时的回退）：正常写 snapshot
     return _persist_node_context(
         ls.rctx.workspace_root, ls.rctx.session_id,
-        ls.rctx.task_id or ls.run_id or ls.node.id, ls.node.id, ls.messages,
+        ls.rctx.task_id or ls.run_id or ls.node.id, ls.node.id, snapshot_messages(ls),
         step_count=step_count, context_ref=ls.context_ref,
         last_message_id=ls.last_shadow_message_id,
     )
@@ -208,6 +223,7 @@ def _build_loop_state(
     formatter: Any,
     allowed_real_tools: set,
     allowed_pseudo_tools: set | None = None,
+    remote_scope: dict[str, str] | None = None,
 ) -> _LoopState:
     """Construct the loop state, resolving retry/compact parameters from config.
 
@@ -236,6 +252,7 @@ def _build_loop_state(
         tool_produced_attachments=tool_produced_attachments,
         formatter=formatter,
         allowed_real_tools=allowed_real_tools,
+        remote_scope=dict(remote_scope or {}),
         allowed_pseudo_tools=allowed_pseudo_tools,
         compact_threshold=get_int(runtime_cfg, "engine.compact.threshold_tokens", 100_000, min_value=0),
         compact_keep_recent=get_int(runtime_cfg, "engine.compact.keep_recent", 6, min_value=2, max_value=50),

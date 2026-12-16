@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>计算机操作</title>
+  <link rel="stylesheet" href="./settings.css">
+  <script type="module" src="./settings.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">设置</p>
+      <div class="row">
+        <h1>计算机操作</h1>
+        <button type="button" id="refresh" disabled>刷新状态</button>
+      </div>
+      <p>在聊天输入框上方选择「电脑」，为当前会话申请观察或控制权限。</p>
+    </header>
+    <p id="notice" role="status">正在读取设备状态…</p>
+    <p id="error" role="alert"></p>
+    <section aria-labelledby="devices-title">
+      <div class="row">
+        <h2 id="devices-title">在线设备 <span id="count"></span></h2>
+        <div id="local" class="actions" hidden>
+          <span id="running"></span>
+          <button type="button" id="start" class="primary" hidden>启动本机</button>
+          <button type="button" id="stop" hidden>停止本机</button>
+        </div>
+      </div>
+      <div id="access" class="row" aria-live="polite" hidden>
+        <div><strong id="scope"></strong><p id="owner"></p></div>
+        <button type="button" id="revoke" class="primary">撤销授权</button>
+      </div>
+      <ul id="devices"></ul>
+      <p id="empty" hidden></p>
+      <aside class="row">
+        <p>截图会发送给模型。授权前请关闭敏感窗口。</p>
+        <p>Windows 紧急停止 <kbd>Ctrl+Alt+F11</kbd></p>
+      </aside>
+    </section>
+    <section id="capture" aria-labelledby="capture-title" hidden>
+      <h2 id="capture-title">本机截图</h2>
+      <form id="settings">
+        <fieldset disabled>
+          <label class="monitor">显示器<select name="monitor" required></select></label>
+          <label>最大宽度（像素）<input type="number" name="max_width" min="640" max="3840" required></label>
+          <label>操作后延迟（毫秒）<input type="number" name="delay_ms" min="0" max="3000" required></label>
+          <label>截图格式<select name="format"><option value="jpeg">JPEG · 压缩</option><option value="png">PNG · 无损</option></select></label>
+          <label>JPEG 质量（40 – 95）<input type="number" name="quality" min="40" max="95" required></label>
+          <label class="toggle">标出鼠标位置<input type="checkbox" name="mark_cursor"></label>
+          <label class="toggle">操作后自动截图<input type="checkbox" name="after_action"></label>
+        </fieldset>
+        <div class="actions">
+          <button type="submit" class="primary" id="save" disabled>保存设置</button>
+          <button type="button" id="discard" disabled>放弃修改</button>
+          <span id="draft" role="status"></span>
+        </div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

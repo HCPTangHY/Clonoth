@@ -730,7 +730,7 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
         # Token should already be resolved from env or shared file above.
         # Register no longer returns admin_token to avoid API-based token leakage.
 
-        remote_count = await registry.load_remote_tools(supervisor_url)
+        remote_count = await registry.load_remote_tools(supervisor_url, http)
         if remote_count:
             print(f"[engine] loaded {remote_count} remote tools", flush=True)
         # [AutoC 2026-08-27] MCP 工具预载移除：发现职责归 engine/builtin/mcp 插件，
@@ -967,7 +967,7 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
                         if new_seq > _last_reload_seq:
                             _last_reload_seq = new_seq
                             count = registry.reload()
-                            remote_count = await registry.load_remote_tools(supervisor_url)
+                            remote_count = await registry.load_remote_tools(supervisor_url, http)
                             print(f"[engine] tools reloaded ({count} local tools, {remote_count} remote tools)", flush=True)
                 except asyncio.CancelledError:
                     raise
