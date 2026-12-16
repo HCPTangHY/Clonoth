@@ -66,6 +66,33 @@ def test_completion_retries_fit_within_the_engine_drain_and_process_deadline(out
     assert _shutdown_budgets({}) == (40.0, 1.0)
 
 
+def test_debug_views_keep_suspended_resumes_and_reason(tmp_path, monkeypatch, capsys):
+    import io
+    import runpy
+    import sys
+    from pathlib import Path
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('CLONOTH_WORKSPACE', str(tmp_path))
+    monkeypatch.delenv('CLONOTH_ADMIN_TOKEN', raising=False)
+    monkeypatch.setattr('urllib.request.urlopen', lambda *a, **k: (_ for _ in ()).throw(OSError('offline')))
+    monkeypatch.setattr(httpx.Client, 'request', lambda *a, **k: httpx.Response(200, json={}))
+    (tmp_path / 'data').mkdir()
+    rows = [{'type': 'task_resumed', 'payload': {'task_id': 'blocked', 'node_id': 'main',
+             'status': 'suspended', 'cancel_reason': 'restart_checkpoint_failed'}},
+            {'type': 'task_resumed', 'payload': {'task_id': 'queued', 'node_id': 'main'}}]
+    (tmp_path / 'data/events.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    for action, key in [('active_tasks', 'tasks'), ('node_status', 'active_tasks')]:
+        monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps({'action': action, 'node_id': 'main'})))
+        with pytest.raises(SystemExit):
+            runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools/clonoth_debug.py'), run_name='__main__')
+        result = json.loads(capsys.readouterr().out)['data']['payload']
+        tasks = {t['task_id']: t for t in result[key]}
+        assert tasks['blocked']['status'] == 'suspended'
+        assert tasks['blocked']['cancel_reason'] == 'restart_checkpoint_failed'
+        assert tasks['queued']['status'] == 'pending'
+
+
 def test_process_manager_stops_engines_in_parallel_and_kills_only_survivors(tmp_path):
     from subprocess import TimeoutExpired
     from supervisor.process_manager import ManagedProcess, ProcessManager

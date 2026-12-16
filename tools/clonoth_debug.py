@@ -353,12 +353,11 @@ if __name__ == "__main__":
             elif etype == "task_cancelled":
                 if tid in tasks:
                     tasks[tid].update(status="cancelled", last_ts=ts)
-            elif etype == "task_suspended":
-                if tid in tasks:
-                    tasks[tid].update(status="suspended", last_ts=ts)
-            elif etype == "task_resumed":
-                if tid in tasks:
-                    tasks[tid].update(status="pending", last_ts=ts)
+            elif etype in ("task_suspended", "task_interrupted", "task_resumed", "task_requeued"):
+                fallback = "pending" if etype in ("task_resumed", "task_requeued") else "suspended"
+                info = tasks.setdefault(tid, {"node_id": nid, "created": p.get("created_at", "")})
+                info.update(status=p.get("status") or fallback, last_ts=ts,
+                            cancel_reason=p.get("cancel_reason") or "")
         active = []
         for tid, info in tasks.items():
             if info["status"] in ("running", "pending", "suspended"):
@@ -366,6 +365,7 @@ if __name__ == "__main__":
                     "task_id": tid[:12],
                     "node_id": info.get("node_id", "?"),
                     "status": info["status"],
+                    "cancel_reason": info.get("cancel_reason", ""),
                     "created": info.get("created", ""),
                     "last_ts": info.get("last_ts", ""),
                 })
@@ -447,13 +447,12 @@ if __name__ == "__main__":
                         node_tasks[tid] = {"status": p.get("status", "running"), "ts": str(ev.get("ts", ""))[:19]}
                     elif etype in ("task_completed", "task_cancelled"):
                         node_tasks.pop(tid, None)
-                    elif etype == "task_suspended":
-                        if tid in node_tasks:
-                            node_tasks[tid]["status"] = "suspended"
-                    elif etype == "task_resumed":
-                        if tid in node_tasks:
-                            node_tasks[tid]["status"] = "pending"
-        active = [{"task_id": tid[:12], "status": info["status"], "last_ts": info["ts"]}
+                    elif etype in ("task_suspended", "task_interrupted", "task_resumed", "task_requeued"):
+                        fallback = "pending" if etype in ("task_resumed", "task_requeued") else "suspended"
+                        node_tasks[tid] = {"status": p.get("status") or fallback, "ts": ev.get("ts", "")[:19],
+                                           "cancel_reason": p.get("cancel_reason") or ""}
+        active = [{"task_id": tid[:12], "status": info["status"], "last_ts": info["ts"],
+                   "cancel_reason": info.get("cancel_reason", "")}
                   for tid, info in node_tasks.items()
                   if info["status"] in ("running", "pending", "suspended")]
         last_event = node_events[-1] if node_events else None
