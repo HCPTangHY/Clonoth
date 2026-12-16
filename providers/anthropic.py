@@ -24,6 +24,15 @@ from .base import BaseProvider, ProviderResponse, ToolCall, merge_extra_body, sa
 
 log = logging.getLogger(__name__)
 
+# Preserved-thinking binding controls (beta). With this header and
+# thinking.block_binding.prefix_mismatch_behavior = "drop_block", the API drops
+# thinking blocks whose prefix changed (compaction, edited history, tool list
+# changes) instead of answering 400 "bound to a different conversation".
+# drop_block requires thinking.type = "adaptive" and must be sent on every
+# request because the API does not store it.
+_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+_DEFAULT_BLOCK_BINDING = {"prefix_mismatch_behavior": "drop_block"}
+
 # ---------------------------------------------------------------------------
 # Helpers: message format conversion (OpenAI -> Anthropic)
 # ---------------------------------------------------------------------------
@@ -143,17 +152,32 @@ def _convert_tools(tools: list[dict] | None) -> list[dict]:
 
 
 def _is_thinking_signature_error(error: str | None) -> bool:
-    """Match signature/block-order errors, not unrelated HTTP 400 responses."""
-    text = (error or "").lower()
+    """Match signature/block-order errors, not unrelated HTTP 400 responses.
+
+    The API quotes field names in backticks, e.g.
+    ``Invalid `signature` in `thinking` block. The block is bound to a different
+    conversation.``; matching the raw text missed every such message. Quotes are
+    removed before matching. ``block_binding`` covers relays that reject the
+    field (``thinking.block_binding: Extra inputs are not permitted``).
+    """
+    text = re.sub(r"[`'\"]", "", error or "").lower()
     return any(marker in text for marker in (
         "invalid signature", "thinking.signature", "thinking block",
-        "redacted_thinking", "thinking or redacted_thinking",
+        "redacted_thinking", "bound to a different conversation", "block_binding",
     ))
 
 
 def _without_thinking_blocks(payload: dict[str, Any]) -> dict[str, Any]:
-    """Build one retry request without changing saved history or signed blocks."""
+    """Build one retry request without changing saved history or signed blocks.
+
+    Also drops thinking.block_binding: with no thinking blocks left it has
+    nothing to act on, and a relay that rejected the field accepts the retry.
+    Without block_binding the beta header is not sent either (see _headers).
+    """
     retry = deepcopy(payload)
+    thinking = retry.get("thinking")
+    if isinstance(thinking, dict):
+        thinking.pop("block_binding", None)
     for message in retry.get("messages", []):
         if message.get("role") == "assistant":
             message["content"] = [
@@ -443,9 +467,12 @@ class AnthropicProvider(BaseProvider):
 
     # -- Auth headers --
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, payload: dict[str, Any] | None = None) -> dict[str, str]:
         """Build request headers.
         Official Anthropic API uses x-api-key; reverse proxies use Bearer token.
+        The binding-controls beta header follows the payload: it is sent exactly
+        when thinking.block_binding is present, so the retry without that field
+        sends neither.
         """
         h = {
             "anthropic-version": "2023-06-01",
@@ -456,6 +483,9 @@ class AnthropicProvider(BaseProvider):
         else:
             # Reverse proxy — use standard Bearer auth
             h["Authorization"] = f"Bearer {self._api_key}"
+        thinking = payload.get("thinking") if isinstance(payload, dict) else None
+        if isinstance(thinking, dict) and "block_binding" in thinking:
+            h["anthropic-beta"] = _THINKING_BINDING_BETA
         return h
 
     @property
@@ -546,6 +576,9 @@ class AnthropicProvider(BaseProvider):
         # adaptive thinking, unlike enabled thinking, does not accept a budget.
         if thinking.get("type") == "adaptive":
             thinking.pop("budget_tokens", None)
+            # drop_block is only valid with adaptive thinking. An explicit
+            # thinking.block_binding in provider options takes precedence.
+            thinking.setdefault("block_binding", deepcopy(_DEFAULT_BLOCK_BINDING))
         payload["thinking"] = thinking
 
         cache_option = self._options.get("cache_control", {"type": "ephemeral", "ttl": "1h"})
@@ -585,7 +618,7 @@ class AnthropicProvider(BaseProvider):
             try:
                 resp = await self._http.post(
                     self._endpoint,
-                    headers=self._headers(),
+                    headers=self._headers(payload),
                     json=payload,
                     timeout=300.0,
                 )
@@ -689,7 +722,7 @@ class AnthropicProvider(BaseProvider):
             async with self._http.stream(
                 "POST",
                 self._endpoint,
-                headers=self._headers(),
+                headers=self._headers(payload),
                 json=payload,
                 timeout=300.0,
             ) as resp:

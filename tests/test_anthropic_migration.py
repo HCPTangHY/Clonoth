@@ -24,6 +24,8 @@ THINKING = {"type": "thinking", "thinking": "  original reasoning\n", "signature
 REDACTED = {"type": "redacted_thinking", "data": " opaque data ", "extension": [1, 2]}
 USAGE = {"input_tokens": 11, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30, "output_tokens": 7}
 EXPECTED_USAGE = {"prompt_tokens": 61, "completion_tokens": 7, "total_tokens": 68, "cached_prompt_tokens": 20, "cache_write_prompt_tokens": 30}
+BINDING = {"prefix_mismatch_behavior": "drop_block"}
+BETA = "thinking-binding-controls-2026-08-01"
 
 
 def provider(http=None, *, options=None, model="model-a"):
@@ -89,7 +91,7 @@ class AnthropicPayloadMigrationTests(unittest.TestCase):
             with self.subTest(options=options):
                 payload = provider(options=options).build_payload(history())
                 self.assertEqual(payload["max_tokens"], expected)
-                self.assertEqual(payload["thinking"], {"type": "adaptive", "display": "summarized"})
+                self.assertEqual(payload["thinking"], {"type": "adaptive", "display": "summarized", "block_binding": BINDING})
                 self.assertNotIn("max_completion_tokens", payload)
 
     def test_reasoning_effort_and_output_config_do_not_mutate_options(self):
@@ -97,7 +99,7 @@ class AnthropicPayloadMigrationTests(unittest.TestCase):
         before = copy.deepcopy(options)
         instance = provider(options=options)
         payload = instance._build_payload(instance.prepare_history(history()), temperature=0.5)
-        self.assertEqual(payload["thinking"], {"type": "adaptive", "display": "omitted"})
+        self.assertEqual(payload["thinking"], {"type": "adaptive", "display": "omitted", "block_binding": BINDING})
         self.assertEqual(payload["output_config"], {"format": {"type": "text"}, "effort": "high"})
         self.assertNotIn("temperature", payload)
         payload["output_config"]["format"]["type"] = "changed"
@@ -113,6 +115,25 @@ class AnthropicPayloadMigrationTests(unittest.TestCase):
         payload = instance.build_payload(history())
         self.assertEqual(payload["thinking"], {"type": "disabled"})
         self.assertEqual(payload["output_config"], {"format": {"type": "text"}})
+
+    def test_block_binding_header_follows_payload(self):
+        instance = provider()
+        payload = instance.build_payload(history())
+        self.assertEqual(instance._headers(payload)["anthropic-beta"], BETA)
+        self.assertNotIn("anthropic-beta", instance._headers())
+        for options in (
+            {"reasoning_effort": "none"},
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+        ):
+            with self.subTest(options=options):
+                other = provider(options=options)
+                body = other.build_payload(history())
+                self.assertNotIn("block_binding", body["thinking"])
+                self.assertNotIn("anthropic-beta", other._headers(body))
+        custom = {"thinking": {"block_binding": {"prefix_mismatch_behavior": "error"}}}
+        body = provider(options=custom).build_payload(history())
+        self.assertEqual(body["thinking"]["block_binding"], {"prefix_mismatch_behavior": "error"})
+        self.assertEqual(custom, {"thinking": {"block_binding": {"prefix_mismatch_behavior": "error"}}})
 
     def test_explicit_enabled_budget_is_not_removed(self):
         options = {"thinking": {"type": "enabled", "budget_tokens": 2048}}
@@ -247,9 +268,11 @@ class AnthropicTransportMigrationTests(unittest.IsolatedAsyncioTestCase):
         for stream in (False, True):
             with self.subTest(stream=stream):
                 sent = []
+                betas = []
 
                 def handle(request):
                     sent.append(json.loads(request.content))
+                    betas.append(request.headers.get("anthropic-beta"))
                     if len(sent) == 1:
                         return httpx.Response(400, json={"error": {"message": "Invalid signature in thinking block"}})
                     return success_response(stream)
@@ -268,14 +291,25 @@ class AnthropicTransportMigrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(thinking_blocks(sent[1]), [])
                     self.assertEqual(thinking_blocks(dump.call_args.args[2]), [THINKING, REDACTED])
                     self.assertEqual(messages, before)
-                    self.assertEqual(sent[0]["thinking"], sent[1]["thinking"])
+                    # The retry keeps the thinking mode but drops block_binding
+                    # and its beta header (nothing left to bind; relay-safe).
+                    self.assertEqual(sent[0]["thinking"], {**sent[1]["thinking"], "block_binding": BINDING})
+                    self.assertEqual(betas, [BETA, None])
                     self.assertFalse(hasattr(instance, "_in_strip_thinking_retry"))
 
     async def test_retry_limit_and_unrelated_errors(self):
         for stream in (False, True):
             for status, message, expected_requests in (
                 (400, "thinking.signature is invalid", 2),
+                # Real API wording quotes field names in backticks.
+                (400, "messages.1.content.0: Invalid `signature` in `thinking` block", 2),
+                (400, "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a "
+                      "different conversation. Remove the block, or set "
+                      "`thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\".", 2),
+                # Relay or model that does not accept the beta field.
+                (400, "thinking.block_binding: Extra inputs are not permitted", 2),
                 (400, "max_tokens must be positive", 1),
+                (400, "`temperature` may only be set to 1 when thinking is enabled", 1),
                 (500, "invalid signature", 1),
             ):
                 with self.subTest(stream=stream, status=status, message=message):
