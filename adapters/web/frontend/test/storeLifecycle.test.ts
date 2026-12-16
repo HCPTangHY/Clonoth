@@ -418,6 +418,56 @@ check('session approval reads are isolated, save failure keeps confirmed rules, 
   assert.deepEqual(useSessionApprovalStore.getState().sessions, {});
 });
 
+check('new chats validate preferences, ignore list order and never reuse another session’s node', async () => {
+  resetEnvironment();
+  const { useSettingsStore } = await import('../src/store/settingsStore');
+  const settings = useSettingsStore.getState;
+  const nodes = [
+    { id: 'ide.goal_reviewer', type: 'ai', switchable: false },
+    { id: 'other', type: 'ai', switchable: true, delegate_targets: ['child'] },
+    { id: 'child', type: 'ai', switchable: true },
+    { id: 'assistant', type: 'ai', switchable: true },
+  ];
+  const key = 'clonoth_entry_node';
+  storage.set(key, 'ide.goal_reviewer');
+  settings().setAvailableNodes(nodes, 'assistant');
+  assert.deepEqual(settings().availableNodes.map(n => n.id), ['other', 'assistant']);
+  assert.equal(settings().defaultNodeId, 'assistant');
+  assert.equal(settings().entryNodeId, '');
+  assert.equal(storage.has(key), false);
+  settings().setActiveNode('ide.goal_reviewer', false, 'assistant');
+  const sent: Record<string, unknown>[] = [];
+  handler = (url, init) => {
+    if (url !== '/v1/inbound') return defaultHandler(url);
+    const body = JSON.parse(String(init?.body));
+    sent.push(body);
+    return json({ session_id: body.conversation_key, inbound_seq: sent.length, accepted: true });
+  };
+  const chat = useChatStore.getState;
+  await chat().sendMessage('follow server');
+  assert.equal('entry_node_id' in sent[0], false);
+  settings().setEntryNodeId('other');
+  settings().setAvailableNodes([...nodes].reverse(), 'assistant');
+  assert.equal(settings().entryNodeId, 'other');
+  await chat().sendMessage('existing session');
+  assert.equal('entry_node_id' in sent[1], false);
+  chat().createConversation();
+  settings().setPendingEntryNodeId('assistant');
+  await chat().sendMessage('one chat only');
+  assert.equal(sent[2].entry_node_id, 'assistant');
+  assert.equal(settings().pendingEntryNodeId, '');
+  chat().createConversation();
+  await chat().sendMessage('saved preference');
+  assert.equal(sent[3].entry_node_id, 'other');
+  settings().setEntryNodeId('');
+  settings().setAvailableNodes(nodes, 'other');
+  assert.equal(storage.has(key), false);
+  assert.equal(settings().defaultNodeId, 'other');
+  assert.equal(settings().entryNodeId, '');
+  settings().setAdminToken(null);
+  resetEnvironment();
+});
+
 check('first inbound includes sparse defaults but later messages never overwrite session rules', async () => {
   resetEnvironment();
   const { useClientPrefsStore } = await import('../src/store/clientPrefsStore');
@@ -438,6 +488,43 @@ check('first inbound includes sparse defaults but later messages never overwrite
   assert.equal(bodies[0].approval_rules.rules.length, 4);
   assert.equal('approval_rules' in bodies[1], false);
   resetEnvironment();
+});
+
+check('notification recovery, delivery before read, approval priority and cross-device read', async () => {
+  resetEnvironment();
+  const { unreadCount, readableSeq, unreadKind, desktopEnabled } = await import('../src/store/notifications');
+  const row = { last_notification_seq: 5, last_read_seq: 0, last_notification_type: 'finish',
+    pending_approvals: 0, last_notification_at: '' };
+  handler = (url) => {
+    if (url.startsWith('/v1/sessions?')) return json([{ ...sessionRow('A'), notification: row }, sessionRow('B')]);
+    if (url.endsWith('/notification')) return json({ ...row, last_read_seq: 8 });
+    return defaultHandler(url);
+  };
+  useChatStore.getState().loadStartup(); await flush();
+  const get = useChatStore.getState;
+  const socket = FakeWebSocket.live[0];
+  const emit = (type: string, payload: object, id: string) => socket.onmessage?.({ data: JSON.stringify({
+    type, payload, session_id: 'A', event_id: id, seq: 8, ts: new Date().toISOString(),
+  }) });
+  assert.equal(desktopEnabled(), false);
+  assert.equal(unreadCount(get()), 1);
+  assert.equal(readableSeq(get(), 'A'), 0); // Empty history must not clear an offline result.
+  emit('outbound_message', { action_type: 'finish', text: 'answer', task_id: 'T' }, 'reply');
+  emit('session_notification', { cause: 'finish', notification_seq: 8, source_id: 'reply' }, 'notice');
+  assert.equal(readableSeq(get(), 'A'), 8);
+  useChatStore.setState({ viewingChildSessionId: 'child' });
+  assert.equal(readableSeq(get(), 'A'), 0);
+  useChatStore.setState({ viewingChildSessionId: null });
+  emit('session_notification', { cause: 'approval', pending_approvals: 1 }, 'approval');
+  emit('session_notification', { cause: 'read' }, 'read'); await flush();
+  assert.equal(readableSeq(get(), 'A'), 0);
+  assert.equal(unreadKind(get().notifications.A), 'approval');
+  emit('session_notification', { cause: 'decided', pending_approvals: 0 }, 'decision');
+  assert.equal(unreadCount(get()), 0);
+  emit('session_notification', { cause: 'finish', notification_seq: 8, source_id: 'reply' }, 'duplicate');
+  assert.equal(unreadCount(get()), 0);
+  resetEnvironment();
+  assert.deepEqual(get().notifications, {});
 });
 
 // ── runner ────────────────────────────────────────────────────────────────

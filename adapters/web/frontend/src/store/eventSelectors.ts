@@ -19,6 +19,12 @@ export function selectToolExecutions(state: ChatState, toolIds: readonly string[
 }
 
 export function selectEventLog(state: ChatState, sessionId: string, limit = 200): EventLogEntry[] {
-  const filtered = state.eventLog.filter((entry) => entry.sessionId === sessionId);
-  return limit > 0 ? filtered.slice(-limit) : filtered;
+  const tail: EventLogEntry[] = [];
+  for (let i = state.eventLog.length - 1; i >= 0; i--) {
+    const entry = state.eventLog[i];
+    if (entry.sessionId !== sessionId) continue;
+    tail.push(entry);
+    if (limit > 0 && tail.length >= limit) break;
+  }
+  return tail.reverse();
 }

@@ -4,17 +4,19 @@ import { useEffect, useState } from 'react';
 
 import {
   checkAdminAuth, getAppConfig, getAuthStatus, getNodes, getProviders,
-  loginWithCredentials, setupAuth, type AuthStatus,
+  loginWithCredentials, setupAuth,
 } from '../../api/supervisorClient';
+import { desktopWindowId, tokenKey } from '../../api/connection';
 import { useSettingsStore } from '../../store/settingsStore';
 import { Button } from '../common';
+import { ServerPicker } from './ServerPicker';
 
-type LoginMode = 'loading' | 'setup' | 'jwt' | 'token';
+type LoginMode = 'loading' | 'offline' | 'setup' | 'jwt' | 'token';
 
 export const LoginPage = () => {
   const {
     adminToken, setAdminToken, setAuthenticated, setAvailableNodes,
-    setEntryNodeId, setNeedsSetup, setGlobalConfig,
+    setNeedsSetup, setGlobalConfig,
   } = useSettingsStore();
 
   const [mode, setMode] = useState<LoginMode>('loading');
@@ -30,27 +32,19 @@ export const LoginPage = () => {
   const [autoVerifying, setAutoVerifying] = useState(!!adminToken);
 
   // ── Post-login data loading ──
-  const loadNodes = async (token: string) => {
+  const completeLogin = async (token: string) => {
+    setAdminToken(token);
+    const [nodes, config] = await Promise.all([
+      getNodes(token).catch(() => null),
+      getAppConfig().catch(() => null),
+    ]);
+    if (useSettingsStore.getState().adminToken !== token) return;
+    if (nodes) setAvailableNodes(nodes, config?.default_entry_node_id);
+    if (config) {
+      setGlobalConfig(config.openai?.model || '', config.openai?.base_url || '', config.provider_models || {});
+    }
+    setAuthenticated(true);
     try {
-      const nodes = await getNodes(token);
-      const aiNodes = nodes.filter((n: any) => n.type === 'ai' && !n.id.startsWith('system.'));
-      setAvailableNodes(aiNodes);
-      const savedNode = localStorage.getItem('clonoth_entry_node') || '';
-      const savedNodeValid = aiNodes.some((n: any) => n.id === savedNode);
-      if ((!savedNode || !savedNodeValid) && aiNodes.length > 0) {
-        setEntryNodeId(aiNodes[0].id);
-      }
-    } catch { /* ignore */ }
-  };
-
-  const checkSetupNeeded = async (token: string) => {
-    try {
-      const config = await getAppConfig();
-      setGlobalConfig(
-        config.openai?.model || '',
-        config.openai?.base_url || '',
-        config.provider_models || {},
-      );
       const providers = await getProviders(token);
       const anyKeyPresent = Object.values(providers.providers).some(p => p.api_key_present);
       if (!anyKeyPresent) {
@@ -59,24 +53,24 @@ export const LoginPage = () => {
     } catch { /* ignore */ }
   };
 
-  const completeLogin = async (token: string) => {
-    setAdminToken(token);
-    setAuthenticated(true);
-    await loadNodes(token);
-    await checkSetupNeeded(token);
-  };
-
   // ── Check auth status + auto-verify on mount ──
   useEffect(() => {
+    let active = true;
+    const offline = () => { setMode('offline'); setAutoVerifying(false); };
     const init = async () => {
-      // 1. Check backend auth mode
-      const status: AuthStatus = await getAuthStatus();
+      const status = await getAuthStatus();
+      if (!active) return;
+      if (!status) return offline();
       setJwtAvailable(status.jwt_available);
 
       // 2. Try to auto-verify saved token
       const saved = adminToken;
       if (saved) {
         const ok = await checkAdminAuth(saved);
+        // A different window may have logged out or replaced this credential
+        // while verification was pending. Never restore or delete a newer one.
+        if (!active || (desktopWindowId && localStorage.getItem(tokenKey) !== saved)) return;
+        if (ok === null) return offline();
         if (ok) {
           await completeLogin(saved);
           setAutoVerifying(false);
@@ -93,7 +87,8 @@ export const LoginPage = () => {
 
       setAutoVerifying(false);
     };
-    init();
+    void init();
+    return () => { active = false; };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Handlers ──
@@ -136,7 +131,7 @@ export const LoginPage = () => {
     if (ok) {
       await completeLogin(token);
     } else {
-      setError('令牌无效');
+      setError(ok === null ? '无法连接服务器，请稍后重试。' : '令牌无效');
     }
   };
 
@@ -150,8 +145,8 @@ export const LoginPage = () => {
   }
 
   return (
-    <div className="flex h-screen items-center justify-center bg-[var(--duties-bg)] text-[var(--duties-text)]">
-      <div className="w-full max-w-80 px-4">
+    <div className="flex h-dvh items-start justify-center overflow-y-auto bg-[var(--duties-bg)] text-[var(--duties-text)]">
+      <div className="my-auto w-full max-w-md p-4">
         <div className="border border-[var(--duties-border)] bg-[var(--duties-panel)] p-6">
           {/* Logo header */}
           <div className="flex items-center gap-3">
@@ -162,6 +157,13 @@ export const LoginPage = () => {
             </div>
           </div>
 
+          <ServerPicker />
+          {mode === 'offline' && (
+            <div className="space-y-3 text-sm leading-relaxed" role="alert">
+              <p>无法验证登录状态。请检查服务和允许的网页来源，或切换服务器。</p>
+              <Button onClick={() => window.location.reload()}>重试</Button>
+            </div>
+          )}
           {error && <p className="mt-3 text-xs text-red-500">{error}</p>}
 
           {/* Setup mode */}

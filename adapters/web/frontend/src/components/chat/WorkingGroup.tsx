@@ -6,14 +6,14 @@
 // are inside the fold, while its final text is rendered outside as the visible result.
 // Purpose: the chat store and reducer remain untouched while the UI gains a scannable
 // work layer that seamlessly merges with the finish result.
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useMemo, useState, useEffect } from 'react';
 
 import type { TextBlock, ToolExecution, WsMessage } from '../../types/message';
 import { Icon } from '../common';
-import { MessageCard, MessageCopyButton, MessageMetaInfo } from './MessageCard';
+import { MessageCard, MessageCopyButton, MessageMetaInfo, formatTime, sameMessageTools } from './MessageCard';
 import { AttachmentList } from './AttachmentList';
 import { RenderBlockView } from './RenderBlockView';
-import { mergeThinkingBlocksForDisplay } from './displayBlocks';
+import { ToolDisclosure } from './ToolCallCard';
 import { BLOCK_STACK_CLASS } from './renderingConstants';
 
 interface WorkingGroupProps {
@@ -76,8 +76,16 @@ function useWorkingGroupElapsed(cards: WsMessage[], active: boolean): string {
   return getElapsedLabel(cards, active, now);
 }
 
-export const WorkingGroup = ({ cards, toolsById, defaultExpanded = false }: WorkingGroupProps) => {
-  const [expanded, setExpanded] = useState(defaultExpanded);
+export const WorkingGroup = memo(function WorkingGroup({ cards, toolsById, defaultExpanded = false }: WorkingGroupProps) {
+  const [manualOpen, setManualOpen] = useState<boolean>();
+  const [choices, setChoices] = useState(() => new Map<string, boolean>());
+  const disclosure = useMemo(() => ({
+    choices,
+    setChoice(id: string, open: boolean) {
+      setChoices(previous => new Map(previous).set(id, open));
+      if (open) setManualOpen(true);
+    },
+  }), [choices]);
 
   const hasPendingApproval = useMemo(() => cards.some((card) => {
     if (card.status === 'awaiting_approval') return true;
@@ -90,10 +98,9 @@ export const WorkingGroup = ({ cards, toolsById, defaultExpanded = false }: Work
     });
   }), [cards, toolsById]);
 
+  const expanded = manualOpen ?? (defaultExpanded || hasPendingApproval);
   useEffect(() => {
-    if (hasPendingApproval) {
-      setExpanded(true);
-    }
+    if (hasPendingApproval) setManualOpen(true);
   }, [hasPendingApproval]);
 
   // Detect if the last card is a completion card (finish/reply/ask) — its text
@@ -105,7 +112,7 @@ export const WorkingGroup = ({ cards, toolsById, defaultExpanded = false }: Work
 
   // Active = last card is still streaming/generating, NOT just "is this the last group".
   // Once all cards have a terminal completion type, the timer should stop.
-  const isActive = !hasCompletion && lastCard?.status !== 'completed' && lastCard?.status !== 'failed';
+  const isActive = !hasCompletion && lastCard && ['streaming', 'pending', 'running_tools', 'awaiting_approval'].includes(lastCard.status);
   const elapsed = useWorkingGroupElapsed(cards, isActive);
 
   // Split completion card: thinking/tool blocks go in fold, text blocks go outside
@@ -124,9 +131,6 @@ export const WorkingGroup = ({ cards, toolsById, defaultExpanded = false }: Work
     };
   }, [hasCompletion, lastCard]);
 
-  // Work cards = all cards except the completion card (which is split)
-  const workCards = hasCompletion ? cards.slice(0, -1) : cards;
-
   if (cards.length === 0) return null;
 
   return (
@@ -139,7 +143,7 @@ export const WorkingGroup = ({ cards, toolsById, defaultExpanded = false }: Work
               助手
             </span>
             <time className="font-mono text-[0.55rem] text-[var(--duties-tertiary)]" dateTime={cards[0]?.createdAt}>
-              {cards[0]?.createdAt ? new Date(cards[0].createdAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''}
+              {formatTime(cards[0].createdAt)}
             </time>
             <span className={`font-mono text-[0.55rem] ${hasPendingApproval ? 'text-orange-600' : isActive ? 'text-blue-500' : 'text-[var(--duties-tertiary)]'}`}>
               {hasPendingApproval ? '等待审批' : isActive ? '输出中' : '已完成'}
@@ -158,7 +162,7 @@ export const WorkingGroup = ({ cards, toolsById, defaultExpanded = false }: Work
             type="button"
             className="inline-flex items-center gap-2 font-mono text-[0.6rem] text-[var(--duties-secondary)] transition-colors hover:text-[var(--duties-text)]"
             aria-expanded={expanded}
-            onClick={() => setExpanded((value) => !value)}
+            onClick={() => setManualOpen(!expanded)}
           >
             <span className={`transition-transform ${expanded ? 'rotate-90' : ''}`}>
               <Icon name="chevron_right" size={13} />
@@ -170,48 +174,20 @@ export const WorkingGroup = ({ cards, toolsById, defaultExpanded = false }: Work
         </div>
       </article>
 
-      {/* Expanded: render all work cards + finish's thinking/tool blocks */}
+      {/* Preserve the same keyed card when its answer moves outside the fold. */}
       {expanded && (
-        <>
-          {workCards.map((message, index) => {
-            const prevRole = index === 0 ? 'assistant' : workCards[index - 1]?.role;
-            const nextRole = workCards[index + 1]?.role ?? (hasCompletion ? 'assistant' : undefined);
-
-            return (
-              <MessageCard
-                key={message.id}
-                message={message}
-                toolsById={toolsById}
-                prevRole={prevRole}
-                nextRole={nextRole}
-              />
-            );
-          })}
-          {/* Finish card's thinking + tool blocks inside the fold */}
-          {hasCompletion && lastCard && lastCard.blocks.some((b) => b.kind !== 'text') && (
-            <article className="bg-[var(--duties-panel)] px-3 pt-0 pb-2 sm:px-4">
-              <div className="mx-auto max-w-3xl">
-                <div className={BLOCK_STACK_CLASS}>
-                  {mergeThinkingBlocksForDisplay(lastCard.blocks)
-                    .filter((b) => b.kind !== 'text')
-                    .map((block) => (
-                      <RenderBlockView
-                        key={block.id}
-                        block={block}
-                        toolsById={toolsById}
-                        messageContext={{
-                          role: lastCard.role,
-                          status: lastCard.status,
-                          completionType: lastCard.completionType,
-                          sessionId: lastCard.sessionId || undefined,
-                        }}
-                      />
-                    ))}
-                </div>
-              </div>
-            </article>
-          )}
-        </>
+        <ToolDisclosure.Provider value={disclosure}>
+          {cards.map(message => (
+            <MessageCard
+              key={message.id}
+              message={message}
+              toolsById={toolsById}
+              prevRole="assistant"
+              nextRole={message === lastCard && !hasCompletion ? undefined : 'assistant'}
+              workOnly={hasCompletion && message === lastCard}
+            />
+          ))}
+        </ToolDisclosure.Provider>
       )}
 
       {/* Finish text blocks: always visible, no gap with fold above */}
@@ -236,6 +212,7 @@ export const WorkingGroup = ({ cards, toolsById, defaultExpanded = false }: Work
       )}
     </>
   );
-};
+}, (prev, next) => prev.defaultExpanded === next.defaultExpanded && prev.cards.length === next.cards.length
+  && next.cards.every((card, index) => prev.cards[index] === card && sameMessageTools(card, prev.toolsById, next.toolsById)));
 
 export type { WorkingGroupProps };

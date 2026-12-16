@@ -38,7 +38,7 @@ from .model import _current_sticky_sid_var, resolve_provider, wrap_http_with_sti
 from .context_store import load_context_snapshot
 from providers.tool_format import sanitize_control_tool_history
 
-from .node import Node, load_node, node_file_candidates
+from .node import Node, is_switchable_node, load_node, node_file_candidates
 from engine.faces import nodes as _plugin_nodes
 from .protocol import TaskAction
 # [2026-04-17] write_artifact 移除：截断机制已废弃
@@ -278,14 +278,12 @@ def _discover_switchable_nodes(workspace_root: Path, current_node_id: str) -> li
                 continue
             if n is None or n.type != "ai" or n.id in entries:
                 continue
-            controls = n.control_tools
-            can_switch = controls in (None, "all") or (isinstance(controls, list) and "switch_node" in controls)
             entries[n.id] = {
                 "id": n.id,
                 "name": n.name,
                 "description": n.description or n.name,
                 "targets": set(n.delegate_targets),
-                "switchable": not n.id.startswith("system.") and n.extra.get("switchable", True) is not False and can_switch,
+                "switchable": is_switchable_node(n.id, n.extra, n.control_tools),
             }
     # 插件声明节点并入：同 id 覆盖文件来源（Paradox 语义）。
     for decl_entry in _plugin_nodes.iter_declared_nodes():
@@ -302,14 +300,12 @@ def _discover_switchable_nodes(workspace_root: Path, current_node_id: str) -> li
             for x in (raw_targets if isinstance(raw_targets, list) else [])
             if isinstance(x, str) and x.strip()
         }
-        controls = data.get("control_tools", "all")
-        can_switch = controls in (None, "all") or (isinstance(controls, list) and "switch_node" in controls)
         entries[nid] = {
             "id": nid,
             "name": name,
             "description": str(data.get("description") or "").strip() or name,
             "targets": targets,
-            "switchable": not nid.startswith("system.") and data.get("switchable", True) is not False and can_switch,
+            "switchable": is_switchable_node(nid, data, data.get('control_tools')),
         }
     all_nodes: list[dict[str, Any]] = [
         {"id": e["id"], "name": e["name"], "description": e["description"]}

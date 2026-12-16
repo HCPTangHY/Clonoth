@@ -35,6 +35,7 @@ function rightMax(sidebarCollapsed: boolean): number {
 
 interface AppLayoutProps extends PropsWithChildren {
   sidebar: ReactNode;
+  attentionCount?: number;
   header: ReactNode;
   mainTop?: ReactNode;
   composer?: ReactNode;
@@ -43,7 +44,7 @@ interface AppLayoutProps extends PropsWithChildren {
   rightOverlay?: ReactNode;
 }
 
-export const AppLayout = ({ sidebar, header, mainTop, composer, logPanel, rightPanel, rightOverlay, children }: AppLayoutProps) => {
+export const AppLayout = ({ sidebar, attentionCount = 0, header, mainTop, composer, logPanel, rightPanel, rightOverlay, children }: AppLayoutProps) => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const { rightPanelOpen, setRightPanelOpen } = useSettingsStore();
   const sidebarWidth = useSettingsStore((s) => s.sidebarWidth);
@@ -199,7 +200,14 @@ export const AppLayout = ({ sidebar, header, mainTop, composer, logPanel, rightP
               {/* [2026-06-01] Why: replace the hamburger Unicode glyph with Material Symbols.
                   How: render the shared Icon with the menu symbol. Purpose: navigation
                   controls use the same icon font as the rest of the frontend. */}
-              <Icon name="menu" size={18} />
+              <span className="relative block">
+                <Icon name="menu" size={18} />
+                {attentionCount > 0 && (
+                  <span className={`absolute -right-1 -top-1 size-2 rounded-full bg-rose-500 ${sidebarCollapsed ? '' : 'md:hidden'}`}>
+                    <span className="sr-only">{attentionCount} 个会话需要查看</span>
+                  </span>
+                )}
+              </span>
             </button>
             <div className="min-w-0 flex-1">{header}</div>
             {hasRightPanel && (

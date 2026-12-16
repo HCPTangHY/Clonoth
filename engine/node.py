@@ -86,6 +86,15 @@ class Node:
     extra: dict = field(default_factory=dict)
 
 
+def is_switchable_node(node_id: str, metadata: dict, controls: Any) -> bool:
+    """User-facing nodes must allow the user to switch back out of the session."""
+    if node_id.startswith('system.') or metadata.get('switchable') is False:
+        return False
+    if isinstance(controls, str):
+        return controls.strip().lower() == 'all'
+    return controls is None or (isinstance(controls, (list, set, tuple)) and 'switch_node' in controls)
+
+
 def node_file_candidates(workspace_root: Path, node_id: str) -> tuple[Path, ...]:
     """Return node files in local override, user, then builtin priority order."""
     user_dir = workspace_root / "config" / "nodes"

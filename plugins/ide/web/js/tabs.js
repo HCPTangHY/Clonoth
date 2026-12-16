@@ -92,12 +92,13 @@ function openDiffTab(path, diffs) {
   renderView();
 }
 
-function closeTab(path) {
+async function closeTab(path) {
   if (path === TREE_TAB) return;
   const tab = findTab(path);
   if (!tab) return;
-  if (tab.dirty && !confirm('未保存的修改将丢失，确定关闭 ' + baseName(path) + '？')) return;
+  if (tab.dirty && !await bridge.confirm('未保存的修改将丢失，确定关闭 ' + baseName(path) + '？')) return;
   const idx = tabs.indexOf(tab);
+  if (idx < 0) return;
   releaseTab(tab);
   tabs.splice(idx, 1);
   if (activePath === path) {
@@ -179,14 +180,14 @@ function renderTabs() {
         if (others.length) {
           items.push({
             label: '关闭其他',
-            action: () => { for (const t of others) closeTab(t.path); },
+            action: async () => { for (const t of others) await closeTab(t.path); },
           });
         }
         const rights = tabs.slice(idx + 1).filter((t) => t.path !== TREE_TAB);
         if (rights.length) {
           items.push({
             label: '关闭右侧',
-            action: () => { for (const t of rights.slice().reverse()) closeTab(t.path); },
+            action: async () => { for (const t of rights.slice().reverse()) await closeTab(t.path); },
           });
         }
         items.push({

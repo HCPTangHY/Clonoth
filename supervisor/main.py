@@ -26,6 +26,7 @@ from .process_manager import ProcessManager
 from .scheduler import SchedulerThread
 from .state import SupervisorState
 from .types import TaskStatus
+from .web_access import serve_frontend
 
 
 def _ensure_web_frontend(workspace_root: Path, log_func) -> None:
@@ -353,7 +354,8 @@ def main() -> None:
 
     threading.Thread(target=_reap_zombie_tasks, daemon=True, name="zombie-reaper").start()
 
-    _ensure_web_frontend(workspace_root, _log)
+    if serve_frontend(config_store):
+        _ensure_web_frontend(workspace_root, _log)
     app = create_app(state=state, process_manager=process_manager, config_store=config_store)
 
     env_access_log = (os.getenv("CLONOTH_ACCESS_LOG") or "").strip().lower() in {"1", "true", "yes", "y"}

@@ -38,8 +38,7 @@ let expandedCommitHash = '';
 let expandedCommitData = null;
 
 async function fetchGitStatus() {
-  const resp = await api('/plugins/ide/git/status?session_id=' + encodeURIComponent(SESSION_ID));
-  return resp.json();
+  return api('/plugins/ide/git/status?session_id=' + encodeURIComponent(SESSION_ID));
 }
 
 async function refreshGit() {
@@ -170,9 +169,8 @@ async function openGitDiffTab(relPath) {
   tab.loaded = false;
   let diffText = '';
   try {
-    const resp = await api('/plugins/ide/git/diff?session_id=' + encodeURIComponent(SESSION_ID)
+    const data = await api('/plugins/ide/git/diff?session_id=' + encodeURIComponent(SESSION_ID)
       + '&path=' + encodeURIComponent(relPath));
-    const data = await resp.json();
     diffText = data.diff || '';
   } catch (err) {
     tab.note = '加载 diff 失败：' + err.message;
@@ -238,8 +236,7 @@ async function openGitView() {
 
 async function loadGitRemote() {
   try {
-    const resp = await api('/plugins/ide/git/remote?session_id=' + encodeURIComponent(SESSION_ID));
-    gitRemote = await resp.json();
+    gitRemote = await api('/plugins/ide/git/remote?session_id=' + encodeURIComponent(SESSION_ID));
   } catch {
     gitRemote = null;
   }
@@ -257,8 +254,7 @@ function closeGitView() {
 
 async function loadGitLog() {
   try {
-    const resp = await api('/plugins/ide/git/log?session_id=' + encodeURIComponent(SESSION_ID));
-    gitLogCache = await resp.json();
+    gitLogCache = await api('/plugins/ide/git/log?session_id=' + encodeURIComponent(SESSION_ID));
   } catch {
     gitLogCache = { is_repo: false, commits: [] };
   }
@@ -351,18 +347,16 @@ function renderGitView() {
     commitBtn.disabled = true;
     commitBtn.textContent = '提交中…';
     try {
-      const resp = await api('/plugins/ide/git/commit?session_id=' + encodeURIComponent(SESSION_ID), {
+      await api('/plugins/ide/git/commit?session_id=' + encodeURIComponent(SESSION_ID), {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
         body: msg,
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.detail || '提交失败');
       gitCommitMsg = '';
       void refreshGit();
       void loadGitLog();
     } catch (err) {
-      alert('提交失败：' + err.message);
+      await bridge.alert('提交失败：' + err.message);
       commitBtn.disabled = false;
       commitBtn.textContent = '提交';
     }
@@ -405,7 +399,7 @@ function renderGitView() {
             + '&path=' + encodeURIComponent(ch.path), { method: 'POST' });
           void refreshGit();
         } catch (err) {
-          alert('操作失败：' + err.message);
+          await bridge.alert('操作失败：' + err.message);
         }
       });
       row.appendChild(act);
@@ -500,9 +494,8 @@ function buildCommitRow(c) {
 
 async function loadCommitDetail(hash) {
   try {
-    const resp = await api('/plugins/ide/git/show?session_id=' + encodeURIComponent(SESSION_ID)
+    const data = await api('/plugins/ide/git/show?session_id=' + encodeURIComponent(SESSION_ID)
       + '&hash=' + encodeURIComponent(hash));
-    const data = await resp.json();
     if (expandedCommitHash === hash) {
       expandedCommitData = data;
       renderGitView();
@@ -569,10 +562,9 @@ async function openCommitDiffTab(commitHash, relPath) {
   renderView();
   tab.loaded = false;
   try {
-    const resp = await api('/plugins/ide/git/commit_diff?session_id=' + encodeURIComponent(SESSION_ID)
+    const data = await api('/plugins/ide/git/commit_diff?session_id=' + encodeURIComponent(SESSION_ID)
       + '&hash=' + encodeURIComponent(commitHash)
       + '&path=' + encodeURIComponent(relPath));
-    const data = await resp.json();
     const parsed = parseUnifiedDiff(data.diff || '');
     tab.text = parsed.before;
     tab.afterText = parsed.after;

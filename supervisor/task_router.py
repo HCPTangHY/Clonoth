@@ -1398,6 +1398,8 @@ class TaskRouterMixin:
             node_id=producer.node_id,
             reply_node_id=task.node_id,
             action_type=action_type,
+            # The entry owns the round even if an output-chain reviewer responds.
+            defer_notification=bool(task.input.get("_defer_notification")) and action_type != "ask",
             llm_request_id=str(producer.result.get("llm_request_id") or "").strip(),
             task_id=producer.task_id,
             response_info=_response_info,

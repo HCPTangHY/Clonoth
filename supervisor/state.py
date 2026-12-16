@@ -14,6 +14,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+from . import notifications
 from ._helpers import SessionInfo, _now
 from .eventlog import EventLog, SYSTEM_SESSION_ID
 from engine.builtin.loader import auto_discover_and_register
@@ -774,16 +775,14 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
 
     def _is_switchable_entry_node(self, node_id: str) -> bool:
         """Use node metadata rather than deployment-specific node ID lists."""
-        from engine.node import load_node
+        from engine.node import is_switchable_node, load_node
 
         if node_id.startswith("system."):
             return False
         node = load_node(self.workspace_root, node_id)
         if node is None:
             return True
-        ctl = getattr(node, "control_tools", "all")
-        can_switch_back = ctl in (None, "all") or (isinstance(ctl, (list, set, tuple)) and "switch_node" in ctl)
-        return (node.extra.get("switchable", True) is not False) and can_switch_back
+        return is_switchable_node(node_id, node.extra, node.control_tools)
 
     def switch_session_node(self, session_id: str, target_node_id: str) -> dict[str, Any]:
         """设置或清除 session 级入口节点覆盖。"""
@@ -1599,6 +1598,7 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
                 type_="approval_requested",
                 payload=approval.model_dump(mode="json"),
             )
+            notifications.changed(self, self._route_session_id_for_session_locked(session_id), "approval")
         return approval
 
     def decide_approval(self, *, approval_id: str, decision: str, comment: str | None = None) -> Approval | None:
@@ -1628,6 +1628,7 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
                     "task_id": a.task_id,
                 },
             )
+            notifications.changed(self, self._route_session_id_for_session_locked(a.session_id), "decided")
             return a
 
     def _is_subagent_operation_locked(self, session_id: str, task_id: str | None) -> bool:

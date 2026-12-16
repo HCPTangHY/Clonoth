@@ -77,6 +77,7 @@ export interface NodeDef {
   model?: string;
   provider?: string;
   delegate_targets?: string[];
+  switchable?: boolean;
 }
 
 export interface ApprovalInfo {

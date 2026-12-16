@@ -94,6 +94,49 @@ class AdminConfigRouteTests(unittest.TestCase):
         r = self.client.get("/v1/config?token=test-machine-token-xyz")
         self.assertEqual(r.status_code, 401)
 
+    def test_web_entry_uses_runtime_default_and_excludes_internal_nodes(self) -> None:
+        from clonoth_runtime import load_yaml_dict
+        from engine.faces import nodes
+
+        reviewer = load_yaml_dict(ROOT / 'plugins/ide/nodes/ide.goal_reviewer.yaml')
+        node_dir = self.ws / 'config/nodes'
+        for name, body in {
+            'assistant': 'control_tools: [finish, switch_node]',
+            'hidden': 'switchable: false',
+            'one_way': 'control_tools: [finish]',
+            'system.hidden': 'control_tools: all',
+        }.items():
+            (node_dir / f'{name}.yaml').write_text(f'id: {name}\ntype: ai\n{body}\n', encoding='utf-8')
+        (node_dir / 'task.yaml').write_text('type: script\n', encoding='utf-8')
+        (node_dir / 'broken.yaml').write_text('type: [', encoding='utf-8')
+        runtime = self.ws / 'config/runtime.yaml'
+        self.assertEqual(self.client.get('/v1/config', headers=self.jwt_hdr).json()['default_entry_node_id'],
+                         'bootstrap.shell_orchestrator')
+        runtime.write_text('routing:\n  entry_node_id: assistant\nshell:\n  entry_node_id: older\n', encoding='utf-8')
+        self.assertEqual(self.client.get('/v1/config', headers=self.jwt_hdr).json()['default_entry_node_id'], 'assistant')
+        with patch.dict(nodes._DECLS, {'ide.goal_reviewer': {'data': reviewer, 'owner': 'ide', 'path': ''}}, clear=True):
+            response = self.client.get('/v1/admin/config/nodes', headers=self.jwt_hdr)
+            self.assertEqual(response.status_code, 200, response.text)
+            rows = {row['id']: row['switchable'] for row in response.json()}
+            self.assertTrue(rows['assistant'])
+            self.assertFalse(rows['task'])
+            self.assertFalse(rows['broken'])
+            for name in ('ide.goal_reviewer', '_worker', 'system.hidden', 'hidden', 'one_way'):
+                self.assertFalse(rows[name], name)
+                self.assertFalse(self.st._is_switchable_entry_node(name), name)
+            sent = self.client.post('/v1/inbound', headers=self.jwt_hdr, json={
+                'channel': 'web', 'user_input': True, 'conversation_key': 'web:entry',
+                'message_id': 'first', 'text': 'hello', 'use_branch': False,
+            })
+            self.assertEqual(sent.status_code, 200, sent.text)
+            sid = sent.json()['session_id']
+            self.assertEqual(self.st.sessions[sid].entry_node_id, 'assistant')
+            self.assertEqual(self.st.get_session_active_node(sid)['node_id'], 'assistant')
+
+    def test_legacy_entry_setting_is_not_masked_by_runtime_defaults(self) -> None:
+        (self.ws / 'config/runtime.yaml').write_text('shell:\n  entry_node_id: custom\n', encoding='utf-8')
+        self.assertEqual(self.st._default_entry_node(), 'custom')
+
     def test_config_public_reflects_active_non_openai_provider(self) -> None:
         r_pub = self.client.get("/v1/config", headers=self.jwt_hdr)
         self.assertEqual(r_pub.status_code, 200)
@@ -216,6 +259,32 @@ class AdminConfigRouteTests(unittest.TestCase):
             headers={"X-Forwarded-For": "203.0.113.55"},
         )
         self.assertEqual(r_429.status_code, 429)
+
+    def test_notification_read_scope_and_ws_invalidation(self) -> None:
+        sid = self.st.get_or_create_session(channel='web', conversation_key='web:notify')
+        url = f'/v1/sessions/{sid}'
+        with self.client.websocket_connect('/v1/ws', headers=self.jwt_hdr) as ws:
+            ws.send_json({'last_seq': 0, 'notification_sync': True})
+            self.assertEqual(ws.receive_json()['type'], 'notification_ready')
+            self.st.append_outbound_message(session_id=sid, text='answer', action_type='finish')
+            source = ws.receive_json()
+            notice = ws.receive_json()
+            self.assertEqual(notice['payload']['source_id'], source['event_id'])
+            seq = notice['payload']['notification_seq']
+            self.assertEqual(self.client.post(url + '/read', json={'seq': seq}).status_code, 401)
+            for invalid in (0, -1, True, '1'):
+                self.assertEqual(self.client.post(url + '/read', headers=self.jwt_hdr, json={'seq': invalid}).status_code, 422)
+            response = self.client.post(url + '/read', headers=self.jwt_hdr, json={'seq': seq})
+            self.assertEqual(response.json()['last_read_seq'], seq)
+            read = ws.receive_json()['payload']
+            self.assertEqual(read['cause'], 'read')
+            self.assertNotIn('admin', str(read))
+        machine = self.client.get(url + '/notification', headers=self.machine_hdr).json()
+        self.assertEqual(machine['last_read_seq'], 0)
+        rows = self.client.get('/v1/sessions?channel=web', headers=self.jwt_hdr).json()
+        row = next(r for r in rows if r['session_id'] == sid)
+        self.assertEqual(row['notification']['last_read_seq'], seq)
+        self.assertNotIn('readers', row['notification'])
 
     def test_ws_initial_frame_handshake(self) -> None:
         with self.client.websocket_connect("/v1/ws") as ws:

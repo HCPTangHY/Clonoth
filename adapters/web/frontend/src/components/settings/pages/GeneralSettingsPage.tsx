@@ -4,11 +4,51 @@
 // authentication no longer requires editing App.tsx or unrelated settings pages.
 import { useEffect, useState } from 'react';
 
-import { checkAdminAuth, checkHealth, getModelConfig, getNodes, pluginApiRequest } from '../../../api/supervisorClient';
+import { checkAdminAuth, checkHealth, getModelConfig, getNodes } from '../../../api/supervisorClient';
+import { serverOrigin } from '../../../api/connection';
+import { ServerPicker } from '../../auth/ServerPicker';
 import { useChatStore } from '../../../store/chatStore';
+import { closeDesktopNotifications, DESKTOP_PREF, desktopEnabled } from '../../../store/notifications';
 import { useSettingsStore } from '../../../store/settingsStore';
-import type { NodeDef } from '../../../types';
 import { Button } from '../../common';
+
+function DesktopNotifications() {
+  const [enabled, setEnabled] = useState(desktopEnabled);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const supported = window.isSecureContext && typeof Notification !== 'undefined';
+  const denied = supported && Notification.permission === 'denied';
+  const toggle = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      if (!enabled && await Notification.requestPermission() !== 'granted') {
+        setError('未获得通知权限，可在浏览器的网站设置中允许通知。');
+        return;
+      }
+      localStorage.setItem(DESKTOP_PREF, enabled ? 'off' : 'on');
+      if (enabled) closeDesktopNotifications();
+      setEnabled(!enabled);
+    } catch { setError('无法保存通知设置，请检查浏览器权限。'); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className="mb-4 flex items-center justify-between gap-4 border border-[var(--duties-border)] p-4">
+      <div>
+        <h3 className="mb-2 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-[var(--duties-tertiary)]">浏览器通知</h3>
+        <p className="text-sm leading-relaxed" role="status">
+          {!supported ? '此环境不支持系统通知，请使用支持通知的浏览器和 HTTPS。'
+            : denied ? '浏览器已禁止通知，可在网站设置中允许。'
+            : error || '仅在网页处于后台时提醒，不显示消息正文。'}
+        </p>
+      </div>
+      <Button role="switch" aria-label="浏览器通知" aria-checked={enabled} disabled={!supported || denied || busy}
+        className="shrink-0" variant={enabled ? 'primary' : 'ghost'} onClick={toggle}>
+        {enabled ? '已开启' : '已关闭'}
+      </Button>
+    </div>
+  );
+}
 
 export const GeneralSettingsPage = () => {
   const {
@@ -32,7 +72,7 @@ export const GeneralSettingsPage = () => {
     // navigating to Node or Model settings does not require another login action.
     try {
       const nodes = await getNodes(token);
-      setAvailableNodes(nodes.filter((n: NodeDef) => n.type === 'ai' && !n.id.startsWith('system.')));
+      setAvailableNodes(nodes);
     } catch { /* keep existing cached nodes if refresh fails */ }
     try {
       const cfg = await getModelConfig(token);
@@ -58,6 +98,7 @@ export const GeneralSettingsPage = () => {
     // Purpose: the settings page remains self-contained without owning the login gate.
     if (!adminToken || isAuthenticated) return;
     checkAdminAuth(adminToken).then(async (ok) => {
+      if (ok === null) return;
       setAuthenticated(ok);
       if (ok) await loadAdminData(adminToken);
     });
@@ -75,21 +116,16 @@ export const GeneralSettingsPage = () => {
       setAuthenticated(true);
       await loadAdminData(token);
     } else {
-      setAuthError('令牌无效');
+      setAuthError(ok === null ? '无法连接服务器，请稍后重试。' : '令牌无效');
     }
   };
 
-  const handleLogout = async () => {
+  const handleLogout = () => {
     // [2026-06-01] Logout clears admin-only caches with the token.
     // Why: node and model lists are protected data and should not remain visible
     // after authentication is removed. How: reset token, auth flag, nodes, and model
     // config together. Purpose: later settings pages correctly show the login need.
-    // [2026-09-12] 退出时必须同时回收面板短期 Cookie。Why: Cookie 只在打开面板期间
-    // 需要，退出后若残留，任何访问者仍能加载插件静态页面。How: 先在本地清掉 token
-    // （已挂载面板的续期 effect 立即中止，不再续期），再用事先捕获的 Bearer 凭据
-    // 调服务端撤销接口。Purpose: 本地续期在退出瞬间停止，服务端 Cookie 也被回收；
-    // 撤销失败只降级提示，不阻断本地退出。插件 API 的 boot token 用途不变（见
-    // PluginPanel）。
+    // Unmounting the authenticated UI closes all panel ports and aborts pending requests.
     // [2026-10-02] 登出必须整体复位 chat store，而不是只停事件泵。
     // Why: stopEventPump() 只断开 socket 与定时器，chatStore 的 startupLoaded 仍是
     // true，登录后 MainApp 重新挂载时 loadStartup() 被直接短路 —— 会话列表与
@@ -100,23 +136,11 @@ export const GeneralSettingsPage = () => {
     // Purpose: 重新登录后 MainApp 的 loadStartup() 会重新拉会话列表并通过
     // startEventPump() 建立一条新的 socket + children 轮询（旧定时器已在
     // resetState 里清掉，不会重复创建）。
-    const token = adminToken;
     useChatStore.getState().resetState();
     setAdminToken(null);
     setAuthenticated(false);
-    setAvailableNodes([]);
     setModelConfig(null);
     setTokenInput('');
-    if (token) {
-      try {
-        await pluginApiRequest('/admin/auth/panel-session', {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${token}` },
-        });
-      } catch {
-        console.warn('已退出本地登录，但无法确认面板 Cookie 已撤销。');
-      }
-    }
   };
 
   return (
@@ -127,7 +151,7 @@ export const GeneralSettingsPage = () => {
         <p className="mt-2 max-w-xl text-sm text-[var(--duties-secondary)]">管理调度器连接和管理员访问。</p>
       </div>
 
-      {window.location.protocol === 'http:' && (
+      {serverOrigin.startsWith('http:') && (
         <p className="mb-4 text-sm text-[var(--duties-secondary)]" role="note">
           当前使用 HTTP，连接未加密。可用于本地部署；通过不可信网络访问时请使用 HTTPS。
         </p>
@@ -138,8 +162,10 @@ export const GeneralSettingsPage = () => {
           <span className={`inline-block h-2 w-2 rounded-full ${isConnected ? 'bg-green-500' : 'bg-red-500'}`} />
           <span>{isConnected ? '调度器已连接' : '已断开'}</span>
         </div>
+        <ServerPicker />
       </div>
 
+      <DesktopNotifications />
       <div className="border border-[var(--duties-border)] p-4">
         <p className="mb-3 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-[var(--duties-tertiary)]">管理员令牌</p>
         {isAuthenticated ? (

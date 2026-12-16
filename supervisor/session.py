@@ -3,9 +3,16 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timedelta
-from typing import Any
+from functools import lru_cache
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, BinaryIO
 
+if TYPE_CHECKING:
+    from engine.conversation_store import HistoryFiles
+
+from . import notifications
 from ._helpers import SessionInfo, _now
 from .eventlog import SYSTEM_SESSION_ID
 from .types import ApprovalStatus, TaskStatus
@@ -60,6 +67,63 @@ def _build_multimodal_content(
     if not parts:
         return text
     return [{"type": "text", "text": text}] + parts
+
+
+_HistoryRef = tuple[Path, int]
+
+
+@lru_cache(maxsize=8)
+def _history_index(
+    files: HistoryFiles, task_id: str | None,
+) -> tuple[tuple[_HistoryRef, ...], dict[_HistoryRef, str], dict[_HistoryRef, _HistoryRef]]:
+    """Index visible JSONL offsets by file versions. Never retain message bodies.
+
+    The first read also links control calls to their results so splitting the
+    two rows across pages does not change attachments or legacy rejections.
+    """
+    from engine.conversation_store import ConversationStore, is_dynamic_context
+
+    rows: list[tuple[str, _HistoryRef]] = []
+    parent_ids: set[str] = set()
+    hidden: dict[_HistoryRef, str] = {}
+    replies: dict[_HistoryRef, _HistoryRef] = {}
+    for file_index, (path, sig) in enumerate(files):
+        if sig is None:
+            continue
+        # Calls can reuse the same provider ID in successive rounds. Only the
+        # latest batch of the same task in this file owns a matching result.
+        calls: dict[tuple[str, str], tuple[_HistoryRef, str, str]] = {}
+        for position, msg in ConversationStore.history_records(path, sig[1]):
+            ref = (path, position)
+            if len(files) > 1:
+                if file_index and msg.id in parent_ids:
+                    continue
+                if not file_index:
+                    parent_ids.add(msg.id)
+            if is_dynamic_context(msg) or (task_id and msg.source_task_id != task_id):
+                continue
+            rows.append((msg.created_at or '', ref))
+            if msg.role == 'assistant' and isinstance(msg.tool_calls, list):
+                batch = [(str(c.get('id') or ''), str(c.get('name') or '').strip())
+                         for c in msg.tool_calls if isinstance(c, dict)]
+                terminal = next((n for _, n in batch if n in ('finish', 'ask')), '')
+                mixed = terminal and any(n and n not in ('finish', 'ask', 'reply') for _, n in batch)
+                for cid, name in batch:
+                    if cid:
+                        calls[msg.source_task_id, cid] = (ref, name, f'{terminal}_colocated' if mixed else '')
+            elif msg.tool_call_id:
+                call = calls.pop((msg.source_task_id, msg.tool_call_id), None)
+                if call:
+                    owner, name, rejection = call
+                    if rejection:
+                        hidden[ref] = rejection
+                    elif name in ('intermediate_reply', 'reply', 'finish', 'ask', 'switch_node') and (
+                        isinstance(msg.meta, dict) and isinstance(msg.meta.get('tool_result_attachments'), list)
+                    ):
+                        replies[owner] = ref
+    if len(files) > 1:
+        rows.sort(key=lambda item: item[0])
+    return tuple(ref for _, ref in rows), hidden, replies
 
 
 class SessionMixin:
@@ -744,6 +808,7 @@ class SessionMixin:
             return
         with self._lock:
             self._apply_outbound_message(seq=seq, session_id=session_id, payload=payload)
+            notifications.record(self, evt)
             self._advance_inbound_cursor()
 
     # ---- inbound 队列 ----
@@ -866,6 +931,7 @@ class SessionMixin:
         task_id: str | None = None,
         response_info: dict[str, Any] | None = None,
         reply_node_id: str | None = None,
+        defer_notification: bool = False,
     ) -> dict[str, Any]:
         """Emit a reply with separate display ownership and execution metadata.
 
@@ -905,6 +971,8 @@ class SessionMixin:
                     return {"ok": True, "deduped": True, "route": existing}
 
             payload: dict[str, Any] = {"text": text_clean}
+            if defer_notification:
+                payload["defer_notification"] = True
             if response_info:
                 payload["response_info"] = dict(response_info)
             if attachments:
@@ -952,6 +1020,8 @@ class SessionMixin:
                     "event_seq": int(evt.get("seq", 0) or 0),
                 }
 
+            if action_type:
+                notifications.record(self, evt)
             return {"ok": True, "deduped": False, "event_seq": int(evt.get("seq", 0) or 0)}
 
     def reset_conversation(
@@ -1264,80 +1334,60 @@ class SessionMixin:
     # ---- 结构化历史 (ConversationStore) ----
 
     def session_history_structured(self, *, session_id: str, limit: int = 200, task_id: str | None = None) -> list[dict[str, Any]]:
-        """Read structured messages from ConversationStore for web frontend.
+        """Keep the unbounded internal interface used by history/compaction callers."""
+        return SessionMixin.session_history_page(self, session_id=session_id, task_id=task_id)[0]
 
-        Returns Message objects with thinking, tool_calls, and tool results
-        as structured fields rather than flattened text.
-
-        If task_id is provided, only messages whose source_task_id matches are returned.
-        """
-        from pathlib import Path
-        from engine.conversation_store import ConversationStore, is_dynamic_context
+    def session_history_page(
+        self, *, session_id: str, limit: int = 0, offset: int = 0, task_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int, bool]:
+        """Read a tail-relative page after filtering and joining active entry branches."""
+        from engine.conversation_store import ConversationStore, Message
         from engine.inference.message_model import get_reasoning_text
 
-        store = ConversationStore(Path(self.workspace_root) / "data" / "conversations")
-        messages = list(store.load(session_id))
+        store = ConversationStore(Path(self.workspace_root) / 'data' / 'conversations')
 
-        # [2026-06-02] Merge active entry branch messages into the parent history.
-        # Why: the web frontend calls this with the parent session_id, but the latest
-        # conversation turn may still be in an unmerged branch_xxx session. How: find
-        # all active entry branches for this parent and append their messages (that
-        # are newer than the parent's last message) to the result. Purpose: history
-        # reconstruction shows the same content as live WebSocket streaming.
-        with self._lock:
-            branch_ids = self._entry_branch_ids_for_parent_locked(session_id)
-        if branch_ids:
-            parent_msg_ids = {m.id for m in messages}
-            for bid in branch_ids:
-                branch_msgs = store.load(bid)
-                for bm in branch_msgs:
-                    if bm.id not in parent_msg_ids:
-                        messages.append(bm)
-            # Re-sort by created_at to maintain chronological order
-            messages.sort(key=lambda m: m.created_at or "")
+        def versions() -> HistoryFiles:
+            with self._lock:
+                ids = [session_id, *sorted(self._entry_branch_ids_for_parent_locked(session_id))]
+            return store.history_files(ids)
 
-        # [AutoC 2026-06-04] Why: the active-task modal needs to show only the
-        # messages produced by a single task, not the entire session history.
-        # How: filter by source_task_id when the caller provides a task_id.
-        # Purpose: operators can inspect one task's work without noise from
-        # prior tasks in the same long-lived session.
-        if task_id:
-            messages = [m for m in messages if getattr(m, 'source_task_id', '') == task_id]
+        # Never apply old offsets to a replaced/compacted file. Re-open the
+        # view if the backing files changed while we were reading a page.
+        for attempt in range(3):
+            files = versions()
+            try:
+                refs, hidden, replies = _history_index(files, task_id)
+                total = len(refs)
+                end = max(0, total - offset) if limit else total
+                start = max(0, end - limit) if limit else 0
+                with ExitStack() as stack:
+                    streams: dict[Path, BinaryIO] = {}
 
-        # Filter presentation only: persisted dynamic rows still belong to replay
-        # and compaction, but must not consume user-history pagination slots.
-        messages = [m for m in messages if not is_dynamic_context(m)]
+                    def read(ref: _HistoryRef) -> Message:
+                        path, position = ref
+                        if path not in streams:
+                            streams[path] = stack.enter_context(path.open('rb'))
+                        stream = streams[path]
+                        stream.seek(position)
+                        return Message.from_dict(json.loads(stream.readline()))
 
-        # [2026-06-07] Structural compatibility for older mixed terminal-tool
-        # rejection rows. Why: old rows predate MessageMeta.tool_rejection_code,
-        # but the corresponding assistant message still records the tool_calls
-        # batch shape. How: if one assistant turn calls finish/ask together with
-        # non-reply tools, mark all tool results in that batch as hidden by tool
-        # call id. Purpose: the frontend can hide the protocol rejection without
-        # parsing localized rejection text.
-        hidden_tool_result_ids: dict[str, str] = {}
-        terminal_tools = {"finish", "ask"}
-        for amsg in messages:
-            calls = getattr(amsg, "tool_calls", None)
-            if getattr(amsg, "role", "") != "assistant" or not isinstance(calls, list):
+                    messages = []
+                    for ref in refs[start:end]:
+                        msg = read(ref)
+                        if ref in replies:
+                            # Expose the delivered copy on the assistant row even
+                            # when its paired result belongs to a different page.
+                            saved = read(replies[ref]).meta['tool_result_attachments']
+                            msg.meta = {**msg.meta, 'attachments': saved}
+                        messages.append((msg, hidden.get(ref)))
+            except (OSError, ValueError, AttributeError, TypeError, KeyError):
+                if attempt == 2 or versions() == files:
+                    raise
                 continue
-            names: list[str] = []
-            ids: list[str] = []
-            for call in calls:
-                if not isinstance(call, dict):
-                    continue
-                name = str(call.get("name") or "").strip()
-                if name:
-                    names.append(name)
-                cid = str(call.get("id") or "").strip()
-                if cid:
-                    ids.append(cid)
-            terminal_name = next((name for name in names if name in terminal_tools), "")
-            has_non_reply_other = any(name not in (*terminal_tools, "reply") for name in names)
-            if terminal_name and has_non_reply_other:
-                code = f"{terminal_name}_colocated"
-                for cid in ids:
-                    hidden_tool_result_ids[cid] = code
+            if store.history_snapshot_valid(files, versions()):
+                break
+        else:
+            raise RuntimeError('History changed during pagination, please retry')
 
         def _is_internal_read_attachment_path(raw_path: str) -> bool:
             norm = raw_path.replace("\\", "/").replace("file://", "").lstrip("/").strip()
@@ -1408,7 +1458,7 @@ class SessionMixin:
             return deduped
 
         result: list[dict[str, Any]] = []
-        for msg in messages:
+        for msg, _legacy_rejection_code in messages:
             entry: dict[str, Any] = {
                 "id": msg.id,
                 "role": msg.role,
@@ -1523,12 +1573,12 @@ class SessionMixin:
                     # names, MIME types, and paths from plain content reliably. How:
                     # forward the attachment metadata stored by runner/preempt while
                     # dropping internal read_file multimodal cache bridges.
-                    _is_tool_bridge = msg.message_type == "tool_result_attachment"
+                    _exclude_internal = msg.message_type == "tool_result_attachment" or msg.role == "assistant"
                     _filtered_atts = [
                         att for item in _attachments
-                        if (att := _history_attachment_from_item(item, exclude_internal_read=_is_tool_bridge)) is not None
+                        if (att := _history_attachment_from_item(item, exclude_internal_read=_exclude_internal)) is not None
                     ]
-                    if _filtered_atts:
+                    if _filtered_atts or msg.role == "assistant":
                         entry["attachments"] = _filtered_atts
                 _provider = str(msg.meta.get("provider") or "").strip()
                 if _provider:
@@ -1593,7 +1643,6 @@ class SessionMixin:
                 _visibility = str(msg.meta.get("tool_result_visibility") or "").strip()
                 if _visibility:
                     entry["tool_result_visibility"] = _visibility
-            _legacy_rejection_code = hidden_tool_result_ids.get(str(msg.tool_call_id or ""))
             if _legacy_rejection_code:
                 entry["tool_rejected"] = True
                 entry["tool_rejection_code"] = _legacy_rejection_code
@@ -1619,12 +1668,7 @@ class SessionMixin:
                     entry["tool_result_structured"] = _trs
             result.append(entry)
 
-        # [2026-06-07] Why: limit truncation drops compact_summary and turn
-        # summaries sitting at the top of the JSONL. How: remove server-side
-        # limit entirely; frontend handles rendering performance via virtual
-        # scrolling. Purpose: all messages including summaries are always
-        # returned.
-        return result
+        return result, total, start > 0
 
     # ---- 上下文窗口用量 ----
 

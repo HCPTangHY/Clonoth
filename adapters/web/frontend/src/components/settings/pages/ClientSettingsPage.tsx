@@ -10,36 +10,7 @@ import {
 } from '../../../store/clientPrefsStore';
 import { useSettingsStore } from '../../../store/settingsStore';
 import { useSessionApproval } from '../../../store/useSessionApproval';
-import type { NodeDef } from '../../../types';
 import { inferToolRisk, riskClassName, riskLabel, type RiskLevel } from '../../../utils/toolRisk';
-
-export function parseNodeList(nodes: NodeDef[]): NodeDef[] {
-  // [2026-06-02] Parse real Supervisor nodes into selectable entry nodes.
-  // Why: the Client page must not show system nodes or delegated child workers as
-  // default conversation entries. How: collect every delegate_targets reference, then
-  // keep only AI nodes whose id is not system.* and is not referenced as a delegate.
-  // Purpose: the first Client setting presents the actual root entry-point choices.
-  const delegated = new Set<string>();
-  for (const n of nodes) {
-    if (n.delegate_targets) {
-      for (const t of n.delegate_targets) delegated.add(t);
-    }
-  }
-  return nodes.filter(n =>
-    n.type === 'ai' &&
-    !n.id.startsWith('system.') &&
-    !delegated.has(n.id)
-  );
-}
-
-function configuredEntryNodeId(config: Awaited<ReturnType<typeof getConfig>> | null, storedEntryNodeId: string): string {
-  // [2026-06-02] Prefer the backend's configured entry node when present.
-  // Why: browser localStorage can be stale or empty after a new deployment. How: read
-  // direct, legacy/default, and nested shell entry-node fields from /v1/config, then
-  // fall back to the settings store value. Purpose: the selected option reflects real
-  // Supervisor configuration whenever that endpoint exposes it.
-  return String(config?.entry_node_id || config?.default_entry_node_id || config?.shell?.entry_node_id || storedEntryNodeId || '').trim();
-}
 
 interface ToolRuleRow {
   toolName: string;
@@ -232,9 +203,8 @@ export const ClientSettingsPage = () => {
   const autoApproveTools = editingSession ? sessionApproval.tools : defaultAutoApproveTools;
   const setApprovalLevel = editingSession ? sessionApproval.setLevel : setDefaultApprovalLevel;
   const setAutoApproveTool = editingSession ? sessionApproval.setTool : setDefaultAutoApproveTool;
-  const { adminToken, entryNodeId, setEntryNodeId } = useSettingsStore();
+  const { adminToken, entryNodeId, defaultNodeId, availableNodes: entryNodes, setAvailableNodes, setEntryNodeId } = useSettingsStore();
   const [allToolNames, setAllToolNames] = useState<string[]>([]);
-  const [entryNodes, setEntryNodes] = useState<NodeDef[]>([]);
   const [expandedApprovalCategories, setExpandedApprovalCategories] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -245,7 +215,6 @@ export const ClientSettingsPage = () => {
     // unauthenticated users safely fall back to the built-in categorized rows.
     if (!adminToken) {
       setAllToolNames([]);
-      setEntryNodes([]);
       return;
     }
     let cancelled = false;
@@ -261,28 +230,13 @@ export const ClientSettingsPage = () => {
       getConfig().catch(() => null),
     ])
       .then(([nodes, config]) => {
-        if (cancelled) return;
-        const parsedNodes = parseNodeList(nodes);
-        setEntryNodes(parsedNodes);
-        const configured = configuredEntryNodeId(config, entryNodeId);
-        // [2026-06-02] Sync the selected entry node after loading the real list.
-        // Why: the select should display the backend or store default only when that
-        // id exists in the filtered entry-node list. How: choose the matching id, or
-        // fall back to the first root entry when no stored value exists. Purpose: the
-        // first Client setting never points at a hidden child/system node.
-        if (configured && parsedNodes.some((node) => node.id === configured)) {
-          setEntryNodeId(configured);
-        } else if (!configured && parsedNodes[0]) {
-          setEntryNodeId(parsedNodes[0].id);
-        }
+        if (!cancelled) setAvailableNodes(nodes, config?.default_entry_node_id);
       })
-      .catch(() => {
-        if (!cancelled) setEntryNodes([]);
-      });
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [adminToken, setEntryNodeId]);
+  }, [adminToken, setAvailableNodes]);
 
   const allToolRules = useMemo(
     () => toolListFromApi([...KNOWN_TOOL_NAMES, ...allToolNames]).map(createToolRuleRow),
@@ -328,7 +282,7 @@ export const ClientSettingsPage = () => {
         <section className="border border-[var(--duties-border)] bg-[var(--duties-panel)] p-4">
           <h2 className="font-mono text-sm font-semibold">入口节点</h2>
           <p className="mt-1 text-xs leading-5 text-[var(--duties-secondary)]">
-            新对话消息默认由此节点处理。仅显示根入口节点，不包含子节点。
+            此设置只影响新对话。选择「跟随服务端默认入口」后，服务端配置的变更会对新对话生效。
           </p>
           <select
             aria-label="入口节点"
@@ -336,12 +290,12 @@ export const ClientSettingsPage = () => {
             onChange={(e) => setEntryNodeId(e.target.value)}
             value={entryNodeId}
           >
-            {entryNodes.length === 0 && <option value={entryNodeId}>{entryNodeId || '加载中...'}</option>}
+            <option value="">跟随服务端默认入口</option>
             {entryNodes.map((n) => (
               <option key={n.id} value={n.id}>{n.name || n.id}{n.description ? ` — ${n.description}` : ''}</option>
             ))}
           </select>
-          <p className="mt-2 font-mono text-[0.6rem] text-[var(--duties-tertiary)]">当前值：{entryNodeId || '（未设置）'}</p>
+          <p className="mt-2 font-mono text-[0.6rem] text-[var(--duties-tertiary)]">当前值：{entryNodeId || defaultNodeId || '跟随服务端'}</p>
         </section>
 
         <section className="border border-[var(--duties-border)] bg-[var(--duties-panel)] p-4">

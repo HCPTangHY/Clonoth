@@ -7,12 +7,12 @@ import { useEffect, useState } from 'react';
 
 import { getNodes } from '../../../api/supervisorClient';
 import { useSettingsStore } from '../../../store/settingsStore';
-import type { NodeDef } from '../../../types';
 
 export const NodeSettingsPage = () => {
   const {
     adminToken,
     availableNodes,
+    defaultNodeId,
     entryNodeId,
     isAuthenticated,
     setAvailableNodes,
@@ -29,7 +29,7 @@ export const NodeSettingsPage = () => {
     getNodes(adminToken)
       .then(nodes => {
         setLoadError('');
-        setAvailableNodes(nodes.filter((n: NodeDef) => n.type === 'ai' && !n.id.startsWith('system.')));
+        setAvailableNodes(nodes);
       })
       .catch(err => setLoadError(err instanceof Error ? err.message : '加载节点失败'));
   }, [adminToken, availableNodes.length, isAuthenticated, setAvailableNodes]);
@@ -54,13 +54,13 @@ export const NodeSettingsPage = () => {
             onChange={e => setEntryNodeId(e.target.value)}
             value={entryNodeId}
           >
-            {availableNodes.length === 0 && <option value={entryNodeId}>{entryNodeId || '暂无可用入口节点'}</option>}
+            <option value="">跟随服务端默认入口</option>
             {availableNodes.map(n => (
               <option key={n.id} value={n.id}>{n.name || n.id}{n.description ? ` — ${n.description}` : ''}</option>
             ))}
           </select>
           {loadError && <p className="mt-2 text-xs text-red-500">{loadError}</p>}
-          <p className="mt-3 font-mono text-[0.6rem] text-[var(--duties-tertiary)]">当前值：{entryNodeId || '（未设置）'}</p>
+          <p className="mt-3 font-mono text-[0.6rem] text-[var(--duties-tertiary)]">当前值：{entryNodeId || defaultNodeId || '跟随服务端'}</p>
         </div>
       )}
     </section>

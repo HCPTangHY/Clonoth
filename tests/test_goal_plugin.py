@@ -80,7 +80,7 @@ class Runtime:
                 "evidence": [e for f in facts for e in f.get('evidence', [])], "evidence_truncated": False,
                 "truncated_task_ids": [], "outputs": [e for f in facts for e in f.get('outputs', [])]}
 
-    def submit_input(self, sid, text, request_id, origin_task_id=""):
+    def submit_input(self, sid, text, request_id, origin_task_id="", *, defer_notification=False):
         if request_id in self.requests:
             return self.requests[request_id]
         tid = 'input-' + str(len(self.inputs))

@@ -9,21 +9,41 @@ import {
   getSessionChildren,
   getSessionHistoryPage,
   getSessionHistoryStrict,
-  type ChildSessionInfo,
-  type HistoryPageResponse,
   type StructuredMessage,
 } from '../api/supervisorClient';
 import { hydrateStructuredHistory } from './historyHydration';
 import {
+  getActiveConversation,
   getChildConversationId,
   mergeChildNodesFromSessionChildren,
   selectOrderedMessagesFromState,
   shouldPreserveConversationMessagesDuringHistoryLoad,
-  upsertConversationMeta,
 } from './chatTypes';
 import type { ChatStoreState, StoreGetter, StoreSetter } from './chatTypes';
 
 export const HISTORY_PAGE_SIZE = 80;
+
+// The viewport has one parent history cursor. An initial page, refresh or logout
+// invalidates any earlier request, even if the user switches A → B → A.
+let parentRequest: AbortController | undefined;
+let retryLatest = false;
+let boundary: StructuredMessage[] = [];
+
+export function resetHistoryPagination() {
+  parentRequest?.abort();
+  parentRequest = undefined;
+  boundary = [];
+  retryLatest = false;
+  return { historyLoadedCount: 0, historyTotal: 0, historyFullyLoaded: false, isLoadingMoreHistory: false, historyError: null };
+}
+
+// Retain only the incomplete turn at the oldest edge. A result, its preceding
+// tool call and the next visible attachment destination may span several pages.
+function leadingTurn(rows: StructuredMessage[]): StructuredMessage[] {
+  const end = rows.findIndex(row => row.role === 'system' || (row.role === 'user'
+    && !row.is_preempt && row.message_type !== 'tool_result_attachment'));
+  return end < 0 ? rows : rows.slice(0, end);
+}
 
 // [2026-10-02] Store 世代守卫：resetState（登出）让 reset 之前发出的历史请求全部失效。
 // Why: 登出会清空会话/消息缓存，但仍在飞的 parent 历史分页响应与 child 历史响应
@@ -43,6 +63,7 @@ export function isCurrentStoreGeneration(generation: number): boolean {
 
 export function invalidateStoreGeneration(): void {
   storeGeneration += 1;
+  resetHistoryPagination();
   // 旧世代里的子会话请求序号已无意义（视图与缓存都被清空），一并清掉。
   latestChildSessionLoadBySession.clear();
 }
@@ -72,55 +93,97 @@ export async function loadSessionHistoryIntoStore(
   sessionId: string,
   set: StoreSetter,
   get: StoreGetter,
-): Promise<void> {
-  // [AutoC 2026-06-16] Load the latest parent-session history page plus child metadata.
-  // Why: selection, startup restore, and reconnect recovery all need the same hydrated
-  // history write. How: fetch the first page and child registry together, preserve live
-  // streamed messages when needed, then update pagination counters. Purpose: callers
-  // share one consistent history loading path without importing the store singleton.
-  const storeGenerationAtEntry = captureStoreGeneration();
-  let children: ChildSessionInfo[] = [];
-  let historyPage: HistoryPageResponse;
-
+  older = false,
+): Promise<boolean> {
+  const initial = get();
+  const isActive = () => get().activeConversationId === conversationId && getActiveConversation(get())?.sessionId === sessionId;
+  if (!isActive()) return false;
+  parentRequest?.abort();
+  const request = new AbortController();
+  parentRequest = request;
+  const current = () => parentRequest === request && isActive();
+  const offset = older ? initial.historyLoadedCount : 0;
+  // A reconnect should retain the page window that the user was reading.
+  const limit = older ? HISTORY_PAGE_SIZE : Math.min(10000, Math.max(HISTORY_PAGE_SIZE, initial.historyLoadedCount));
+  set({ isLoadingMoreHistory: true, historyError: null });
   try {
-    [historyPage, children] = await Promise.all([
-      getSessionHistoryPage(sessionId, HISTORY_PAGE_SIZE, 0),
-      getSessionChildren(sessionId),
+    const [page, children] = await Promise.all([
+      getSessionHistoryPage(sessionId, limit, offset, undefined, request.signal),
+      older ? [] : getSessionChildren(sessionId),
     ]);
-  } catch {
-    return;
-  }
-
-  // 请求飞行期间登出（resetState）了：这一页属于上一个账号，丢弃。
-  if (!isCurrentStoreGeneration(storeGenerationAtEntry)) return;
-
-  const { messages: history, total, has_more: hasMore } = historyPage;
-
-  set((state) => {
-    const preserveExistingMessages = shouldPreserveConversationMessagesDuringHistoryLoad(state, conversationId, sessionId);
-    const hydrated = history.length > 0
-      ? hydrateStructuredHistory(state, sessionId, conversationId, history, preserveExistingMessages)
-      : state;
-    const hydratedStore = hydrated as ChatStoreState;
-    const childNodes = mergeChildNodesFromSessionChildren(hydratedStore.childNodes, children, conversationId);
-    return {
+    if (!current()) return false;
+    const state = get();
+    const loadedSeq = page.notification_seq ?? 0;
+    const delivered = state.deliveredSeq[sessionId] || 0;
+    const history = page.messages;
+    let hydrated: ChatStoreState;
+    let nextBoundary: StructuredMessage[];
+    if (older) {
+      // Offsets are relative to the tail. A new message during a request can
+      // make the older page overlap the first loaded page.
+      if (page.total < initial.historyTotal) {
+        return loadSessionHistoryIntoStore(conversationId, sessionId, set, get);
+      }
+      const overlap = page.total - initial.historyTotal;
+      if (overlap >= history.length && page.has_more) {
+        set({ historyLoadedCount: offset + overlap, historyTotal: page.total });
+        return loadSessionHistoryIntoStore(conversationId, sessionId, set, get, true);
+      }
+      const preceding = overlap ? history.slice(0, Math.max(0, history.length - overlap)) : history;
+      const rows = preceding.concat(boundary);
+      // Reuse the reconciliation path for a shared turn. A tool may already
+      // have finished or received an approval while this page was in flight.
+      const rebuilt = hydrateStructuredHistory(state, sessionId, conversationId, rows, 'prepend');
+      const existing = state.messageOrderByConversation[conversationId] || [];
+      const known = new Set(existing);
+      const added = (rebuilt.messageOrderByConversation[conversationId] || []).filter(id => !known.has(id));
+      const tools = new Set(state.toolExecutionOrder);
+      hydrated = {
+        ...state,
+        messagesById: rebuilt.messagesById,
+        messageOrderByConversation: { ...state.messageOrderByConversation, [conversationId]: [...added, ...existing] },
+        toolExecutionsById: rebuilt.toolExecutionsById,
+        toolStableIdByExternalId: rebuilt.toolStableIdByExternalId,
+        toolStableIdByIndex: rebuilt.toolStableIdByIndex,
+        toolExecutionOrder: [...rebuilt.toolExecutionOrder.filter(id => !tools.has(id)), ...state.toolExecutionOrder],
+      };
+      nextBoundary = leadingTurn(rows);
+    } else {
+      const preserve = shouldPreserveConversationMessagesDuringHistoryLoad(state, conversationId, sessionId)
+        || loadedSeq < delivered || (state.lastSeqBySession[sessionId] !== initial.lastSeqBySession[sessionId]);
+      hydrated = hydrateStructuredHistory(state, sessionId, conversationId, history, preserve) as ChatStoreState;
+      nextBoundary = leadingTurn(history);
+    }
+    boundary = page.has_more ? nextBoundary : [];
+    retryLatest = false;
+    set({
       ...hydrated,
-      childNodes,
-      conversations: upsertConversationMeta(state.conversations, {
-        id: conversationId,
-        sessionId,
-        updatedAt: new Date().toISOString(),
-      }),
-      historyFullyLoaded: preserveExistingMessages
-        ? (state.historyFullyLoaded || !hasMore)
-        : !hasMore,
-      historyLoadedCount: preserveExistingMessages
-        ? Math.max(state.historyLoadedCount || 0, history.length)
-        : history.length,
-      historyTotal: total,
+      childNodes: older ? state.childNodes : mergeChildNodesFromSessionChildren(state.childNodes, children, conversationId),
+      deliveredSeq: !older && loadedSeq > delivered && history.length
+        ? { ...state.deliveredSeq, [sessionId]: loadedSeq } : state.deliveredSeq,
+      historyFullyLoaded: !page.has_more,
+      historyLoadedCount: offset + history.length,
+      historyTotal: page.total,
       isLoadingMoreHistory: false,
-    };
-  });
+      historyError: null,
+    });
+    return true;
+  } catch {
+    if (!current()) return false;
+    retryLatest = !older;
+    set({ isLoadingMoreHistory: false, historyError: older ? '加载更早的消息失败' : '加载历史消息失败' });
+    return false;
+  } finally {
+    if (parentRequest === request) parentRequest = undefined;
+  }
+}
+
+export async function loadMoreHistoryIntoStore(set: StoreSetter, get: StoreGetter): Promise<void> {
+  const state = get();
+  const active = getActiveConversation(state);
+  if (!active?.sessionId || state.viewingChildSessionId || state.isLoadingMoreHistory
+      || (state.historyFullyLoaded && !state.historyError)) return;
+  await loadSessionHistoryIntoStore(active.id, active.sessionId, set, get, !retryLatest && state.historyLoadedCount > 0);
 }
 
 export async function loadChildSessionHistoryIntoStore(

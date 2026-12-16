@@ -4,7 +4,7 @@
 // combines session identity, connection status, node switching, and provider
 // override editing in the 60% upper section of the right panel. Purpose: Header
 // text clicks and the default right panel all operate on the current session.
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import {
   clearSessionProviderOverride,
@@ -22,7 +22,6 @@ import {
 import { useChatStore } from '../../store/chatStore';
 import { useSettingsStore } from '../../store/settingsStore';
 import { useViewStore } from '../../store/viewStore';
-import type { NodeDef } from '../../types';
 import { Button } from '../common';
 
 interface SessionConfigPanelProps {
@@ -40,22 +39,6 @@ interface SessionModelEdit {
 interface SessionWorkspaceEdit {
   name: string;
   path: string;
-}
-
-function getSwitchableNodes(allNodes: NodeDef[]): NodeDef[] {
-  // [2026-06-01] Reuse the modal's root-node filtering in embedded form.
-  // Why: users should see the same practical node list as before. How: hide system
-  // and command-review nodes, then prefer nodes that are not delegated children.
-  // Purpose: the compact picker stays useful without listing internal workers first.
-  const aiNodes = allNodes.filter(n =>
-    n.type === 'ai' && !n.id.startsWith('system.') && !n.id.startsWith('bootstrap.cmd'),
-  );
-  const delegated = new Set<string>();
-  for (const n of allNodes) {
-    for (const t of (n.delegate_targets || [])) delegated.add(t);
-  }
-  const roots = aiNodes.filter(n => !delegated.has(n.id));
-  return roots.length > 0 ? roots : aiNodes;
 }
 
 function stringField(source: Record<string, unknown> | null | undefined, key: string): string {
@@ -140,6 +123,8 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
     activeNodeIsOverride,
     defaultNodeId,
     entryNodeId,
+    pendingEntryNodeId,
+    setPendingEntryNodeId,
     activeEffectiveModel,
     activeEffectiveBaseUrl,
     providerModels,
@@ -167,8 +152,8 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
   const [wsMsg, setWsMsg] = useState('');
   const connectionStatus = useChatStore((state) => state.connectionStatus);
 
-  const switchableNodes = useMemo(() => getSwitchableNodes(availableNodes), [availableNodes]);
-  const displayNodeId = activeNodeId || entryNodeId || defaultNodeId;
+  const selectedNodeId = sid ? (activeNodeIsOverride ? activeNodeId : '') : pendingEntryNodeId;
+  const displayNodeId = sid ? activeNodeId : pendingEntryNodeId || entryNodeId || defaultNodeId;
   const activeNode = availableNodes.find(n => n.id === displayNodeId);
   // 后端 /active_node 返回已解析结果；前端只展示，不再自行推导 fallback。
   const effectiveModel = activeEffectiveModel || '（默认）';
@@ -184,10 +169,11 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
     // previous conversation would be misleading. How: reload active node, public
     // config, available nodes, global secret summary, and provider override when
     // possible. Purpose: the panel always describes the selected session.
+    let cancelled = false;
     if (sid) {
       setSessionProviderOverride(null);
       getActiveNode(sid)
-        .then(r => setActiveNode(r.node_id, r.is_override, r.default_node_id, {
+        .then(r => !cancelled && setActiveNode(r.node_id, r.is_override, r.default_node_id, {
           provider: r.effective_provider || '',
           model: r.effective_model || '',
           baseUrl: r.effective_base_url || '',
@@ -200,7 +186,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
     if (adminToken) {
       if (availableNodes.length === 0) {
         getNodes(adminToken)
-          .then(nodes => setAvailableNodes(nodes.filter((n: NodeDef) => n.type === 'ai' && !n.id.startsWith('system.'))))
+          .then(nodes => { if (!cancelled) setAvailableNodes(nodes); })
           .catch(() => {});
       }
       getModelConfig(adminToken)
@@ -248,6 +234,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
         setApiKeyPresent(Boolean(pending?.api_key));
       }
     }
+    return () => { cancelled = true; };
   }, [adminToken, availableNodes.length, setActiveNode, setAvailableNodes, setGlobalConfig, setModelConfig, setSessionProviderOverride, sid]);
 
   const handleCopySessionId = async () => {
@@ -264,7 +251,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
   const handleSwitchNode = async (targetId: string) => {
     setNodeMsg('');
     if (!sid) {
-      setActiveNode(targetId, Boolean(targetId), defaultNodeId || '', undefined);
+      setPendingEntryNodeId(targetId);
       setNodeMsg('已为下一条消息保存');
       return;
     }
@@ -480,17 +467,17 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
               <p className="mt-0.5 truncate font-mono text-[0.6rem] text-[var(--duties-tertiary)]">{displayNodeId || '（未设置）'}</p>
             </div>
             <span className="flex-shrink-0 font-mono text-[0.55rem] uppercase tracking-[0.12em] text-[var(--duties-tertiary)]">
-              {activeNodeIsOverride ? '覆盖' : '默认'}
+              {selectedNodeId ? '覆盖' : '默认'}
             </span>
           </div>
           <select
             className="mb-2 w-full border border-[var(--duties-border)] bg-[var(--duties-bg)] px-2 py-1.5 font-mono text-[0.65rem] text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
             disabled={nodeSaving}
             onChange={e => handleSwitchNode(e.target.value)}
-            value={activeNodeIsOverride ? activeNodeId : ''}
+            value={selectedNodeId}
           >
             <option value="">使用默认节点</option>
-            {switchableNodes.map(n => (
+            {availableNodes.map(n => (
               <option key={n.id} value={n.id}>{n.name || n.id}</option>
             ))}
           </select>

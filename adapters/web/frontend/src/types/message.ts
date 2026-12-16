@@ -197,7 +197,7 @@ export interface EventLogEntry {
   component?: string;
   messageId?: string;
   turnKey?: string;
-  payload: Record<string, unknown>;
+  // Never retain raw payloads here. Tool returns and streams live in the message store.
   summary?: string;
   hiddenFromChat?: boolean;
 }
@@ -224,7 +224,7 @@ export interface ChatState {
   toolExecutionsById: Readonly<Record<string, ToolExecution>>;
   toolExecutionOrder: readonly string[];
   eventLog: readonly EventLogEntry[];
-  processedEventIds: Readonly<Record<string, true>>;
+  processedEventIds: readonly ReadonlySet<string>[];
   lastSeqBySession: Readonly<Record<string, number>>;
   conversationIdsBySession: Readonly<Record<string, string>>;
   assistantMessageByTurn: Readonly<Record<string, string>>;

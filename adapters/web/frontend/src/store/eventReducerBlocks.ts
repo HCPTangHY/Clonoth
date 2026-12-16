@@ -3,7 +3,7 @@
 
 import type { SupervisorEvent } from '../types/chat';
 import type { MessageStatus, RenderBlock, TextBlock, ThinkingBlock, WsMessage } from '../types/message';
-import { appendUnique, getEventId } from './eventReducerPayload';
+import { getEventId, recordEvent } from './eventReducerPayload';
 
 export function appendOrMergeThinkingBlock(message: WsMessage, event: SupervisorEvent, text: string): WsMessage {
   // [2026-06-03] Only merge into the very last block if it is an active thinking
@@ -18,7 +18,7 @@ export function appendOrMergeThinkingBlock(message: WsMessage, event: Supervisor
       text: `${lastBlock.text}${text}`,
       streaming: true,
       updatedAt: event.ts,
-      eventIds: appendUnique(lastBlock.eventIds, getEventId(event)),
+      eventIds: recordEvent(lastBlock.eventIds, event),
     };
     return replaceBlock(message, nextBlock, event);
   }
@@ -38,7 +38,7 @@ export function appendOrMergeThinkingBlock(message: WsMessage, event: Supervisor
     ...message,
     blocks: [...message.blocks, block],
     updatedAt: event.ts,
-    eventIds: appendUnique(message.eventIds, getEventId(event)),
+    eventIds: recordEvent(message.eventIds, event),
   };
 }
 
@@ -57,7 +57,7 @@ export function appendOrMergeTextBlock(
       text: `${lastBlock.text}${text}`,
       streaming: true,
       updatedAt: event.ts,
-      eventIds: appendUnique(lastBlock.eventIds, getEventId(event)),
+      eventIds: recordEvent(lastBlock.eventIds, event),
     };
     return replaceBlock(message, nextBlock, event);
   }
@@ -74,7 +74,7 @@ export function appendOrMergeTextBlock(
     ...message,
     blocks: [...message.blocks, block],
     updatedAt: event.ts,
-    eventIds: appendUnique(message.eventIds, getEventId(event)),
+    eventIds: recordEvent(message.eventIds, event),
   };
 }
 
@@ -121,14 +121,14 @@ export function finalizeStreamingBlocks(message: WsMessage, event: SupervisorEve
           streaming: false,
           endedAt: event.ts,
           updatedAt: event.ts,
-          eventIds: appendUnique(block.eventIds, getEventId(event)),
+          eventIds: recordEvent(block.eventIds, event),
         };
       }
       return {
         ...block,
         streaming: false,
         updatedAt: event.ts,
-        eventIds: appendUnique(block.eventIds, getEventId(event)),
+        eventIds: recordEvent(block.eventIds, event),
       };
     }
     return block;
@@ -142,7 +142,7 @@ export function finalizeStreamingBlocks(message: WsMessage, event: SupervisorEve
     ...message,
     blocks,
     updatedAt: event.ts,
-    eventIds: appendUnique(message.eventIds, getEventId(event)),
+    eventIds: recordEvent(message.eventIds, event),
   };
 }
 
@@ -151,7 +151,7 @@ export function replaceBlock(message: WsMessage, replacement: RenderBlock, event
     ...message,
     blocks: message.blocks.map((block) => (block.id === replacement.id ? replacement : block)),
     updatedAt: event.ts,
-    eventIds: appendUnique(message.eventIds, getEventId(event)),
+    eventIds: recordEvent(message.eventIds, event),
   };
 }
 
@@ -207,7 +207,7 @@ export function replaceAllTextBlocksWithFinalText(message: WsMessage, event: Sup
     ...message,
     blocks: nextBlocks,
     updatedAt: event.ts,
-    eventIds: appendUnique(message.eventIds, getEventId(event)),
+    eventIds: recordEvent(message.eventIds, event),
   };
 }
 
@@ -246,23 +246,15 @@ export function replaceStreamTextBlocksWithFinalText(message: WsMessage, event: 
     ...message,
     blocks: changed ? nextBlocks : message.blocks,
     updatedAt: event.ts,
-    eventIds: appendUnique(message.eventIds, getEventId(event)),
+    eventIds: recordEvent(message.eventIds, event),
   };
 }
 
 export function setMessageStatus(message: WsMessage, status: MessageStatus, event: SupervisorEvent): WsMessage {
-  if (message.status === status) {
-    return {
-      ...message,
-      updatedAt: event.ts,
-      eventIds: appendUnique(message.eventIds, getEventId(event)),
-    };
-  }
-
   return {
     ...message,
     status,
     updatedAt: event.ts,
-    eventIds: appendUnique(message.eventIds, getEventId(event)),
+    eventIds: recordEvent(message.eventIds, event),
   };
 }

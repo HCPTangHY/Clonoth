@@ -1,6 +1,26 @@
 # Clonoth Web 前端
 
-基于 React + Vite + Tailwind CSS 的 Web 管理界面。由 Supervisor 以静态文件形式挂载，提供对话、节点管理、模型配置、审批等功能。
+基于 React、Vite 和 Tailwind CSS。可随 Supervisor 挂载在 `/web/`，也可独立部署到静态网站。两种构建均可在登录页或「设置 → 通用」切换服务器。
+
+## 独立部署
+
+在 `adapters/web/frontend` 执行 `npm ci` 和 `npm run build:standalone`，将 `dist-standalone/` 的内容发布到网站根目录。Cloudflare Pages 可直接使用该目录作为构建输出，构建根目录为 `adapters/web/frontend`。浏览器直接连接 Supervisor，Pages 无需转发 `/v1`。选择自己信任的静态站点，提供前端脚本的站点有能力访问登录信息。
+
+将实际使用的客户端来源加入服务器 `data/config.yaml`，保留其他配置，并重启该 Supervisor。以下示例同时允许独立网站和 Windows 客户端。
+
+```yaml
+web:
+  serve_frontend: true
+  allowed_origins:
+    - https://your-project.pages.dev
+    - http://tauri.localhost
+```
+
+每个来源只填写协议、主机和可选的端口。默认只允许同源访问，`CLONOTH_WEB_ALLOWED_ORIGINS` 可用逗号分隔的列表覆盖配置。`serve_frontend: false` 跳过内置 Web 构建和挂载，适合仅提供 API 的服务器。使用本地 Desktop 模式时保留 `true`。反向代理应保留外部 Host、转发协议，并支持 WebSocket 升级。仅信任自己的反向代理。
+
+远程服务器地址使用 HTTPS。本机可填写 `http://127.0.0.1:端口`。Windows 本地服务实际端口记录在 `app/data/desktop.port`，浏览器可能询问本地网络权限。网页与服务器的地址都不需要加 `/web` 或 `/v1`。浏览器在当前标签页保存连接选择，切换后重新加载。最近使用的地址与每个服务器的登录凭据保存在当前网站的本地存储中。删除最近地址时同时移除该登录凭据。
+
+远程服务器提供的面板运行在隔离的 iframe 内。直接在主页面执行的脚本和样式仅接受 `src/api/hostAssets.json` 列出的内置版本。修改内置贡献后，先审查源文件，再从仓库根目录运行 `python adapters/web/frontend/pin_host_assets.py` 更新摘要。使用 `--check` 核对版本，重新构建客户端后生效。
 
 ## 目录结构
 
@@ -56,7 +76,7 @@ npm run build
 
 ### 4. 离线检查（测试）
 
-`package.json` 只提供 `dev` / `build` / `preview`，本仓没有引入 vitest。回归检查是一组零依赖脚本：用 Vite 自带的 esbuild 把 `test/offline.test.ts` 打成单文件，再由 Node 原生 `assert` 执行。
+前端离线测试使用 Vite 自带的 esbuild 和 Node 原生 `assert`。浏览器测试需额外提供 `playwright-core` 和 Chromium，执行 `npm run build:standalone` 后运行 `node --test test/standalone.cjs`。必要时设置 `CHROMIUM_PATH`。
 
 ```bash
 npm ci
@@ -98,6 +118,8 @@ server {
     location /v1/ {
         proxy_pass http://127.0.0.1:8765;
         proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
     }

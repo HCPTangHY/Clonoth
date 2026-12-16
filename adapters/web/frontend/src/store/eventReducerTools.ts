@@ -4,7 +4,7 @@
 import type { SupervisorEvent } from '../types/chat';
 import type { ChatState, RenderBlock, ToolBlock, ToolExecution, ToolStatus, WsMessage } from '../types/message';
 import { CONTROL_TOOL_NAMES, TERMINAL_TOOL_STATUSES, type ToolPatch } from './eventReducerShared';
-import { appendUnique, getEventId, getPayload, parseJsonRecord, stringifyJson } from './eventReducerPayload';
+import { appendUnique, getEventId, parseJsonRecord, recordEvent, stringifyJson } from './eventReducerPayload';
 import { setMessageStatus } from './eventReducerBlocks';
 import { upsertMessage } from './eventReducerState';
 import { getOrCreateAssistantMessageForToolPatch } from './eventReducerAssistant';
@@ -24,13 +24,6 @@ export function applyToolPatchToAssistant(
   // tool end updates away from the reply card.
   let { state: nextState, message } = getOrCreateAssistantMessageForToolPatch(state, event, patch);
 
-  // [2026-06-12] Debug: log tool patch routing to diagnose card/block placement
-  if (typeof console !== 'undefined' && (event.type === 'tool_call_start' || (event.type === 'tool_call_delta' && getPayload(event).event === 'tool_call_start'))) {
-    const blockSummary = message.blocks.filter(b => b.kind === 'tool').map(b => `[${b.toolIds.length} tools]`).join(',');
-    console.debug('[toolPatch] %s name=%s id=%s msgId=%s blocks=%s roundComplete=%s status=%s',
-      event.type, patch.name, patch.id?.slice(0, 16), message.id.slice(0, 24), blockSummary || 'none', message.roundComplete, message.status);
-  }
-
   const toolResult = upsertToolExecution(nextState, message, event, patch);
   nextState = toolResult.state;
 
@@ -38,8 +31,6 @@ export function applyToolPatchToAssistant(
     const attached = attachToolToMessage(nextState, message, toolResult.tool, event);
     nextState = attached.state;
     message = attached.message;
-  } else {
-    message = nextState.messagesById[message.id] || message;
   }
 
   // [2026-06-10] Why: when a control tool (finish/reply/ask) completes, the
@@ -77,9 +68,10 @@ export function upsertToolExecution(
       : patch.arguments !== undefined
         ? stringifyJson(patch.arguments)
         : current?.argumentsText;
-  const parsedArguments = patch.arguments !== undefined
-    ? patch.arguments
-    : parseJsonRecord(argumentsTextFromPatch) || current?.arguments;
+  // Streamed JSON is incomplete until tool_call_done or the durable start.
+  // Keep the raw argument text available to expanded cards immediately.
+  const parsedArguments = patch.arguments ?? (patch.status === 'args_streaming' || current?.arguments
+    ? current?.arguments : parseJsonRecord(argumentsTextFromPatch));
   const name = patch.name || current?.name || 'tool';
   const rejected = patch.rejected !== undefined ? patch.rejected : current?.rejected;
   const rejectionCode = patch.rejectionCode !== undefined ? patch.rejectionCode : current?.rejectionCode;
@@ -128,7 +120,7 @@ export function upsertToolExecution(
     nodeName: patch.nodeName || current?.nodeName || message.source.nodeName,
     createdAt: current?.createdAt || event.ts,
     updatedAt: event.ts,
-    eventIds: appendUnique(current?.eventIds || [], getEventId(event)),
+    eventIds: recordEvent(current?.eventIds || [], event),
   };
 
   return {
@@ -139,10 +131,10 @@ export function upsertToolExecution(
         [identity.stableId]: tool,
       },
       toolExecutionOrder: current ? state.toolExecutionOrder : [...state.toolExecutionOrder, identity.stableId],
-      toolStableIdByExternalId: identity.externalKey
+      toolStableIdByExternalId: identity.externalKey && state.toolStableIdByExternalId[identity.externalKey] !== identity.stableId
         ? { ...state.toolStableIdByExternalId, [identity.externalKey]: identity.stableId }
         : state.toolStableIdByExternalId,
-      toolStableIdByIndex: identity.indexKey
+      toolStableIdByIndex: identity.indexKey && state.toolStableIdByIndex[identity.indexKey] !== identity.stableId
         ? { ...state.toolStableIdByIndex, [identity.indexKey]: identity.stableId }
         : state.toolStableIdByIndex,
     },
@@ -162,14 +154,6 @@ export function attachToolToMessage(
   const lastBlock = message.blocks[message.blocks.length - 1];
   const reusableLastToolBlock = existingBlockIndex < 0 && lastBlock?.kind === 'tool' ? lastBlock : undefined;
 
-  // [2026-06-12] Debug: log block attachment decisions
-  if (typeof console !== 'undefined') {
-    const action = existingBlockIndex >= 0 ? 'UPDATE_EXISTING' : reusableLastToolBlock ? 'REUSE_LAST' : 'CREATE_NEW';
-    const blockToolCount = reusableLastToolBlock && reusableLastToolBlock.kind === 'tool' ? reusableLastToolBlock.toolIds.length : 0;
-    console.debug('[attachTool] %s stableId=%s name=%s existingIdx=%d reusableTools=%d totalBlocks=%d',
-      action, tool.stableId.slice(-30), tool.name, existingBlockIndex, blockToolCount, message.blocks.length);
-  }
-
   let blockId = tool.blockId;
   let nextBlocks: RenderBlock[];
 
@@ -182,7 +166,7 @@ export function attachToolToMessage(
       return {
         ...block,
         updatedAt: event.ts,
-        eventIds: appendUnique(block.eventIds, getEventId(event)),
+        eventIds: recordEvent(block.eventIds, event),
       };
     });
   } else if (reusableLastToolBlock) {
@@ -195,7 +179,7 @@ export function attachToolToMessage(
         ...block,
         toolIds: appendUnique(block.toolIds, tool.stableId),
         updatedAt: event.ts,
-        eventIds: appendUnique(block.eventIds, getEventId(event)),
+        eventIds: recordEvent(block.eventIds, event),
       };
     });
   } else {
@@ -216,15 +200,14 @@ export function attachToolToMessage(
     ...message,
     blocks: nextBlocks,
     updatedAt: event.ts,
-    eventIds: appendUnique(message.eventIds, getEventId(event)),
+    eventIds: recordEvent(message.eventIds, event),
   };
-  const stateWithMessage = upsertMessage(state, nextMessage);
   const nextState = nextTool === tool
-    ? stateWithMessage
+    ? state
     : {
-        ...stateWithMessage,
+        ...state,
         toolExecutionsById: {
-          ...stateWithMessage.toolExecutionsById,
+          ...state.toolExecutionsById,
           [nextTool.stableId]: nextTool,
         },
       };

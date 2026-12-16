@@ -65,7 +65,7 @@ function updateSaveButton(tab) {
 function cycleIndent() {
   const idx = INDENT_STEPS.indexOf(indentWidth);
   indentWidth = INDENT_STEPS[(idx + 1) % INDENT_STEPS.length];
-  try { localStorage.setItem(LS_INDENT, String(indentWidth)); } catch (e) {}
+  void bridge.call('setIndent', indentWidth).catch(() => showStatus('本次缩进设置未保存。'));
   // 重建当前激活的文本编辑器（保留文档内容与滚动位置）；其他标签页在
   // 下次激活时经 renderEditor 读取新偏好。
   const tab = findTab(activePath);

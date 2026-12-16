@@ -8,8 +8,8 @@ import { create } from 'zustand';
 
 import type { NodeDef } from '../types';
 
-const LS_KEY_TOKEN = 'clonoth_admin_token';
-const LS_KEY_NODE = 'clonoth_entry_node';
+import { scopedKey, tokenKey as LS_KEY_TOKEN } from '../api/connection';
+const LS_KEY_NODE = scopedKey('clonoth_entry_node');
 const LS_KEY_SIDEBAR_WIDTH = 'clonoth_sidebar_width';
 const LS_KEY_RIGHT_WIDTH = 'clonoth_right_width';
 const LS_KEY_SIDEBAR_COLLAPSED = 'clonoth_sidebar_collapsed';
@@ -34,6 +34,7 @@ interface SettingsState {
   isAuthenticated: boolean;
   isConnected: boolean;
   entryNodeId: string;
+  pendingEntryNodeId: string;
   availableNodes: NodeDef[];
   modelConfig: { model: string; base_url: string; api_key_present: boolean } | null;
   // Active node tracking
@@ -76,7 +77,8 @@ interface SettingsState {
   setAuthenticated: (v: boolean) => void;
   setConnected: (v: boolean) => void;
   setEntryNodeId: (id: string) => void;
-  setAvailableNodes: (nodes: NodeDef[]) => void;
+  setPendingEntryNodeId: (id: string) => void;
+  setAvailableNodes: (nodes: NodeDef[], defaultId?: string) => void;
   setModelConfig: (cfg: { model: string; base_url: string; api_key_present: boolean } | null) => void;
   setActiveNode: (nodeId: string, isOverride: boolean, defaultId: string, effective?: { provider?: string; model?: string; baseUrl?: string }) => void;
   setGlobalConfig: (model: string, baseUrl: string, providerModels?: Record<string, string>) => void;
@@ -94,7 +96,9 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   adminToken: localStorage.getItem(LS_KEY_TOKEN),
   isAuthenticated: false,
   isConnected: false,
-  entryNodeId: localStorage.getItem(LS_KEY_NODE) || '',
+  // Wait for the server's eligibility flags before using a saved preference.
+  entryNodeId: '',
+  pendingEntryNodeId: '',
   availableNodes: [],
   modelConfig: null,
   activeNodeId: '',
@@ -123,15 +127,35 @@ export const useSettingsStore = create<SettingsState>((set) => ({
     } else {
       localStorage.removeItem(LS_KEY_TOKEN);
     }
-    set({ adminToken: token });
+    set(token ? { adminToken: token } : {
+      adminToken: null, availableNodes: [], entryNodeId: '', pendingEntryNodeId: '',
+      activeNodeId: '', activeNodeIsOverride: false, defaultNodeId: '',
+    });
   },
   setAuthenticated: (v) => set({ isAuthenticated: v }),
   setConnected: (v) => set({ isConnected: v }),
   setEntryNodeId: (id) => {
-    localStorage.setItem(LS_KEY_NODE, id);
+    if (id) localStorage.setItem(LS_KEY_NODE, id);
+    else localStorage.removeItem(LS_KEY_NODE);
     set({ entryNodeId: id });
   },
-  setAvailableNodes: (nodes) => set({ availableNodes: nodes }),
+  setPendingEntryNodeId: (id) => set({ pendingEntryNodeId: id }),
+  setAvailableNodes: (nodes, defaultId) => set((state) => {
+    const defaultNodeId = defaultId ?? state.defaultNodeId;
+    const delegated = new Set(nodes.flatMap(n => n.delegate_targets || []));
+    const availableNodes = nodes.filter(n => n.type === 'ai' && n.switchable === true &&
+      (n.id === defaultNodeId || !delegated.has(n.id)));
+    const valid = (id: string) => availableNodes.some(n => n.id === id);
+    const saved = localStorage.getItem(LS_KEY_NODE) || '';
+    // Do not erase a preference when talking to a server without eligibility metadata.
+    if (saved && !valid(saved) && nodes.some(n => n.switchable !== undefined)) {
+      localStorage.removeItem(LS_KEY_NODE);
+    }
+    return {
+      availableNodes, defaultNodeId, entryNodeId: valid(saved) ? saved : '',
+      pendingEntryNodeId: valid(state.pendingEntryNodeId) ? state.pendingEntryNodeId : '',
+    };
+  }),
   setModelConfig: (cfg) => set({ modelConfig: cfg }),
   setActiveNode: (nodeId, isOverride, defaultId, effective) => set({
     activeNodeId: nodeId,

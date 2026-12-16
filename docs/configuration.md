@@ -111,11 +111,11 @@ tools:
 - `min_sessions`：至少有多少不同 session 活动后触发。
 - `conversation_key`：dream 使用的会话标识。
 
-### shell
+### 默认入口节点
 
-`shell` 是历史命名空间。内置 CLI/TUI shell 已移除，目前仅保留：
+`config/runtime.yaml` 中的 `routing.entry_node_id` 指定新会话的默认入口。留空时沿用旧配置 `shell.entry_node_id`，两者均为空时使用 `bootstrap.shell_orchestrator`。
 
-- `entry_node_id`：默认入口节点。
+Web 和桌面端默认跟随服务端。用户可以在客户端设置中为新对话指定其他可用入口。该选择只保存在当前客户端，已建立的会话继续使用原来的节点。
 
 ### supervisor
 

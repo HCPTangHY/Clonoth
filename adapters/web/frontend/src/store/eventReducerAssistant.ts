@@ -4,9 +4,9 @@
 import type { SupervisorEvent } from '../types/chat';
 import type { ChatState, WsMessage } from '../types/message';
 import { TERMINAL_TOOL_STATUSES, type ToolPatch } from './eventReducerShared';
-import { appendUnique, getAssistantMessageId, getEventId, getPayload, getSourceInboundSeq, getString } from './eventReducerPayload';
+import { getAssistantMessageId, getEventId, getPayload, getSourceInboundSeq, getString, recordEvent } from './eventReducerPayload';
 import { finalizeStreamingBlocks, replaceAllTextBlocksWithFinalText, setMessageStatus } from './eventReducerBlocks';
-import { buildMessageSource, getConversationId, getTaskNodeInfo, getTurnKey, mergeSource, mergeTaskNodeInfo, upsertMessage } from './eventReducerState';
+import { buildMessageSource, getConversationId, getTaskNodeInfo, getTurnBinding, getTurnKey, mergeSource, mergeTaskNodeInfo, scopedKey, upsertMessage } from './eventReducerState';
 
 export function recordTaskAndNodeInfo(state: ChatState, event: SupervisorEvent): ChatState {
   const payload = getPayload(event);
@@ -19,18 +19,19 @@ export function recordTaskAndNodeInfo(state: ChatState, event: SupervisorEvent):
       ...nextState,
       taskTurnKeys: {
         ...nextState.taskTurnKeys,
-        [taskId]: turnKey,
+        [getTurnBinding(state, event)]: turnKey,
       },
     };
   }
 
   const nodeInfo = getTaskNodeInfo(event);
   if (taskId && (nodeInfo.nodeId || nodeInfo.nodeName)) {
+    const nodeKey = scopedKey(event.session_id, taskId);
     nextState = {
       ...nextState,
       nodeByTaskId: {
         ...nextState.nodeByTaskId,
-        [taskId]: mergeTaskNodeInfo(nextState.nodeByTaskId[taskId], nodeInfo),
+        [nodeKey]: mergeTaskNodeInfo(nextState.nodeByTaskId[nodeKey], nodeInfo),
       },
     };
   }
@@ -53,8 +54,11 @@ export function getOrCreateAssistantMessage(
       ...existing,
       updatedAt: event.ts,
       source: mergeSource(existing.source, source),
-      eventIds: appendUnique(existing.eventIds, eventId),
+      eventIds: recordEvent(existing.eventIds, event),
     };
+    // The stream and tool reducers commit the updated message after adding
+    // the fragment. Avoid cloning the global message table twice per token.
+    if (event.type === 'stream_delta' || event.type === 'tool_call_delta') return { state, message: nextMessage };
     return { state: upsertMessage(state, nextMessage), message: nextMessage };
   }
 
@@ -72,8 +76,11 @@ export function getOrCreateAssistantMessage(
     blocks: [],
     eventIds: [eventId],
   };
+  const taskId = getString(getPayload(event).task_id);
   const nextState = upsertMessage({
     ...state,
+    // A later task completion can omit both request id and inbound sequence.
+    taskTurnKeys: taskId ? { ...state.taskTurnKeys, [getTurnBinding(state, event)]: turnKey } : state.taskTurnKeys,
     assistantMessageByTurn: {
       ...state.assistantMessageByTurn,
       [turnKey]: messageId,
@@ -235,31 +242,17 @@ export function getOrCreateAssistantMessageForRoundStart(
   const turnKey = getTurnKey(state, event);
   const currentMessage = getAssistantMessageByTurn(state, turnKey);
 
-  if (!currentMessage || !shouldBreakCardForNewRound(currentMessage)) {
+  if (!currentMessage || getString(getPayload(event).llm_request_id) || !shouldBreakCardForNewRound(currentMessage)) {
     return getOrCreateAssistantMessage(state, event, turnKey);
   }
 
-  const completionType = currentMessage.completionType || 'reply';
-  const freshTurnKey = `after-${completionType}:${turnKey}:${currentMessage.id}`;
-  const payload = getPayload(event);
-  const taskId = getString(payload.task_id);
-  // [2026-06-02] Why: the first stream_delta after a reply is the real
-  // boundary between LLM rounds, not intermediate_reply or tool lifecycle events.
-  // How: close the current reply/ask card, then bind the task to a deterministic
-  // key derived from the completed card id rather than from the triggering event
-  // id. Purpose: every later event for the same task resolves to one new work
-  // card, while same-round tools still remain on the reply card.
+  // Never embed the previous message ID. It already includes the previous
+  // turn key, which used to double its length at every request-less boundary.
+  const freshTurnKey = scopedKey(currentMessage.conversationId, `round:${getEventId(event)}`);
   const closedMessage = setMessageStatus(finalizeStreamingBlocks(currentMessage, event), 'completed', event);
-  const stateWithClosedMessage = upsertMessage(state, closedMessage);
-  const stateWithFreshTurn = taskId
-    ? {
-        ...stateWithClosedMessage,
-        taskTurnKeys: {
-          ...stateWithClosedMessage.taskTurnKeys,
-          [taskId]: freshTurnKey,
-        },
-      }
-    : stateWithClosedMessage;
-
-  return getOrCreateAssistantMessage(stateWithFreshTurn, event, freshTurnKey);
+  const closed = upsertMessage(state, closedMessage);
+  return getOrCreateAssistantMessage({
+    ...closed,
+    taskTurnKeys: { ...closed.taskTurnKeys, [getTurnBinding(state, event)]: freshTurnKey },
+  }, event, freshTurnKey);
 }

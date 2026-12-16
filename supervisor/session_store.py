@@ -283,6 +283,7 @@ class SessionStore:
         entry = self._registry.get(session_id)
         if entry is not None:
             entry["reset"] = True
+            entry.pop("notification", None)
             self._flush()
 
     def remove_session(self, session_id: str) -> None:

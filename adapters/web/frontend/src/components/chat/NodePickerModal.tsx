@@ -1,6 +1,5 @@
 // [2026-05-16] Node picker — centered modal (IdoFront style).
 import { useSettingsStore } from '../../store/settingsStore';
-import type { NodeDef } from '../../types';
 import { Button, Icon } from '../common';
 
 interface NodePickerModalProps {
@@ -9,21 +8,8 @@ interface NodePickerModalProps {
   onSwitch: (nodeId: string) => void;
 }
 
-function getSwitchableNodes(allNodes: NodeDef[]): NodeDef[] {
-  const aiNodes = allNodes.filter(n =>
-    n.type === 'ai' && !n.id.startsWith('system.') && !n.id.startsWith('bootstrap.cmd'),
-  );
-  const delegated = new Set<string>();
-  for (const n of allNodes) {
-    for (const t of (n.delegate_targets || [])) delegated.add(t);
-  }
-  const roots = aiNodes.filter(n => !delegated.has(n.id));
-  return roots.length > 0 ? roots : aiNodes;
-}
-
 export const NodePickerModal = ({ open, onClose, onSwitch }: NodePickerModalProps) => {
-  const { availableNodes, activeNodeId } = useSettingsStore();
-  const switchable = getSwitchableNodes(availableNodes as any[]);
+  const { availableNodes: switchable, activeNodeId } = useSettingsStore();
 
   if (!open) return null;
 

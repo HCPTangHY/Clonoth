@@ -149,7 +149,10 @@ export default {
       const sessionId = this.sessionId;
       const version = this.draftVersion;
       const current = () => !this.disposed && sessionId === this.sessionId && version === this.draftVersion;
-      if (!this.data || this.isChild || !window.confirm('将按当前状态重新选择新建或修改；新建会替换已完成目标并重置预算和专属记录。请确认已核对目标状态。')) return;
+      if (!this.data || this.isChild) return;
+      const message = '将按当前状态重新选择新建或修改；新建会替换已完成目标并重置预算和专属记录。请确认已核对目标状态。';
+      const confirmed = this.ctx.api.confirm ? await this.ctx.api.confirm(message) : window.confirm(message);
+      if (!confirmed || !current() || !this.data || this.isChild) return;
       try {
         const accepted = await this.ctx.composer.setMode('ide.goal', this.draft.value,
           { sessionId, ownerSessionId: this.ownerSessionId, revision: this.data.revision,

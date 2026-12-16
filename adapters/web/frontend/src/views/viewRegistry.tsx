@@ -148,7 +148,7 @@ export const viewRegistry: Record<ViewMode, AppViewDefinition> = {
       // [2026-06-11] When viewing a child session from the dashboard while on the
       // welcome page, render the message stream instead of the welcome screen.
       if (ctx.viewingChildSessionId) {
-        return <MessageList messages={ctx.messages} toolsById={ctx.toolsById} />;
+        return <MessageList key={`child:${ctx.viewingChildSessionId}`} messages={ctx.messages} toolsById={ctx.toolsById} />;
       }
       if (!ctx.activeConversationId) {
         const chatInput = (
@@ -161,7 +161,7 @@ export const viewRegistry: Record<ViewMode, AppViewDefinition> = {
       }
       return (
         <>
-          <MessageList messages={ctx.messages} toolsById={ctx.toolsById} />
+          <MessageList key={ctx.activeConversationId} messages={ctx.messages} toolsById={ctx.toolsById} />
           <ChildNodePanel conversationId={ctx.activeConversationId} />
         </>
       );

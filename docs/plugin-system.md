@@ -456,7 +456,7 @@ def register(ctx) -> None:
 
 插件面板可声明 `standalone: false`，仅注册右侧面板而不自动增加 Header 按钮，适合由 `header_actions` 的动态状态入口调用 `openPanel` 打开。`header_actions` 接收当前 `sessionId` 与 `isChildSession`。此前为移动端增加的 `right_panel_actions`、Goal／系统导航以及相关标题栏覆盖已撤回。两端的输入区 Goal 按钮均打开原有右侧面板；桌面主输入框编写，只要 Goal 侧栏仍打开，提交成功后也保持 Goal 输入模式；关闭侧栏后才恢复普通输入。切换回旧会话时，若侧栏已关闭，只恢复正文而不恢复旧 Goal 模式；用户显式输入 `/goal` 仍按命令提交。移动端由 IDE 面板提供文本框和开始按钮；running/waiting/reviewing 时默认隐藏编辑区，显式点击“修改目标”后才显示，提交按钮标明“修改并重新开始”。关闭重开恢复状态展示，未提交草稿仍保留。顶部状态只在桌面显示。
 
-同源面板加载后，宿主在该 iframe 内设置 `window.__CLONOTH_PANEL__ = { sessionId, viewportWidth, request, call, close }` 并发送 `clonoth:panel-context` 事件。此对象只属于该 frame，卸载、会话或凭证变化后失效，在途请求取消；插件不能保留旧对象跨会话操作。`call('setComposerMode', id, text, {sessionId, ...metadata})` 由当前输入框处理：会话不符、子会话、提交中切换到非空模式或用户拒绝替换草稿时返回 false，成功为 true，不自动提交。空模式允许在提交中退出，不取消已发出的提交；`metadata.focus: false` 不聚焦主输入框。`close()` 撤销当前 frame 的通信对象并调用原有面板关闭回调，不改变其他面板的移动端侧栏开关或焦点行为。
+面板的脚本执行前即可读取 `window.__CLONOTH_PANEL__`。其中 `sessionId`、`viewportWidth` 和 `params` 提供会话、窗口宽度和入口查询参数。`request(path, init)` 通过宿主访问当前插件的 `/plugins/{owner}/...`，路径省略 `/v1`，认证由宿主处理。`close()` 关闭当前面板。宿主在面板卸载、会话或凭证变化时撤销通信通道并取消在途请求。IDE 使用 `call('setComposerMode', id, text, {sessionId, ...metadata})` 时，当前输入框仍会检查会话、子会话、提交状态和草稿替换确认。`metadata.focus: false` 可保留当前焦点。
 
 输入区 `data.panelId/rightPanelOpen` 只报告宿主右栏状态。IDE 插件据此在关闭按钮、遮罩或滑动收起后退出自己的输入模式并保留正文，不调用 Goal 暂停接口。需要收起 Goal 所在侧栏时，插件显式调用通用 `setRightPanelOpen(boolean)`，其他面板关闭行为不变。
 
@@ -520,14 +520,15 @@ if routes is not None:
 - `public=True` 明确豁免全局鉴权，只用于确实允许匿名访问的路由。插件面板不需要此选项；其余路由走 `/v1/` 统一鉴权中间件。
 - 与 core 端点路径冲突时拒绝挂载（core 优先）。
 - 卸载插件时挂载自动摘除（DisposalLedger 归档）。
-- 静态界面资源通过 `static_router(dir)` 放在插件的 `/web/` 下，保持默认鉴权。Web 宿主用 Bearer 身份申请 `/v1/admin/auth/panel-session`，取得最多 120 秒有效的 HttpOnly、SameSite=Strict Cookie；该 Cookie 只用于对应插件已登记的静态 GET/HEAD 路由，不授权插件 API。退出时撤销，服务重启后自动失效。现有插件 API 的认证方式保持不变。
+- 插件通过 `static_router(dir)` 提供 `/web/` 静态资源，保持默认鉴权。宿主使用当前登录凭据读取 HTML、脚本和样式。旧版 `/v1/admin/auth/panel-session` 仅为兼容原有同源客户端保留。新版面板不申请或续期 Cookie。
 - 路由插件（如 retry_api、plugin_manager）在 PLUGIN_META 声明 `"wants_context": true`，构造时注册路由；engine 进程无 routes face，构造器取不到即跳过。
 
 ### 前端贡献（PLUGIN_META.web）
 
 插件可声明前端贡献，web 前端启动时从 `/v1/plugins` 读取 manifest 消费：
 
-- `panels`：iframe 面板，`slot: "right"`（聊天右栏）或 `"settings"`（设置区独立 tab）。面板内用 `window.parent.__CLONOTH_BOOT__` 取 token/sessionId；宿主自动注入主题变量与滚动条规则。声明 `replaces: "files"` 时在同一 overlayId 上与宿主内置面板竞争，`priority` 缺省 50，高于宿主内置的 0，卸载后自动回落内置实现。
+- `panels` 是隔离的 iframe 面板，支持 `slot: "right"` 和 `"settings"`。宿主注入主题和 `window.__CLONOTH_PANEL__`。旧面板需移除对父窗口、令牌、本地存储或直接 `fetch` 的依赖。脚本和样式请使用插件同一 `web/` 目录下的相对路径，复杂模块请预先打包成单文件。`replaces: "files"` 可以按优先级替换右侧文件面板。
+- `openEditor(key, params)` 与 `closeEditor(key)` 管理本插件的设置编辑器。保存时调用 `changed()`，其他同插件面板监听 `clonoth:changed`。右侧面板可监听 `clonoth:panel-intent` 并读取 `event.detail`。对话框使用 `await bridge.confirm(message)`、`await bridge.prompt(message)` 和 `await bridge.alert(message)`，其中 `bridge` 是当前面板的 `window.__CLONOTH_PANEL__`。
 - `slots`：槽位脚本，`script` 为 ES module 源码（或 `{"file": "client/x.js"}` 引用文件）。上下文 `{ el, data, api, state, events }`；`mode: "replace"` 可接管整个槽位。
 - `styles`：全局 CSS（或 `{"file": ...}` 引用）。
 

@@ -16,6 +16,7 @@ import {
   listPlugins,
   type PluginListItem,
 } from '../api/supervisorClient';
+import { scopedKey } from '../api/connection';
 import { refreshAnnotators } from './annotators';
 import { subscribePluginEvent } from './pluginRuntime';
 
@@ -126,7 +127,7 @@ function deriveSlotsBySlot(
   return bySlot;
 }
 
-const LS_CLIENT_SCRIPTS = 'clonoth_client_scripts';
+const LS_CLIENT_SCRIPTS = scopedKey('clonoth_client_scripts');
 
 function readClientScriptsPref(): boolean {
   try {
@@ -217,7 +218,7 @@ export const usePluginsStore = create<PluginsState>((set, get) => ({
     }));
     // annotators are rebuilt from the same manifest fetch; fire-and-forget so a
     // slow annotator script never blocks slot/panel rendering.
-    void refreshAnnotators();
+    void refreshAnnotators(get().clientScriptsEnabled ? plugins : []);
   },
 
   panelWinner: (overlayId) => {
@@ -241,6 +242,7 @@ export const usePluginsStore = create<PluginsState>((set, get) => ({
     } catch {
       /* storage unavailable; in-memory flag still flips */
     }
+    void refreshAnnotators(enabled ? get().plugins : []);
     set((s) => ({
       clientScriptsEnabled: enabled,
       slotsBySlot: deriveSlotsBySlot(s.hostSlots, s.manifestSlots, enabled),

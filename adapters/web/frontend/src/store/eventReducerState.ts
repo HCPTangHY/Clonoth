@@ -61,7 +61,7 @@ export function upsertMessage(state: ChatState, message: WsMessage): ChatState {
       ...state.messagesById,
       [message.id]: message,
     },
-    messageOrderByConversation: {
+    messageOrderByConversation: currentOrder === nextOrder ? state.messageOrderByConversation : {
       ...state.messageOrderByConversation,
       [message.conversationId]: nextOrder,
     },
@@ -69,36 +69,22 @@ export function upsertMessage(state: ChatState, message: WsMessage): ChatState {
 }
 
 export function stampEvent(state: ChatState, event: SupervisorEvent, eventId: string): ChatState {
+  const key = `${event.session_id}\0${eventId}`;
+  if (state.processedEventIds.some((page) => page.has(key))) return state;
+
+  // Immutable pages keep replay snapshots isolated. Only the head page is copied.
+  const [head, ...older] = state.processedEventIds;
+  const pageSize = 100;
+  const ids = head && head.size < pageSize
+    ? [new Set(head).add(key), ...older]
+    : [new Set([key]), ...state.processedEventIds.slice(0, MAX_PROCESSED_IDS / pageSize - 1)];
   const previousSeq = state.lastSeqBySession[event.session_id] || 0;
-  const eventLogEntry = buildEventLogEntry(state, event, eventId);
-
-  let nextLog = [...state.eventLog, eventLogEntry];
-  if (nextLog.length > MAX_EVENT_LOG) {
-    // Why: old event-log rows are useful for inspection but not for rendering current
-    // chat state. How: retain the newest rows only, matching the backend log window.
-    // Purpose: long sessions do not keep unbounded audit data in browser memory.
-    nextLog = nextLog.slice(-MAX_EVENT_LOG);
-  }
-
-  let nextProcessedIds: Record<string, true> = {
-    ...state.processedEventIds,
-    [eventId]: true,
-  };
-  const processedKeys = Object.keys(nextProcessedIds);
-  if (processedKeys.length > MAX_PROCESSED_IDS) {
-    // Why: idempotency keys protect against recent WebSocket/EventLog overlap, but
-    // keeping every key forever is unnecessary. How: keep the newest half by object
-    // insertion order after the cap is exceeded. Purpose: bound memory while retaining
-    // the keys most likely to be redelivered during reconnect.
-    const keep = processedKeys.slice(Math.floor(processedKeys.length / 2));
-    nextProcessedIds = {};
-    for (const key of keep) nextProcessedIds[key] = true;
-  }
-
+  const nextLog = state.eventLog.slice(1 - MAX_EVENT_LOG);
+  nextLog.push(buildEventLogEntry(state, event, eventId));
   return {
     ...state,
     eventLog: nextLog,
-    processedEventIds: nextProcessedIds,
+    processedEventIds: ids,
     lastSeqBySession: {
       ...state.lastSeqBySession,
       [event.session_id]: Math.max(previousSeq, event.seq),
@@ -107,14 +93,13 @@ export function stampEvent(state: ChatState, event: SupervisorEvent, eventId: st
 }
 
 export function buildEventLogEntry(state: ChatState, event: SupervisorEvent, eventId: string): EventLogEntry {
-  const payload = getPayload(event);
   const turnKey = getTurnKey(state, event);
   const messageId = event.type === 'inbound_message'
     ? getUserMessageId(getConversationId(state, event), event.seq)
     : state.assistantMessageByTurn[turnKey];
 
   return {
-    id: `log:${eventId}`,
+    id: `log:${event.session_id}\0${eventId}`,
     eventId,
     seq: event.seq,
     ts: event.ts,
@@ -124,49 +109,34 @@ export function buildEventLogEntry(state: ChatState, event: SupervisorEvent, eve
     component: event.component,
     messageId,
     turnKey,
-    payload,
-    summary: summarizeEvent(event),
+    summary: eventSummary(event),
     hiddenFromChat: isLogOnlyEvent(event.type),
   };
+}
+
+export function scopedKey(scope: string, id: string): string {
+  return `${scope.length}:${scope}:${id}`;
+}
+
+export function getTurnBinding(state: ChatState, event: SupervisorEvent): string {
+  const payload = getPayload(event);
+  const taskId = getString(payload.task_id);
+  const inbound = getSourceInboundSeq(payload);
+  return scopedKey(getConversationId(state, event), taskId ? `task:${taskId}` : `inbound:${inbound}`);
 }
 
 export function getTurnKey(state: ChatState, event: SupervisorEvent): string {
   const payload = getPayload(event);
   const taskId = getString(payload.task_id);
-  const sourceInboundSeq = getSourceInboundSeq(payload);
-  const llmRequestId = getString(payload.llm_request_id);
-
-  if (llmRequestId) {
-    // [AutoC 2026-06-16] Why: one task can issue several provider requests, and a
-    // late outbound_message must replace the card for its own request, not the newest
-    // task card. How: make llm_request_id take priority over the task-to-turn binding.
-    // Purpose: interleaved provider requests keep stable, exact card ownership.
-    const parentKey = sourceInboundSeq !== undefined
-      ? `inbound:${sourceInboundSeq}`
-      : taskId
-        ? `task:${taskId}`
-        : `session:${event.session_id}`;
-    return `${parentKey}:llm:${llmRequestId}`;
-  }
-
-  if (taskId && state.taskTurnKeys[taskId]) {
-    // [2026-06-02] Why: one backend task can span multiple visible LLM-round cards
-    // after reply()/ask(). How: prefer an explicit task-to-turn binding when it is
-    // present, and let source_inbound_seq seed only the initial task card below.
-    // Purpose: once the reducer moves a task to a post-reply turn key, later events
-    // with the same source inbound sequence do not collapse back into the reply card.
-    return state.taskTurnKeys[taskId];
-  }
-
-  if (sourceInboundSeq !== undefined) {
-    return `inbound:${sourceInboundSeq}`;
-  }
-
-  if (taskId) {
-    return `task:${taskId}`;
-  }
-
-  return `event:${getEventId(event)}`;
+  const inbound = getSourceInboundSeq(payload);
+  const request = getString(payload.llm_request_id);
+  const conversationId = getConversationId(state, event);
+  // The engine assigns a distinct request ID to each model call. Later tool
+  // events may omit both task and inbound IDs, just as restored history can.
+  if (request) return scopedKey(conversationId, `llm:${request}`);
+  if (!taskId && inbound === undefined) return scopedKey(conversationId, `event:${getEventId(event)}`);
+  const parent = inbound !== undefined ? `inbound:${inbound}` : `task:${taskId}`;
+  return state.taskTurnKeys[getTurnBinding(state, event)] || scopedKey(conversationId, parent);
 }
 
 export function getConversationId(state: ChatState, event: SupervisorEvent): string {
@@ -179,9 +149,10 @@ export function getConversationId(state: ChatState, event: SupervisorEvent): str
 
   const sourceInboundSeq = getSourceInboundSeq(payload);
   if (sourceInboundSeq !== undefined) {
-    const userMessageId = state.userMessageByInboundSeq[String(sourceInboundSeq)];
+    const userMessageId = state.userMessageByInboundSeq[scopedKey(event.session_id, String(sourceInboundSeq))]
+      || state.userMessageByInboundSeq[String(sourceInboundSeq)];
     const userMessage = userMessageId ? state.messagesById[userMessageId] : undefined;
-    if (userMessage) {
+    if (userMessage?.sessionId === event.session_id) {
       return userMessage.conversationId;
     }
   }
@@ -212,7 +183,7 @@ export function buildMessageSource(state: ChatState, event: SupervisorEvent): Me
   const childNodeId = getString(payload.child_node_id)
     || getString(payload.node_id)
     || (input ? getString(input.child_node_id) || getString(input.inbound_child_node_id) : '');
-  const nodeInfo = taskId ? state.nodeByTaskId[taskId] : undefined;
+  const nodeInfo = taskId ? state.nodeByTaskId[scopedKey(event.session_id, taskId)] : undefined;
   const inboundSeq = getSourceInboundSeq(payload);
   const llmRequestId = getString(payload.llm_request_id);
   // [AutoC 2026-08-24] 实时事件的 provider/usage：context_usage 事件在 payload
@@ -302,6 +273,17 @@ export function isLogOnlyEvent(type: string): boolean {
     || type.startsWith('compact_')
     || type.startsWith('preempt_')
     || type === 'snip_compact';
+}
+
+// 128 UTF-16 code units use at most 384 UTF-8 bytes. Copy long prefixes so a
+// retained substring cannot keep the whole tool result alive in V8.
+function eventSummary(event: SupervisorEvent): string | undefined {
+  const payload = getPayload(event);
+  const summary = summarizeEvent(event) || payload.message || payload.summary || payload.text
+    || payload.content || payload.tool_name || payload.name || payload.operation || payload.target_node_id || payload.event;
+  if (typeof summary !== 'string') return undefined;
+  const text = summary.length > 128 ? Array.from(summary.slice(0, 127)).join('').replace(/[\uD800-\uDBFF]$/, '') + '…' : summary;
+  return text.replace(/\s+/g, ' ').trim();
 }
 
 export function summarizeEvent(event: SupervisorEvent): string | undefined {

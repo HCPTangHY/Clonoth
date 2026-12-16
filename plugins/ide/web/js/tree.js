@@ -7,8 +7,7 @@ async function fetchTree(subPath) {
   if (SESSION_ID) params.set('session_id', SESSION_ID);
   if (subPath) params.set('sub_path', subPath);
   params.set('depth', '2');
-  const resp = await api('/workspace/tree?' + params);
-  return resp.json();
+  return api('/workspace/tree?' + params);
 }
 
 // ── 节点注册表：path -> record，供局部刷新与文件操作定位 ──
@@ -174,11 +173,11 @@ async function opDelete(node) {
   const msg = node.type === 'directory'
     ? '删除目录 ' + node.path + ' 及其全部内容？'
     : '删除文件 ' + node.path + '？';
-  if (!confirm(msg)) return;
+  if (!await bridge.confirm(msg)) return;
   try {
     await api('/plugins/ide/fs/delete?' + fsQuery({ path: node.path }), { method: 'POST' });
   } catch (e) {
-    alert('删除失败：' + e.message);
+    await bridge.alert('删除失败：' + e.message);
     return;
   }
   closeTabsUnder(node.path);
@@ -187,15 +186,15 @@ async function opDelete(node) {
 }
 
 async function opRename(node) {
-  const newName = prompt('重命名「' + node.name + '」为：', node.name);
+  const newName = await bridge.prompt('重命名「' + node.name + '」为：', node.name);
   if (!newName || newName === node.name) return;
-  if (newName.includes('/')) { alert('名称不能包含 /'); return; }
+  if (newName.includes('/')) { await bridge.alert('名称不能包含 /'); return; }
   const parent = parentDirOf(node.path);
   const to = parent ? parent + '/' + newName : newName;
   try {
     await api('/plugins/ide/fs/move?' + fsQuery({ from: node.path, to }), { method: 'POST' });
   } catch (e) {
-    alert('重命名失败：' + e.message);
+    await bridge.alert('重命名失败：' + e.message);
     return;
   }
   closeTabsUnder(node.path);
@@ -204,9 +203,9 @@ async function opRename(node) {
 }
 
 async function opNew(dirPath, isFile) {
-  const name = prompt(isFile ? '新文件名：' : '新目录名：');
+  const name = await bridge.prompt(isFile ? '新文件名：' : '新目录名：');
   if (!name) return;
-  if (name.includes('/')) { alert('名称不能包含 /'); return; }
+  if (name.includes('/')) { await bridge.alert('名称不能包含 /'); return; }
   const full = dirPath ? dirPath + '/' + name : name;
   try {
     if (isFile) {
@@ -215,7 +214,7 @@ async function opNew(dirPath, isFile) {
       await api('/plugins/ide/fs/mkdir?' + fsQuery({ path: full }), { method: 'POST' });
     }
   } catch (e) {
-    alert('创建失败：' + e.message);
+    await bridge.alert('创建失败：' + e.message);
     return;
   }
   await refreshDir(dirPath);
@@ -230,7 +229,7 @@ async function opPaste(dirPath) {
   try {
     await api('/plugins/ide/fs/move?' + fsQuery({ from: src, to }), { method: 'POST' });
   } catch (e) {
-    alert('移动失败：' + e.message);
+    await bridge.alert('移动失败：' + e.message);
     return;
   }
   cutPath = '';

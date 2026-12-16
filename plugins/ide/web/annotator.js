@@ -11,14 +11,9 @@ const _knownSids = new Set(); // sessions we've seen and scheduled refresh for
 const _TTL = 60_000;
 let _refreshTimer = null;
 
-async function _fetchTree(sid) {
-  const token = (() => { try { return localStorage.getItem('clonoth_admin_token') || ''; } catch { return ''; } })();
+async function _fetchTree(sid, ctx) {
   const q = sid ? `session_id=${encodeURIComponent(sid)}&` : '';
-  const resp = await fetch(`/v1/workspace/tree?${q}depth=8`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
-  if (!resp.ok) return null;
-  const data = await resp.json();
+  const data = await ctx.request(`/workspace/tree?${q}depth=8`);
   const set = new Set();
   const walk = (n) => {
     if (!n || !Array.isArray(n.children)) return;
@@ -33,9 +28,9 @@ async function _fetchTree(sid) {
 
 // Single in-flight per sid. On success caches the set; on failure does nothing
 // (stale cache or empty is fine, next scheduled tick will retry).
-function _loadTree(sid) {
+function _loadTree(sid, ctx) {
   if (_inflight.has(sid)) return _inflight.get(sid);
-  const p = _fetchTree(sid)
+  const p = _fetchTree(sid, ctx)
     .then((set) => { if (set) _cache.set(sid, { ts: Date.now(), set }); })
     .catch(() => {}) // swallow — stale cache is acceptable
     .finally(() => _inflight.delete(sid));
@@ -44,13 +39,13 @@ function _loadTree(sid) {
 }
 
 // Background refresh: runs on a fixed interval, independent of renders.
-function _ensureRefreshLoop() {
+function _ensureRefreshLoop(ctx) {
   if (_refreshTimer) return;
   _refreshTimer = setInterval(() => {
     for (const sid of _knownSids) {
       const cached = _cache.get(sid);
       if (!cached || Date.now() - cached.ts >= _TTL) {
-        void _loadTree(sid);
+        void _loadTree(sid, ctx);
       }
     }
   }, _TTL);
@@ -75,8 +70,8 @@ export default function match(text, ctx) {
   // per session id. All subsequent refreshes come from the interval timer.
   if (sid && !_knownSids.has(sid)) {
     _knownSids.add(sid);
-    void _loadTree(sid);
-    _ensureRefreshLoop();
+    void _loadTree(sid, ctx);
+    _ensureRefreshLoop(ctx);
     return out; // cache is guaranteed cold, skip matching
   }
 

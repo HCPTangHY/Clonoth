@@ -6,6 +6,7 @@ import json
 import uuid
 import logging
 import os
+import secrets
 import sys
 import threading
 import time
@@ -14,9 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response
 
+from . import notifications, web_access
 from .config_store import ConfigStore
 from .process_manager import ProcessManager
 from .remote_workers import (
@@ -282,6 +285,7 @@ def create_app(
     app.state.state = state
     app.state.process_manager = process_manager
     app.state.config_store = config_store
+    origins = web_access.allowed_origins(config_store)
     if not hasattr(state, "remote_workers"):
         state.remote_workers = RemoteWorkerManager(
             workspace_root=state.workspace_root, eventlog=state.eventlog, send_json=_send_worker_ws_json,
@@ -304,6 +308,9 @@ def create_app(
         "/v1/admin/auth/setup",
         "/v1/admin/auth/login",
         "/v1/health",
+        # A browser form cannot send a Bearer header. This exact endpoint
+        # accepts only a single-use file grant, never a path or an API token.
+        "/v1/attachments/download",
     }
     # [AutoC 2026-08-20] 插件路由面用 public=True 写入此集合；中间件闭包持有
     # 同一对象引用，运行期新增的公开路径立即生效，无需重建中间件。
@@ -333,7 +340,19 @@ def create_app(
                     status_code=401,
                     media_type="application/json",
                 )
+        if path.startswith("/v1/") and not web_access.permits_origin(request, origins):
+            return Response(status_code=403)
         return await call_next(request)
+
+    # Registered last so preflight runs before auth and an allowed client can
+    # read 401 responses. Cross-origin requests use Bearer auth, never cookies.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Authorization", "Content-Type", "Range"],
+        expose_headers=["Content-Disposition", "Content-Range"],
+    )
 
     @app.on_event("startup")
     async def _remote_workers_startup() -> None:
@@ -365,7 +384,9 @@ def create_app(
     @app.get("/v1/config", response_model=AppConfigPublic)
     async def get_config() -> AppConfigPublic:
         cs: ConfigStore = app.state.config_store
-        return cs.get_public()
+        config = cs.get_public()
+        config.default_entry_node_id = app.state.state._default_entry_node()
+        return config
 
     @app.get("/v1/config/openai", response_model=OpenAIConfigPublic)
     async def get_openai_config_public() -> OpenAIConfigPublic:
@@ -533,6 +554,7 @@ def create_app(
         session_id: str,
         path: str = Query(..., description="File path (workspace-relative or absolute)"),
         request: Request = None,
+        source: str = "",
     ) -> FileResponse:
         """Serve a file scoped to a session's workspace.
 
@@ -545,12 +567,17 @@ def create_app(
         This is the single file-serving endpoint for the web frontend and
         future IDE plugins. Files are resolved relative to the session's
         workspace; absolute paths are also accepted but still checked.
+        Use source=attachment with a relative data/attachments/ path to
+        select the runtime copy even if the project has a file of that name.
         """
         verify_admin_token(request)
+        return FileResponse(authorized_file(session_id, path, source))
+
+    def authorized_file(session_id: str, path: str, source: str) -> Path:
         st: SupervisorState = app.state.state
         raw_path = str(path or "").replace("\\", "/").strip()
-        if not raw_path:
-            raise HTTPException(status_code=400, detail="empty path")
+        if not raw_path or "\x00" in raw_path:
+            raise HTTPException(status_code=400, detail="invalid file path")
 
         # ── Resolve session workspace ──
         ws_root = st.workspace_root.resolve()
@@ -559,42 +586,97 @@ def create_app(
         if ws_info and ws_info.get("path"):
             session_workspace = Path(ws_info["path"]).resolve()
 
-        # ── Resolve file path ──
-        resolve_base = session_workspace or ws_root
-        if raw_path.startswith("/"):
-            target = Path(raw_path).resolve()
-        else:
-            target = (resolve_base / raw_path).resolve()
+        from engine.attachments import _is_protected_data_target, resolve_session_file_path
+
+        try:
+            target = resolve_session_file_path(
+                raw_path, ws_root, session_workspace, runtime_attachment=source == "attachment",
+            )
+        except (OSError, RuntimeError, ValueError):
+            raise HTTPException(status_code=403, detail="invalid file path") from None
         if not target.is_file():
             raise HTTPException(status_code=404, detail="file not found")
 
-        # ── Access check 1: data/ only serves safe files in attachments, artifacts, and temp ──
-        _data_dir = (ws_root / "data").resolve()
-        try:
-            _rel_data = target.relative_to(_data_dir)
-            from engine.attachments import _is_protected_data_target
+        from .types import SafetyLevel as _SL
 
+        # Runtime copies must also respect customized read_file restrictions.
+        _data_dir = (ws_root / "data").resolve()
+        if target.is_relative_to(_data_dir):
+            _rel_data = target.relative_to(_data_dir)
             if _is_protected_data_target(_rel_data) or target.stat().st_nlink > 1:
                 raise HTTPException(status_code=403, detail="protected runtime data file")
-            return FileResponse(str(target))
-        except ValueError:
-            pass
-
-        # ── Access check 2: session workspace (validated & policy-checked) ──
-        if session_workspace:
+            if _rel_data.parts[0] != "attachments":
+                return target
+            policy_workspace = ws_root
+        elif session_workspace:
             try:
                 st._validate_session_workspace_path(str(session_workspace))
                 target.relative_to(session_workspace)
             except ValueError:
                 raise HTTPException(status_code=403, detail="file outside session workspace")
-            from .types import SafetyLevel as _SL
+            policy_workspace = session_workspace
+        else:
+            raise HTTPException(status_code=403, detail="file outside session workspace")
 
-            decision = st.policy.evaluate_read_file(path=str(target), workspace=session_workspace)
-            if decision.safety_level != _SL.auto:
-                raise HTTPException(status_code=403, detail=f"file access restricted ({decision.reason})")
-            return FileResponse(str(target))
+        decision = st.policy.evaluate_read_file(path=str(target), workspace=policy_workspace)
+        if decision.safety_level != _SL.auto:
+            raise HTTPException(status_code=403, detail=f"file access restricted ({decision.reason})")
+        return target
 
-        raise HTTPException(status_code=403, detail="file outside session workspace")
+    # Only the two async handlers below access these grants, on the app's
+    # event loop. An unused grant expires before any file is opened.
+    downloads: dict[str, tuple[float, str, str, str, Path, str]] = {}
+
+    @app.post("/v1/sessions/{session_id}/download-ticket")
+    async def issue_download(request: Request, response: Response, session_id: str,
+                             path: str = Query(..., max_length=4096), source: str = Query("", max_length=32),
+                             name: str = Body(..., embed=True, max_length=255)) -> dict[str, str]:
+        auth_kind = verify_admin_token(request)
+        target = authorized_file(session_id, path, source)
+        name = name.replace("\\", "/").rsplit("/", 1)[-1].strip().rstrip(".")
+        if not name or not name.isprintable():
+            raise HTTPException(400, "Invalid download name")
+        now = time.monotonic()
+        ttl = 30.0
+        if auth_kind == "jwt":
+            auth = get_web_auth()
+            token = request.headers["authorization"][7:].strip()
+            payload = auth.verify_jwt(token) if auth else None
+            if not payload or (ttl := min(ttl, payload["exp"] - time.time())) <= 0:
+                raise HTTPException(401, "Authentication expired")
+        if len(downloads) >= 256:
+            for key, (expires, *_) in list(downloads.items()):
+                if expires <= now:
+                    del downloads[key]
+            if len(downloads) >= 256:
+                raise HTTPException(429, "Too many pending downloads")
+        ticket = secrets.token_urlsafe(32)
+        downloads[ticket] = (now + ttl, session_id, path, source, target, name)
+        response.headers["Cache-Control"] = "no-store"
+        return {"ticket": ticket}
+
+    @app.post("/v1/attachments/download")
+    async def download_attachment(request: Request) -> FileResponse:
+        # Accept just the tiny URL-encoded form. Never log a credential in the URL.
+        if request.headers.get("content-type", "").split(";")[0] != "application/x-www-form-urlencoded":
+            raise HTTPException(401, "Invalid download ticket")
+        body = b""
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 128:
+                raise HTTPException(400, "Invalid download form")
+            body += chunk
+        # token_urlsafe contains only characters that forms send verbatim.
+        field, _, ticket = body.decode("latin-1").partition("=")
+        grant = downloads.pop(ticket, None) if field == "ticket" else None
+        if grant is None or grant[0] <= time.monotonic():
+            raise HTTPException(401, "Invalid or expired download ticket")
+        _, session_id, path, source, issued_target, name = grant
+        target = authorized_file(session_id, path, source)
+        if target != issued_target:
+            raise HTTPException(403, "Download target changed")
+        return FileResponse(target, filename=name, media_type="application/octet-stream", headers={
+            "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "X-Accel-Buffering": "no",
+        })
 
     # Legacy redirect: old /v1/attachments/file → new session endpoint
     @app.get("/v1/attachments/file")
@@ -1190,6 +1272,8 @@ def create_app(
 
     async def _authenticate_ws(websocket: WebSocket) -> tuple[bool, Any]:
         """Authenticate WebSocket via Authorization header or first-frame auth JSON."""
+        if not web_access.permits_origin(websocket, origins):
+            return False, None
         _ws_auth = str(websocket.headers.get("authorization") or "")
         _ws_token = _ws_auth[7:].strip() if _ws_auth.lower().startswith("bearer ") else ""
 
@@ -1439,10 +1523,15 @@ def create_app(
         receive_task: asyncio.Task | None = None
         try:
             try:
-                await asyncio.wait_for(
+                initial = await asyncio.wait_for(
                     websocket.receive_text(),
                     timeout=_WS_INITIAL_MESSAGE_TIMEOUT_SEC,
                 )
+                # Opt-in barrier: the Web client reconciles after subscription,
+                # not on TCP open (which precedes first-frame authentication).
+                frame = json.loads(initial)
+                if isinstance(frame, dict) and frame.get("notification_sync") is True:
+                    await _send_ws_json(websocket, {"type": "notification_ready"})
             except asyncio.TimeoutError:
                 pass
             except WebSocketDisconnect:
@@ -1551,6 +1640,8 @@ def create_app(
         if session_id not in st.sessions:
             raise HTTPException(status_code=404, detail="session not found")
 
+        if ev.type in {"session_notification", "notification_ready"}:
+            raise HTTPException(status_code=400, detail="reserved supervisor event")
         transient = ev.type in {"stream_delta", "stream_end", "tool_call_delta"}
         # [tool-stream 2026-05-19] tool_call_delta 是实时展示事件，不写入 JSONL。
         # 原因：参数片段可能很碎，持久化会膨胀事件日志且与 stream_delta 语义一致。
@@ -1574,8 +1665,36 @@ def create_app(
         st.execution_runtime.record_activity(evt)
         return {"ok": True}
 
+    def _reader(request: Request) -> str:
+        # Never accept a reader name from the client or expose the readers map.
+        verify_admin_token(request)
+        return notifications.reader_key(getattr(request.state, "auth_user", None))
+
+    @app.get("/v1/sessions/{session_id}/notification")
+    async def notification_state(session_id: str, request: Request) -> dict[str, Any]:
+        reader = _reader(request)
+        with state._lock:
+            result = notifications.snapshot(state, session_id, reader)
+        if result is None:
+            raise HTTPException(status_code=404, detail="web session not found")
+        return result
+
+    @app.post("/v1/sessions/{session_id}/read")
+    async def mark_session_read(session_id: str, request: Request,
+                                seq: int = Body(..., embed=True, gt=0, strict=True)) -> dict[str, Any]:
+        reader = _reader(request)
+        with state._lock:
+            try:
+                result = notifications.mark_read(state, session_id, reader, seq)
+            except OSError as exc:
+                raise HTTPException(status_code=503, detail="read position not saved") from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail="web session not found")
+        return result
+
     @app.get("/v1/sessions")
     async def list_sessions(
+        request: Request,
         channel: str = Query("", description="Filter by channel (e.g. 'web')"),
         type: str = Query("", description="Session type filter; 'web' is shorthand for channel='web'"),
         limit: int = Query(50, ge=1, le=200),
@@ -1597,7 +1716,14 @@ def create_app(
         # for parent_session_id and include it in the response. Purpose: sidebar
         # filtering uses structured metadata instead of fragile naming conventions.
         registry = getattr(st._session_store, "_registry", {})
-        for sid, si in st.sessions.items():
+        with st._lock:
+            items = list(st.sessions.items())
+            pending = notifications.pending_counts(st)
+            running = notifications.running_sessions(st)
+            reader = notifications.reader_key(getattr(request.state, "auth_user", None))
+            notices = {sid: notifications.snapshot(st, sid, reader, pending) for sid, si in items
+                       if si.channel == "web" and (not channel or channel == "web")}
+        for sid, si in items:
             if channel and si.channel != channel:
                 continue
             raw = registry.get(sid) if isinstance(registry, dict) else None
@@ -1611,6 +1737,7 @@ def create_app(
                 "channel": si.channel,
                 "parent_session_id": parent_sid,
                 "workspace_name": ws_name,
+                **({"notification": notices[sid], "running": sid in running} if notices.get(sid) else {}),
                 "created_at": si.created_at.isoformat() if si.created_at else "",
                 "updated_at": si.updated_at.isoformat() if si.updated_at else "",
             })
@@ -1688,7 +1815,7 @@ def create_app(
     @app.get("/v1/sessions/{session_id}/history")
     async def session_history(
         session_id: str,
-        limit: int = Query(0, ge=0, le=10000, description="Max messages to return (0=all). Applied after all processing as a tail slice."),
+        limit: int = Query(0, ge=0, le=10000, description="Max visible messages to return (0=all)."),
         offset: int = Query(0, ge=0, le=100000, description="Offset from the end. 0=latest page. offset=50,limit=50 returns messages 50-99 from the end."),
         task_id: str = Query("", description="Filter messages by source_task_id"),
     ) -> dict[str, Any]:
@@ -1699,18 +1826,17 @@ def create_app(
         starting from `offset` from the end.
         """
         st: SupervisorState = app.state.state
-        all_messages = st.session_history_structured(session_id=session_id, limit=0, task_id=task_id.strip() or None)
-        total = len(all_messages)
-        if limit > 0:
-            # offset=0, limit=50 → last 50 messages (all_messages[-50:])
-            # offset=50, limit=50 → messages [-100:-50]
-            end_index = total - offset
-            start_index = max(0, end_index - limit)
-            if end_index <= 0:
-                return {"messages": [], "total": total, "has_more": False}
-            page = all_messages[start_index:end_index]
-            return {"messages": page, "total": total, "has_more": start_index > 0}
-        return {"messages": all_messages, "total": total, "has_more": False}
+        # Only a successfully fetched latest page can acknowledge offline replies.
+        # Capture the cursor BEFORE reading, never after a concurrent completion.
+        with st._lock:
+            entry = st._session_store._registry.get(session_id, {})
+            cursor = (entry.get("notification") or {}).get("seq", 0) if not offset and not task_id else 0
+        page, total, has_more = await asyncio.to_thread(
+            st.session_history_page, session_id=session_id, limit=limit,
+            offset=offset, task_id=task_id.strip() or None,
+        )
+        return {"messages": page, "total": total, "has_more": has_more,
+                **({"notification_seq": cursor} if limit and cursor and page else {})}
 
     @app.get("/v1/sessions/{session_id}/pending_approvals")
     async def session_pending_approvals(session_id: str) -> list[dict[str, Any]]:
@@ -2507,7 +2633,8 @@ def create_app(
     # [2026-05-16] Web chat frontend
     web_dist = state.workspace_root / "adapters" / "web" / "frontend" / "dist"
     web_mounted = False
-    if web_dist.is_dir():
+    serve_frontend = web_access.serve_frontend(config_store)
+    if serve_frontend and web_dist.is_dir():
         # [2026-06-22] 反代 Host 头为 localhost 时，StaticFiles 的 307 /web→/web/
         # 会生成 http://localhost/web/ 导致浏览器跳转错误。
         # 用相对路径重定向绕过，不依赖 Host 头。
@@ -2522,7 +2649,7 @@ def create_app(
     # Legacy admin assets are optional. If adapters/admin is absent, keep /admin
     # as a stable entry point by redirecting it to the current web frontend.
     admin_dir = state.workspace_root / "adapters" / "admin"
-    if admin_dir.is_dir():
+    if serve_frontend and admin_dir.is_dir():
         @app.get("/admin")
         async def _admin_trailing_slash() -> _RR:
             return _RR("./admin/")

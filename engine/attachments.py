@@ -222,6 +222,24 @@ def _resolve_attachment_path(rel_path: str, workspace_root: Path) -> Path:
     return path
 
 
+def resolve_session_file_path(
+    raw_path: str, workspace_root: Path, workspace: Path | None, *, runtime_attachment: bool = False,
+) -> Path:
+    """Locate a file. The caller must still authorize the resolved target before reading it."""
+    path = Path(raw_path)
+    target = (workspace or workspace_root) / path
+    # The IDE may have a project file with the same relative name. Only
+    # explicit attachment requests or missing legacy paths select the copy.
+    is_attachment = path.parts[:2] == ("data", "attachments")
+    if runtime_attachment or (is_attachment and not target.exists()):
+        if not is_attachment:
+            raise ValueError("invalid runtime attachment reference")
+        target = _resolve_attachment_path(raw_path, workspace_root)
+        target.relative_to(workspace_root.resolve() / "data" / "attachments")
+        return target
+    return target.resolve()
+
+
 def _get_readonly_policy_engine(workspace_root: Path) -> Any:
     """Return a cached PolicyEngine for read-only attachment source checks."""
     from supervisor.policy import PolicyEngine
@@ -260,13 +278,10 @@ def resolve_safe_attachment_source(
 
     ws_root = workspace_root.resolve()
     ws_effective = workspace.resolve() if workspace is not None else None
-    resolve_base = ws_effective or ws_root
-
-    raw_p = Path(normalized)
-    candidate = raw_p.resolve() if raw_p.is_absolute() else (resolve_base / raw_p).resolve()
+    candidate = resolve_session_file_path(normalized, ws_root, ws_effective)
 
     policy = _get_readonly_policy_engine(ws_root)
-    decision = policy.evaluate_read_file(path=normalized, workspace=ws_effective)
+    decision = policy.evaluate_read_file(path=str(candidate), workspace=ws_effective)
     if decision.trust_level not in ("workspace", "trusted"):
         raise ValueError("path is outside allowed workspace roots")
     if decision.safety_level.value != "auto":

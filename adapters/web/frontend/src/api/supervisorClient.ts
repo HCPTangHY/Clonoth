@@ -1,7 +1,17 @@
 // [2026-05-16] Real Supervisor API client — zero mock.
 import type { NodeDef, SupervisorEvent } from '../types';
 
-const API = '/v1';
+import { apiBase as API, remoteOrigin, serverOrigin, tokenKey } from './connection';
+import hostAssets from './hostAssets.json';
+
+export function supervisorSocketUrl(origin: string): string {
+  const url = new URL('/v1/ws', origin);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('Clonoth 需要通过本地服务或 HTTPS 页面连接后端');
+  }
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  return url.href;
+}
 
 // ── Helper ──
 
@@ -16,7 +26,7 @@ function _fetch(path: string, init?: RequestInit): Promise<Response> {
     merged.headers = { ...authHeaders(token), ...(merged.headers || {}) };
     init = merged;
   }
-  return fetch(`${API}${path}`, init);
+  return fetch(`${API}${path}`, { ...init, redirect: 'error', credentials: 'omit' });
 }
 
 /** Authenticated fetch that throws on non-ok responses. */
@@ -44,7 +54,7 @@ function authHeaders(token: string): Record<string, string> {
  */
 export function getStoredAdminToken(): string {
   try {
-    return localStorage.getItem('clonoth_admin_token') || '';
+    return localStorage.getItem(tokenKey) || '';
   } catch {
     return '';
   }
@@ -61,6 +71,9 @@ export function getStoredAdminToken(): string {
  */
 export async function pluginApiRequest(path: string, init?: RequestInit): Promise<unknown> {
   const resp = await apiFetch(path, init);
+  // Session files are opaque bytes even if their extension is JSON or XML.
+  // Parsing here would change the contents before an IDE save or download.
+  if (/^\/sessions\/[^/?]+\/file(?:\?|$)/.test(path)) return resp.blob();
   // [AutoC 2026-08-24] Parse by content type instead of assuming JSON: the
   // session file endpoint streams raw file bytes (text, images), and plugins
   // rendering previews need the body in its natural shape. JSON stays parsed;
@@ -216,10 +229,8 @@ export function connectGlobalWS(
 
   disconnectGlobalWS();
 
-  const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const _wsToken = getStoredAdminToken();
-  const wsUrl = `${wsProtocol}//${window.location.host}/v1/ws`;
-  const ws = new WebSocket(wsUrl);
+  const ws = new WebSocket(supervisorSocketUrl(serverOrigin || window.location.origin));
   _globalWs = ws;
 
   ws.onopen = () => {
@@ -230,14 +241,14 @@ export function connectGlobalWS(
     if (_wsToken) {
       ws.send(JSON.stringify({ type: 'auth', token: _wsToken }));
     }
-    ws.send(JSON.stringify({ last_seq: Math.max(0, lastSeq || 0) }));
+    ws.send(JSON.stringify({ last_seq: Math.max(0, lastSeq || 0), notification_sync: true }));
     onOpen?.();
   };
 
   ws.onmessage = (msgEvent) => {
     try {
       const data = JSON.parse(msgEvent.data);
-      if (data.type === 'ping') return;
+      if (_globalWs !== ws || data.type === 'ping') return;
       onEvent(data as SupervisorEvent);
     } catch {
       // [2026-06-03] Why: the global stream is append-only and should tolerate
@@ -471,23 +482,22 @@ export interface AuthStatus {
   jwt_available: boolean;
 }
 
-export async function getAuthStatus(): Promise<AuthStatus> {
+export async function getAuthStatus(): Promise<AuthStatus | null> {
   try {
-    const resp = await fetch(`${API}/admin/auth/status`);
-    if (!resp.ok) return { mode: 'token', setup_completed: false, jwt_available: false };
-    return resp.json();
-  } catch {
-    return { mode: 'token', setup_completed: false, jwt_available: false };
-  }
+    const resp = await fetch(`${API}/admin/auth/status`, { redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(9000) });
+    if (!resp.ok) return null;
+    const status = await resp.json();
+    return ['setup', 'jwt', 'token'].includes(status?.mode) ? status : null;
+  } catch { return null; }
 }
 
-export async function checkAdminAuth(token: string): Promise<boolean> {
+// Only an explicit rejection is grounds to discard a saved credential.
+export async function checkAdminAuth(token: string): Promise<boolean | null> {
   try {
-    const resp = await fetch(`${API}/admin/auth/check`, { headers: authHeaders(token) });
-    return resp.ok;
-  } catch {
-    return false;
-  }
+    const resp = await fetch(`${API}/admin/auth/check`, { headers: authHeaders(token), redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(9000) });
+    if (resp.status === 401) return false;
+    return resp.ok ? true : null;
+  } catch { return null; }
 }
 
 export async function loginWithCredentials(
@@ -495,6 +505,7 @@ export async function loginWithCredentials(
 ): Promise<{ ok: boolean; token?: string; error?: string }> {
   try {
     const resp = await fetch(`${API}/admin/auth/login`, {
+      redirect: 'error', credentials: 'omit',
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
@@ -515,6 +526,7 @@ export async function setupAuth(
 ): Promise<{ ok: boolean; token?: string; error?: string }> {
   try {
     const resp = await fetch(`${API}/admin/auth/setup`, {
+      redirect: 'error', credentials: 'omit',
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
@@ -1017,7 +1029,27 @@ export function getAppConfig(): Promise<AppConfigPublic> {
 
 // ── List sessions ──
 
+export interface SessionNotification {
+  last_notification_seq: number;
+  last_notification_type: string;
+  last_notification_at: string;
+  last_read_seq: number;
+  pending_approvals: number;
+}
+
+export async function getSessionNotification(sessionId: string): Promise<SessionNotification> {
+  return (await apiFetch(`/sessions/${encodeURIComponent(sessionId)}/notification`)).json();
+}
+
+export async function markSessionRead(sessionId: string, seq: number): Promise<SessionNotification> {
+  return (await apiFetch(`/sessions/${encodeURIComponent(sessionId)}/read`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seq }),
+  })).json();
+}
+
 export interface SessionListItem {
+  notification?: SessionNotification;
+  running?: boolean;
   session_id: string;
   conversation_key: string;
   channel: string;
@@ -1228,6 +1260,7 @@ export interface ChildSessionInfo {
 }
 
 export interface HistoryPageResponse {
+  notification_seq?: number;
   messages: StructuredMessage[];
   total: number;
   has_more: boolean;
@@ -1239,41 +1272,26 @@ export async function getSessionHistory(sessionId: string, limit = 0, taskId?: s
 }
 
 export async function getSessionHistoryPage(
-  sessionId: string, limit = 0, offset = 0, taskId?: string,
+  sessionId: string, limit = 0, offset = 0, taskId?: string, signal?: AbortSignal,
 ): Promise<HistoryPageResponse> {
-  try {
-    let path = `/sessions/${sessionId}/history?limit=${limit}&offset=${offset}`;
-    if (taskId) path += `&task_id=${encodeURIComponent(taskId)}`;
-    const resp = await _fetch(path);
-    if (!resp.ok) return { messages: [], total: 0, has_more: false };
-    const data = await resp.json();
-    // Support both old (array) and new (object with messages) response formats
-    if (Array.isArray(data)) return { messages: data, total: data.length, has_more: false };
-    return data;
-  } catch {
-    return { messages: [], total: 0, has_more: false };
+  let path = `/sessions/${encodeURIComponent(sessionId)}/history?limit=${limit}&offset=${offset}`;
+  if (taskId) path += `&task_id=${encodeURIComponent(taskId)}`;
+  const data = await (await apiFetch(path, { signal })).json();
+  // Older supervisors returned the array directly. A malformed or failed page
+  // must never be mistaken for the end of the conversation.
+  const messages = Array.isArray(data) ? data : data?.messages;
+  if (!Array.isArray(messages) || !messages.every(row => row && typeof row.role === 'string')) {
+    throw new Error('历史消息格式异常');
   }
+  const total = data.total ?? offset + messages.length;
+  const hasMore = data.has_more ?? (total > offset + messages.length);
+  if (!Number.isSafeInteger(total) || total < messages.length || typeof hasMore !== 'boolean'
+      || (hasMore && !messages.length)) throw new Error('历史分页信息异常');
+  return { messages, total, has_more: hasMore, notification_seq: data.notification_seq };
 }
 
-/**
- * [2026-10-02] 子会话历史严格读取（错误必须冒泡）。
- * Why: getSessionHistoryPage 为了容忍旧后端，把所有失败都吞成“空页”，调用方
- * 无法区分“确实没有记录”“会话已被清理(404)”“网络/后端失败”，子会话视图只能
- * 一直停在“正在加载”。How: 复用 apiFetch（非 2xx 抛错，消息以状态码开头），
- * 只把响应体形状归一成 messages 数组。Purpose: 调用方按错误类型分别落
- * “已确认无记录”与“加载失败（可重试）”两种状态。
- */
-export async function getSessionHistoryStrict(
-  sessionId: string, limit = 0, taskId?: string, offset = 0,
-): Promise<StructuredMessage[]> {
-  let path = `/sessions/${sessionId}/history?limit=${limit}&offset=${offset}`;
-  if (taskId) path += `&task_id=${encodeURIComponent(taskId)}`;
-  const resp = await apiFetch(path);
-  const data = await resp.json();
-  if (Array.isArray(data)) return data as StructuredMessage[];
-  if (data && Array.isArray(data.messages)) return data.messages as StructuredMessage[];
-  return [];
-}
+// Keep the child-session API. Its caller distinguishes 404 from a transient failure.
+export const getSessionHistoryStrict = getSessionHistory;
 
 export async function getSessionChildren(sessionId: string): Promise<ChildSessionInfo[]> {
   try {
@@ -1429,5 +1447,25 @@ export interface PluginListItem {
 export async function listPlugins(): Promise<PluginListItem[]> {
   const resp = await apiFetch('/plugins');
   const data = await resp.json();
-  return Array.isArray(data?.plugins) ? data.plugins : [];
+  const plugins: PluginListItem[] = Array.isArray(data?.plugins) ? data.plugins : [];
+  if (remoteOrigin) await Promise.all(plugins.map(filterHostAssets));
+  return plugins;
+}
+
+// Only reviewed scripts/styles can enter the shared client origin. Panel
+// documents have their own sandbox and do not use these host privileges.
+async function filterHostAssets(plugin: PluginListItem) {
+  const web = plugin.web;
+  if (!web) return;
+  const pinned = Object.prototype.hasOwnProperty.call(hostAssets, plugin.name) ? hostAssets[plugin.name as keyof typeof hostAssets] : [];
+  async function trusted(text: string) {
+    if (!pinned.length || typeof text !== 'string' || !crypto.subtle) return false;
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return pinned.includes(Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join(''));
+  }
+  for (const items of [web.slots, web.annotators]) {
+    if (!items) continue;
+    await Promise.all(items.map(async item => { if (!await trusted(item.script)) item.script = ''; }));
+  }
+  if (web.styles && !await trusted(web.styles)) web.styles = '';
 }

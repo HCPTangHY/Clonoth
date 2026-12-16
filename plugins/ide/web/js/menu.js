@@ -63,32 +63,29 @@ function showContextMenu(x, y, items) {
 }
 
 // 复制到剪贴板。iframe 内 clipboard API 可能被权限拦截，带回退方案。
-function copyText(text) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
-  } else {
-    fallbackCopy(text);
-  }
-}
-
-function fallbackCopy(text) {
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+  } catch { /* 沙箱可能无权直接写入剪贴板。 */ }
   const ta = document.createElement('textarea');
   ta.value = text;
   ta.style.position = 'fixed';
   ta.style.opacity = '0';
   document.body.appendChild(ta);
   ta.select();
-  try { document.execCommand('copy'); } catch (e) { /* 忽略 */ }
+  let copied = false;
+  try { copied = document.execCommand('copy'); } catch { /* 允许手动复制。 */ }
   ta.remove();
+  if (!copied) await bridge.prompt('浏览器未允许自动复制，请手动复制以下内容。', text);
 }
 
-// [2026-09-05] 文件下载：经会话文件端点取回字节，以对象 URL 触发浏览器保存。
-// 文件端点需要鉴权头，不能直接以 <a href> 指向 URL，必须先 fetch 拿 blob。
+// 文件下载经面板接口保留原始字节。
 async function downloadFile(path, name) {
   try {
-    const resp = await api('/sessions/' + encodeURIComponent(SESSION_ID)
-      + '/file?path=' + encodeURIComponent(path));
-    const blob = await resp.blob();
+    const blob = await readFile(path);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -98,6 +95,6 @@ async function downloadFile(path, name) {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   } catch (e) {
-    alert('下载失败：' + e.message);
+    await bridge.alert('下载失败：' + e.message);
   }
 }

@@ -24,7 +24,7 @@
       context = {
         el: document.getElementById('goal-panel'), state: {},
         data: { sessionId: bridge.sessionId, viewportWidth: () => bridge.viewportWidth },
-        api: { request: bridge.request, call: bridge.call },
+        api: { request: bridge.request, call: bridge.call, confirm: bridge.confirm },
         composer: {
           setMode: (...args) => bridge.call('setComposerMode', ...args),
           getDraft: () => bridge.call('getComposerDraft', { sessionId: context.data.sessionId }),
@@ -34,17 +34,15 @@
         close: bridge.close,
       };
       plugin.mount(context);
-      window.parent.postMessage({ type: 'clonoth:panel-ready' }, window.location.origin);
     }
-    window.addEventListener('message', async event => {
-      if (event.origin !== window.location.origin || event.source !== window.parent
-          || event.data?.type !== 'clonoth:panel-intent' || !plugin) return;
-      if (event.data.intent?.resetEditor) {
+    window.addEventListener('clonoth:panel-intent', async ({ detail: intent }) => {
+      if (!plugin) return;
+      if (intent?.resetEditor) {
         plugin.editingGoal = false;
         plugin.renderDraft();
       }
       if (initialSessionId !== 'no-session') return;
-      const sid = event.data.intent?.composerSessionId;
+      const sid = intent?.composerSessionId;
       if (typeof sid !== 'string' || !sid || sid === 'no-session' || context.data.sessionId === sid) return;
       // Do not relax empty-session authority: the current composer validates this identity.
       try {

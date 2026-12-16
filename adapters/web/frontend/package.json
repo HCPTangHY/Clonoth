@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "tsc -b && vite build",
+    "build:standalone": "tsc -b && vite build --mode standalone",
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {

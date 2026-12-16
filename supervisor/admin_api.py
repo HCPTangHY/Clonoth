@@ -285,15 +285,21 @@ def create_admin_router(workspace_root: Path) -> APIRouter:
 
     # ----- Nodes -----
     def _node_row(nid: str, data: dict[str, Any], source: str) -> dict[str, Any]:
+        from engine.node import is_switchable_node
+
         ta_raw = data.get("tool_access", {})
         if isinstance(ta_raw, str):
             ta_raw = {"mode": ta_raw}
         elif not isinstance(ta_raw, dict):
             ta_raw = {"mode": "none"}
+        node_type = str(data.get("type") or "ai").strip().lower()
         return {
             "id": nid,
             "name": data.get("name", ""),
-            "type": data.get("type", ""),
+            "type": node_type,
+            "switchable": bool(data) and node_type == "ai" and is_switchable_node(
+                nid, data, data.get("control_tools")
+            ),
             "model": data.get("model", ""),
             "provider": data.get("provider", ""),
             "base_url": data.get("base_url", ""),

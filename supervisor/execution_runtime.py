@@ -193,8 +193,12 @@ class ExecutionRuntime:
 
     def emit_plugin_event(self, event_type: str, payload: dict):
         sid = self.session_info(payload.get("session_id", ""))["session_id"]
-        self.state.eventlog.append(session_id=sid, component="supervisor", type_=event_type,
-                                   payload={**payload, "session_id": sid})
+        with self.transaction():
+            event = self.state.eventlog.append(session_id=sid, component="supervisor", type_=event_type,
+                                               payload={**payload, "session_id": sid})
+            if payload.get("notification_type"):
+                from . import notifications
+                notifications.record(self.state, event)
 
     def session_info(self, sid: str) -> dict:
         with self.transaction():
@@ -881,7 +885,7 @@ class ExecutionRuntime:
             raise
         return row
 
-    def submit_input(self, sid, text, request_id, origin_task_id=""):
+    def submit_input(self, sid, text, request_id, origin_task_id="", *, defer_notification=False):
         with self.transaction():
             sid = self.session_info(sid)["session_id"]
             key = self._request_key(sid, request_id)
@@ -908,6 +912,8 @@ class ExecutionRuntime:
             except Exception:
                 row["phase"] = "failed_closed"
                 raise
+            if defer_notification:
+                task.input["_defer_notification"] = True
             self._watched.add(task.task_id)
             row.update(phase="done", result={"task_id": task.task_id, "session_id": sid, "inbound_seq": seq})
             self._save()

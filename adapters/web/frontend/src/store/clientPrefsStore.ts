@@ -26,7 +26,8 @@ interface ClientPrefsState extends ClientPrefs {
   resetClientPrefs: () => void;
 }
 
-const LS_KEY_CLIENT_PREFS = 'clonoth_client_prefs';
+import { scopedKey } from '../api/connection';
+const LS_KEY_CLIENT_PREFS = scopedKey('clonoth_client_prefs');
 
 export const DEFAULT_AUTO_APPROVE_TOOLS: Record<string, boolean> = {
   // [2026-06-05] Why: Level 2 smart mode now allows normal tools by default and uses

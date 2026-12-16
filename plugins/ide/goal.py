@@ -156,6 +156,9 @@ class GoalService:
 
     def _save(self, data: dict) -> None:
         saved = copy.deepcopy(data)
+        # Emit a one-shot hint only after this transition is durable. Saving the
+        # same status again (review cleanup, restart) must not alert twice.
+        notification = saved.pop("_notify_once", None)
         saved.update(revision=data["revision"] + 1, updated_at=_now())
         try:
             raw = json.dumps(saved, ensure_ascii=False, indent=2).encode()
@@ -177,9 +180,11 @@ class GoalService:
                 Path(name).unlink(missing_ok=True)
             data.update(revision=saved["revision"], updated_at=saved["updated_at"])
             self.documents[data["session_id"]] = saved
+            data.pop("_notify_once", None)
             self.runtime.emit_plugin_event("ide_goal_updated", {
                 "session_id": data["session_id"], "revision": data["revision"],
                 "status": data["status"], "goal_version": data["goal_version"],
+                **({"notification_type": notification} if notification else {}),
             })
         except Exception as exc:
             self._block(data, "Goal 保存未确认成功：" + str(getattr(exc, "detail", exc)))
@@ -188,7 +193,7 @@ class GoalService:
     def _block(self, data: dict, reason: str) -> None:
         # Revoke local permission before attempting any fallible host operation.
         current = self.documents.setdefault(data["session_id"], copy.deepcopy(data))
-        current.update(status="blocked", pause_reason=reason[:700], _wait_started=None)
+        current.update(status="blocked", pause_reason=reason[:700], _wait_started=None, _notify_once="goal_blocked")
         try:
             self.runtime.set_paused(list(set(current["_roots"] + data["_roots"])), True)
         except Exception:
@@ -212,7 +217,9 @@ class GoalService:
                     result["preempt_target"]["session_id"] = info["session_id"]
             return result
 
-    def _pause(self, data: dict, reason: str) -> None:
+    def _pause(self, data: dict, reason: str, *, notify: bool = True) -> None:
+        if notify and data["status"] in ACTIVE:
+            data["_notify_once"] = "goal_needs_user"
         data["status"] = "paused"
         data["pause_reason"] = reason
         data["_wait_started"] = None
@@ -252,7 +259,7 @@ class GoalService:
         except Exception as exc:
             blocked = copy.deepcopy(data)
             reason = "新 Goal 已保存，但旧 Goal 专属记录清理未确认成功；请检查后恢复：" + str(getattr(exc, "detail", exc))[:300]
-            blocked.update(status="blocked", pause_reason=reason, _wait_started=None)
+            blocked.update(status="blocked", pause_reason=reason, _wait_started=None, _notify_once="goal_blocked")
             self.documents[data["session_id"]] = blocked
             try:
                 self._save(blocked)
@@ -345,9 +352,9 @@ class GoalService:
                 if continuing:
                     data.update(status="running", pause_reason="")
                 else:
-                    self._pause(data, "目标已保存，等待明确开始或恢复。")
+                    self._pause(data, "目标已保存，等待明确开始或恢复。", notify=False)
             elif action == "clear":
-                self._pause(data, "")
+                self._pause(data, "", notify=False)
                 all_roots = [*data["_roots"], *(r for run in data.get("_prior_runs", []) for r in run)]
                 review_ids = [*data.get("_system_tasks", []), *[r["task_id"] for r in data["reviews"] if r.get("task_id")]]
                 if (data.get("_review") or {}).get("task_id"):
@@ -367,7 +374,7 @@ class GoalService:
             elif action == "pause":
                 if data["status"] == "completed":
                     raise HTTPException(409, "已完成的 Goal 不需要暂停。")
-                self._pause(data, "用户暂停。")
+                self._pause(data, "用户暂停。", notify=False)
             else:
                 if data["status"] == "completed":
                     raise HTTPException(409, "Goal 已完成；如需新工作，请先修改目标。")
@@ -619,7 +626,8 @@ class GoalService:
             self._save(data)
         origin = data["_roots"][-1] if data["_roots"] else ""
         started_at = time.time()
-        result = self.runtime.submit_input(data["session_id"], pending["text"], pending["request_id"], origin_task_id=origin)
+        result = self.runtime.submit_input(data["session_id"], pending["text"], pending["request_id"],
+                                           origin_task_id=origin, defer_notification=True)
         tid = result["task_id"]
         if tid not in data["_roots"]:
             data["_roots"].append(tid)
@@ -898,7 +906,7 @@ class GoalService:
         record["applied_at"] = _now()
         verdict = record["verdict"]
         if verdict["passed"]:
-            data.update(status="completed", pause_reason="", _wait_started=None)
+            data.update(status="completed", pause_reason="", _wait_started=None, _notify_once="goal_completed")
             self.runtime.set_paused(data["_roots"], True)
             self._save(data)
             return

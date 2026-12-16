@@ -1,6 +1,4 @@
-/* [AutoC 2026-08-24] IDE 面板页：单一主页 + 顶部标签栏 + 文本编辑。
-   只写结构与变量名映射，不抄宿主值；主题变量与滚动条规则由宿主
-   themeBridge 在 iframe load 后注入。 */
+/* 文件面板使用宿主提供的主题变量。 */
 :root {
   /* 与宿主右栏同底：宿主 aside 用 --duties-panel，没有 --duties-card。
      视图区用更浅的 --duties-bg 区分内容区。 */

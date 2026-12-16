@@ -175,15 +175,20 @@ async def _handle_pseudo_tool(ls: _LoopState, pseudo_call, step: int) -> TaskAct
             if _reply_atts:
                 _reply_payload["attachments"] = _reply_atts
             await ls.rctx.emit_event("intermediate_reply", _reply_payload)
+        result_text = "ok"
         if _missing_paths:
-            _warn_msg = (
+            result_text = (
                 f"ok (warning: attachment file not found on disk and was not attached: {', '.join(_missing_paths)})"
                 if (reply_text or _reply_atts)
                 else f"error: intermediate_reply had no text and attachment file was not found on disk: {', '.join(_missing_paths)}"
             )
-            _emit_pseudo_tool_result(ls, pseudo_call, _warn_msg)
-        else:
-            _emit_pseudo_tool_result(ls, pseudo_call, "ok")
+        # Store the validated copy, including an empty list for rejected paths.
+        # Original arguments are retained for provider replay and may point to
+        # workspace files which later change or disappear.
+        _emit_pseudo_tool_result(ls, pseudo_call, result_text, meta_patch={
+            "llm_request_id": getattr(ls.rctx, "current_llm_request_id", ""),
+            "tool_result_attachments": _reply_atts,
+        })
         return None
 
     # compact_context: 非终止，手动压缩
@@ -279,9 +284,10 @@ async def _handle_pseudo_tool(ls: _LoopState, pseudo_call, step: int) -> TaskAct
             "tool_result_raw_inline": "ok",
             "tool_result_format": "text",
         }
+        if terminal_name == "finish":
+            _tool_meta_patch["tool_result_attachments"] = list(final_atts)
         if final_atts:
             _tool_meta_patch["attachments"] = list(final_atts)
-            _tool_meta_patch["tool_result_attachments"] = list(final_atts)
         _emit_pseudo_tool_result(ls, pseudo_call, "ok", meta_patch=_tool_meta_patch)
 
         result_payload = {

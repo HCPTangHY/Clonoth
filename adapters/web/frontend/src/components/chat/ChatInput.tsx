@@ -34,6 +34,7 @@ import { createClientRequestId, uploadAttachment } from '../../api/supervisorCli
 import { captureStoreGeneration, isCurrentStoreGeneration } from '../../store/historyLoader';
 import { registerHostAction } from '../../store/hostActions';
 import { useSettingsStore } from '../../store/settingsStore';
+import { reportWindowContext } from '../../store/desktopWindow';
 import { useViewStore } from '../../store/viewStore';
 
 const APPROVAL_LEVEL_ORDER: ApprovalLevel[] = ['manual', 'smart', 'yolo'];
@@ -255,9 +256,10 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
     setSubmitBusy(false);
     busyRef.current = false;
   }, [scope]);
-  useEffect(() => {
-    if (skipDraftSave.current) { skipDraftSave.current = false; return; }
-    composerDrafts.set(scope, { text: draft, attachments, mode: inputMode });
+  useLayoutEffect(() => {
+    if (!skipDraftSave.current) composerDrafts.set(scope, { text: draft, attachments, mode: inputMode });
+    skipDraftSave.current = false;
+    reportWindowContext();
   }, [scope, draft, attachments, inputMode]);
   useEffect(() => {
     alive.current = true;
@@ -399,6 +401,8 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
 
     const text = draft.trim();
     const currentAttachments = [...attachments];
+    // Sending from the welcome screen can change the scope before the next render.
+    composerDrafts.delete(scopeRef.current);
     draftRef.current = { ...draftRef.current, text: '', attachments: [] };
     setDraft('');
     setAttachments([]);

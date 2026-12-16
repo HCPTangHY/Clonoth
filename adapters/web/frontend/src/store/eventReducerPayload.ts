@@ -49,6 +49,11 @@ export function isInternalReadAttachmentPath(value: string | undefined): boolean
   return norm.startsWith('data/attachments/read_file/') || norm.includes('/data/attachments/read_file/');
 }
 
+function attachmentName(path: string): string {
+  const name = path.replace(/\\/g, '/').split(/[?#]/)[0].split('/').pop() || '附件';
+  try { return decodeURIComponent(name); } catch { return name; }
+}
+
 export function getAttachments(value: unknown, excludeInternalRead = false): Attachment[] {
   if (!Array.isArray(value)) {
     return [];
@@ -57,11 +62,11 @@ export function getAttachments(value: unknown, excludeInternalRead = false): Att
   const result: Attachment[] = [];
   for (const item of value) {
     if (typeof item === 'string') {
-      const path = item.replace(/^file:\/\//, '').replace(/^\/+/, '').trim();
+      const path = item.replace(/^file:\/\//, '').trim();
       if (!path || (excludeInternalRead && isInternalReadAttachmentPath(path))) continue;
       const imageLike = /\.(apng|avif|bmp|gif|jpe?g|png|svg|webp)$/i.test(path);
       result.push({
-        name: path.split('/').pop() || (imageLike ? '图片' : '附件'),
+        name: attachmentName(path),
         type: imageLike ? 'image' : 'file',
         path,
         mime_type: imageLike ? 'image/*' : undefined,
@@ -74,13 +79,14 @@ export function getAttachments(value: unknown, excludeInternalRead = false): Att
     const url = getString(record.url).trim();
     if (!path && !url) continue;
     if (excludeInternalRead && path && isInternalReadAttachmentPath(path)) continue;
+    const mimeType = getString(record.mime_type) || undefined;
     result.push({
-      name: getString(record.name) || (path || url).split('/').pop() || '附件',
+      name: getString(record.name) || attachmentName(path || url),
       size: getNumber(record.size),
       url: url || undefined,
-      type: getString(record.type) || undefined,
+      type: getString(record.type) || (mimeType?.startsWith('image/') ? 'image' : undefined),
       path: path || undefined,
-      mime_type: getString(record.mime_type) || undefined,
+      mime_type: mimeType,
     });
   }
   return result;
@@ -103,6 +109,14 @@ export function getUserMessageId(conversationId: string, inboundSeq: number): st
 
 export function getAssistantMessageId(conversationId: string, turnKey: string): string {
   return `message:${conversationId}:assistant:${turnKey}`;
+}
+
+// The first fragment identifies its block. The log/dedupe window already
+// tracks every transient event. Keep durable delivery IDs for notifications.
+export function recordEvent(ids: string[], event: SupervisorEvent): string[] {
+  const id = getEventId(event);
+  if (ids.length && (event.type === 'stream_delta' || event.type === 'tool_call_delta' || ids[ids.length - 1] === id)) return ids;
+  return appendUnique(ids, id);
 }
 
 export function appendUnique<T>(items: readonly T[], ...incoming: T[]): T[] {

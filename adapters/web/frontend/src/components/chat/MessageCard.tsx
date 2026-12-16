@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 // [2026-05-31] MessageCard is the unified v2 renderer for normalized chat messages.
 // Why: Step 2B replaces the old MessageBubble plus StreamPreview split with one replayable
 // message surface. How: derive header, role styling, streaming indicator, ordered block
@@ -19,6 +19,7 @@ interface MessageCardProps {
   prevRole?: WsMessage['role'];
   nextRole?: WsMessage['role'];
   isLastUserMessage?: boolean;
+  workOnly?: boolean;
 }
 
 const ROLE_LABELS: Record<Exclude<MessageRole, 'dispatch_callback'>, string> = {
@@ -91,17 +92,24 @@ function getStatusClassName(status: MessageStatus): string {
   return 'text-[var(--duties-tertiary)]';
 }
 
-function formatTime(value: string): string {
+const messageTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
+
+export function formatTime(value: string): string {
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' }).format(date);
+  return Number.isNaN(date.getTime()) ? value : messageTime.format(date);
+}
+
+// Background tools share a table with the visible session. Ignore unrelated changes.
+export function sameMessageTools(message: WsMessage, before: MessageCardProps['toolsById'], after: MessageCardProps['toolsById']) {
+  return before === after || message.blocks.every(block =>
+    block.kind !== 'tool' || block.toolIds.every(id => before[id] === after[id]));
 }
 
 // ponytail: user message retry/edit lives in the message_retry plugin since
 // 2026-08-23 (message_footer slot). upgrade path: keep the slot data payload
 // (messageId/role/sessionId/editable/text) stable; the plugin renders the UI.
 
-export const MessageCard = ({ message, toolsById, prevRole, nextRole, isLastUserMessage }: MessageCardProps) => {
+export const MessageCard = memo(function MessageCard({ message, toolsById, prevRole, nextRole, isLastUserMessage, workOnly }: MessageCardProps) {
   const roleStyle = ROLE_STYLES[message.role];
   const active = isActiveStatus(message.status);
   const attachments = message.attachments ?? [];
@@ -135,6 +143,7 @@ export const MessageCard = ({ message, toolsById, prevRole, nextRole, isLastUser
   // header row entirely for continuation cards. Purpose: adjacent assistant cards
   // merge visually while keeping separate data structures underneath.
   const isAssistant = message.role === 'assistant';
+  if (workOnly && !message.blocks.some(block => block.kind !== 'text')) return null;
   const continuedFromPrev = isAssistant && prevRole === 'assistant';
   const continuesIntoNext = isAssistant && nextRole === 'assistant';
   const borderClass = continuesIntoNext ? '' : 'border-b border-[var(--duties-border)]';
@@ -225,6 +234,7 @@ export const MessageCard = ({ message, toolsById, prevRole, nextRole, isLastUser
               // Purpose: reply/finish/ask text is the authoritative user-facing output;
               // free prose is internal LLM reasoning noise.
               if (block.kind !== 'text') return true;
+              if (workOnly) return false;
               const hasIntermediateText = message.blocks.some(
                 (b) => b.kind === 'text' && (b as TextBlock).delivery === 'intermediate',
               );
@@ -249,12 +259,15 @@ export const MessageCard = ({ message, toolsById, prevRole, nextRole, isLastUser
           </button>
         )}
 
-        <AttachmentList attachments={attachments} sessionId={message.sessionId} />
+        {!workOnly && <AttachmentList attachments={attachments} sessionId={message.sessionId} />}
 
       </div>
     </article>
   );
-};
+}, (prev, next) => prev.message === next.message && prev.prevRole === next.prevRole
+  && prev.nextRole === next.nextRole && prev.workOnly === next.workOnly
+  && prev.isLastUserMessage === next.isLastUserMessage
+  && sameMessageTools(next.message, prev.toolsById, next.toolsById));
 
 // [AutoC 2026-08-24] Per-message copy button. Why: copying message text is a
 // host-level capability every message needs, not a plugin concern. How:

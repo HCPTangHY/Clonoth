@@ -12,15 +12,15 @@ interface WelcomePageProps {
 }
 
 export const WelcomePage = ({ composer }: WelcomePageProps) => {
-  const { activeNodeId, entryNodeId, activeEffectiveModel, availableNodes, pendingProviderOverride } = useSettingsStore();
+  const { pendingEntryNodeId, entryNodeId, defaultNodeId, globalModel, availableNodes, pendingProviderOverride } = useSettingsStore();
   const [configFocus, setConfigFocus] = useState<'node' | 'model' | null>(null);
 
-  const displayNodeId = activeNodeId || entryNodeId || '';
+  const displayNodeId = pendingEntryNodeId || entryNodeId || defaultNodeId;
   const activeNode = availableNodes.find((n) => n.id === displayNodeId);
   const pendingModel = pendingProviderOverride && typeof pendingProviderOverride === 'object' && 'model' in pendingProviderOverride
     ? String(pendingProviderOverride.model || '')
     : '';
-  const displayModel = pendingModel || activeEffectiveModel || '(默认)';
+  const displayModel = pendingModel || globalModel || '(默认)';
 
   return (
     <>

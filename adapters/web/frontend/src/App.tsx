@@ -12,13 +12,17 @@ import { useEffect } from 'react';
 
 import { checkHealth, resetConversation } from './api/supervisorClient';
 import { LoginPage } from './components/auth/LoginPage';
+import { desktopWindowId, needsServer, tokenKey } from './api/connection';
+import { reportWindowContext } from './store/desktopWindow';
+import { ServerPicker } from './components/auth/ServerPicker';
 import { AppLayout } from './components/layout';
 import { PluginStyles } from './components/plugins/PluginStyles';
 import { SetupWizard } from './components/setup/SetupWizard';
 import { useChat } from './hooks/useChat';
 import { useChatStore } from './store/chatStore';
+import { unreadCount } from './store/notifications';
 import { usePluginsStore } from './store/pluginsStore';
-import { installPluginEditorBus } from './store/pluginRuntime';
+
 import { useSettingsStore } from './store/settingsStore';
 import { useViewStore } from './store/viewStore';
 import type { Attachment } from './types';
@@ -33,11 +37,17 @@ const MainApp = () => {
   // messages. Why: tool blocks store stable tool ids, not full tool objects. How:
   // subscribe to toolExecutionsById directly from chatStore. Purpose: preserve the
   // reducer-owned data model without reintroducing legacy streamPreview state.
+  const attentionCount = useChatStore(unreadCount);
+  useEffect(() => {
+    const title = document.title;
+    if (attentionCount) document.title = `(${attentionCount}) ${title}`;
+    return () => { document.title = title; };
+  }, [attentionCount]);
   const toolsById = useChatStore((state) => state.toolExecutionsById);
   const viewingChildSessionId = useChatStore((state) => state.viewingChildSessionId);
   const childNodes = useChatStore((state) => state.childNodes);
   const exitChildSession = useChatStore((state) => state.exitChildSession);
-  const { activeNodeId, entryNodeId, pendingProviderOverride, setPendingProviderOverride } = useSettingsStore();
+  const { pendingProviderOverride, setPendingProviderOverride } = useSettingsStore();
   const viewMode = useViewStore(state => state.viewMode);
   // [AutoC 2026-08-26] 订阅 panelOverlay：overlay 开关必须立即反映到布局。
   // 此前 viewRegistry.rightOverlay 用 getState() 命令式读取，没有任何订阅者，
@@ -52,9 +62,7 @@ const MainApp = () => {
   // 后，右栏必须在本次状态变化中立即渲染（与 panelOverlay 同类响应性修复）。
   const pluginEditorTarget = usePluginsStore(state => state.pluginEditorTarget);
   void pluginEditorTarget;
-  useEffect(() => {
-    installPluginEditorBus();
-  }, []);
+
   const viewingChildNode = viewingChildSessionId ? childNodes[viewingChildSessionId] : undefined;
   const activeSessionId = viewingChildSessionId || activeConversation?.sessionId || '';
   // [2026-06-03] Why: child-session navigation renders a different chat stream while
@@ -106,13 +114,12 @@ const MainApp = () => {
   }, [setConnected]);
 
   const handleSend = async (text: string, attachments?: Attachment[]) => {
-    const nodeId = activeNodeId || entryNodeId || undefined;
     // [2026-06-16] Pass the welcome-page model selection so the backend applies it
     // during session creation, before the first task runs.
     const override = pendingProviderOverride && Object.keys(pendingProviderOverride).length > 0
       ? pendingProviderOverride
       : null;
-    await sendMessage(text, attachments, nodeId, override);
+    await sendMessage(text, attachments, undefined, override);
     if (override) setPendingProviderOverride(null);
   };
 
@@ -152,6 +159,7 @@ const MainApp = () => {
           <style> tags; null component keeps it out of layout flow. */}
       <PluginStyles />
       <AppLayout
+        attentionCount={attentionCount}
         composer={view.composer?.(viewContext)}
         header={view.header(viewContext)}
         mainTop={view.mainTop?.(viewContext)}
@@ -167,7 +175,39 @@ const MainApp = () => {
 };
 
 const App = () => {
-  const { isAuthenticated, needsSetup } = useSettingsStore();
+  const { isAuthenticated, needsSetup, sessionWorkspaceName } = useSettingsStore();
+  useEffect(reportWindowContext, [isAuthenticated, sessionWorkspaceName]);
+  useEffect(() => {
+    if (!desktopWindowId) return;
+    const syncLogin = () => {
+      // Read the latest value in case several storage events arrived together.
+      const token = localStorage.getItem(tokenKey);
+      if (useSettingsStore.getState().adminToken === token) return;
+      useChatStore.getState().resetState();
+      // Never write the changed token back. Stop downloads and clear the old
+      // account immediately, then let LoginPage verify the new token on load.
+      useSettingsStore.setState({ ...useSettingsStore.getInitialState(), adminToken: token });
+      reportWindowContext();
+      window.location.reload();
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea === localStorage && (event.key === tokenKey || event.key === null)) syncLogin();
+    };
+    window.addEventListener('storage', onStorage);
+    syncLogin();
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+  if (needsServer) return (
+    <main className="flex h-dvh items-start justify-center overflow-y-auto bg-[var(--duties-bg)] p-4 text-[var(--duties-text)]">
+      <section className="my-auto w-full max-w-md border border-[var(--duties-border)] bg-[var(--duties-panel)] p-6">
+        <h1 className="flex items-center gap-3 font-mono text-xl font-semibold tracking-[-0.04em]">
+          <img alt="" className="h-11 w-11 rounded-lg" src={`${import.meta.env.BASE_URL}logo-sm.jpg`} />
+          Clonoth
+        </h1>
+        <ServerPicker />
+      </section>
+    </main>
+  );
   if (!isAuthenticated) return <LoginPage />;
   if (needsSetup) return <SetupWizard />;
   return <MainApp />;

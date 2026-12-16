@@ -10,6 +10,11 @@
 // Run: npx esbuild test/offline.test.ts --bundle --platform=node --format=esm \
 //        --outfile=/tmp/clonoth-offline.mjs && node /tmp/clonoth-offline.mjs
 import assert from 'node:assert/strict';
+import { supervisorSocketUrl } from '../src/api/supervisorClient';
+
+assert.equal(supervisorSocketUrl('http://127.0.0.1:53127'), 'ws://127.0.0.1:53127/v1/ws');
+assert.equal(supervisorSocketUrl('https://agent.example:8443'), 'wss://agent.example:8443/v1/ws');
+assert.throws(() => supervisorSocketUrl('file:///app/web/index.html'));
 
 import { getChildNodeSessionId } from '../src/store/eventRouting';
 import {

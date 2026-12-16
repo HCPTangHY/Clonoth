@@ -30,7 +30,7 @@ import {
   isDispatchResultHistoryMessage,
 } from './chatTypes';
 import type { HistoryThinkingSegment, HistoryToolCall, HistoryToolResult } from './chatTypes';
-import { normalizeResponseInfo } from './eventReducerState';
+import { normalizeResponseInfo, scopedKey } from './eventReducerState';
 
 // ── Tool Argument Summary ──────────────────────────────────────────────────
 
@@ -93,8 +93,10 @@ function parseHistoryToolResult(message: StructuredMessage): HistoryToolResult {
     : mergeHistoryAttachments(
         normalizeHistoryAttachments(message),
         normalizeHistoryAttachmentList(message.tool_attachments, true),
-        extractHistoryAttachmentsFromValue(structured),
-        extractHistoryAttachmentsFromValue(rawContent),
+        ...(message.attachments || message.tool_attachments ? [] : [
+          extractHistoryAttachmentsFromValue(structured),
+          extractHistoryAttachmentsFromValue(rawContent),
+        ]),
       );
 
   return {
@@ -122,39 +124,36 @@ export function buildHistoryToolResultIndex(messages: readonly StructuredMessage
   return resultIndex;
 }
 
-function buildScopedHistoryToolResultMaps(
-  messages: readonly StructuredMessage[],
-): { byAssistantIndex: Map<number, Map<string, HistoryToolResult>>; fallback: Map<string, HistoryToolResult> } {
-  const byAssistantIndex = new Map<number, Map<string, HistoryToolResult>>();
-  const fallback = new Map<string, HistoryToolResult>();
-  let activeAssistantIndex: number | null = null;
-
-  for (let i = 0; i < messages.length; i++) {
-    const message = messages[i];
-    if (message.role === 'assistant') {
-      if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
-        activeAssistantIndex = i;
-        byAssistantIndex.set(i, new Map<string, HistoryToolResult>());
-      } else {
-        activeAssistantIndex = null;
+// Call ids may restart at call_1 every round. Associate each result with the
+// last unresolved call of that id, scoped by task when the backend provides it.
+function buildScopedHistoryToolResultMaps(messages: readonly StructuredMessage[]) {
+  const byAssistant = new Map<number, Map<string, HistoryToolResult>>();
+  const pending = new Map<string, number[]>();
+  for (const [index, row] of messages.entries()) {
+    if (row.role === 'assistant' && row.tool_calls?.length) {
+      byAssistant.set(index, new Map());
+      for (const call of row.tool_calls) {
+        if (!call.id) continue;
+        const owners = pending.get(call.id) || [];
+        owners.push(index);
+        pending.set(call.id, owners);
       }
-      continue;
-    }
-    if (message.role === 'tool' && message.tool_call_id) {
-      const parsed = parseHistoryToolResult(message);
-      if (activeAssistantIndex !== null) {
-        byAssistantIndex.get(activeAssistantIndex)?.set(message.tool_call_id, parsed);
-      } else {
-        fallback.set(message.tool_call_id, parsed);
+    } else if (row.role === 'tool' && row.tool_call_id) {
+      const owners = pending.get(row.tool_call_id);
+      if (!owners) continue;
+      for (let i = owners.length - 1; i >= 0; i--) {
+        const owner = messages[owners[i]];
+        if (row.source_task_id && owner.source_task_id && row.source_task_id !== owner.source_task_id) continue;
+        if (row.llm_request_id && owner.llm_request_id && row.llm_request_id !== owner.llm_request_id) continue;
+        byAssistant.get(owners[i])!.set(row.tool_call_id, parseHistoryToolResult(row));
+        owners.splice(i, 1);
+        break;
       }
-      continue;
-    }
-    if (message.role === 'user' && message.message_type !== 'tool_result_attachment') {
-      activeAssistantIndex = null;
+    } else if (row.role === 'user' && !row.is_preempt && row.message_type !== 'tool_result_attachment') {
+      pending.clear();
     }
   }
-
-  return { byAssistantIndex, fallback };
+  return byAssistant;
 }
 
 // ── History Tool Call Normalization ─────────────────────────────────────────
@@ -277,8 +276,11 @@ function normalizeHistoryAttachments(message: StructuredMessage): Attachment[] {
     attachments.push(attachment);
   };
 
+  // Explicit persisted attachments are the validated copies delivered over WS.
+  // An explicit empty list also matters: a rejected/missing path must not return.
   if (Array.isArray(message.attachments)) {
     for (const item of message.attachments) add(normalizeHistoryAttachmentItem(item, excludeInternalRead));
+    if (message.role === 'assistant') return attachments;
   }
 
   if (message.role === 'user' && !isToolBridge && Array.isArray(message.content)) {
@@ -320,11 +322,11 @@ function normalizeHistoryAttachments(message: StructuredMessage): Attachment[] {
       const args = isRecord(toolCall.arguments) ? toolCall.arguments : undefined;
       const paths = args?.attachment_paths;
       if (Array.isArray(paths)) {
-        for (const item of paths) add(isRecord(item) ? normalizeHistoryAttachmentItem(item) : normalizeHistoryAttachmentPath(item));
+        for (const item of paths) add(normalizeHistoryAttachmentItem(item, true));
       }
       const directAttachments = args?.attachments;
       if (Array.isArray(directAttachments)) {
-        for (const item of directAttachments) add(isRecord(item) ? normalizeHistoryAttachmentItem(item) : normalizeHistoryAttachmentPath(item));
+        for (const item of directAttachments) add(normalizeHistoryAttachmentItem(item, true));
       }
     }
   }
@@ -360,8 +362,8 @@ export function normalizeHistoryThinkingSegments(message: StructuredMessage): Hi
     if (!text.trim()) return null;
     return {
       text,
-      startedAt: typeof block.started_at === 'string' ? block.started_at : undefined,
-      endedAt: typeof block.ended_at === 'string' ? block.ended_at : undefined,
+      startedAt: block.started_at ?? block.startedAt,
+      endedAt: block.ended_at ?? block.endedAt,
     };
   };
 
@@ -395,7 +397,9 @@ export function extractControlToolText(toolCalls: readonly HistoryToolCall[]): {
   for (const toolCall of toolCalls) {
     if (!CONTROL_TOOL_NAMES.has(toolCall.name)) continue;
     const text = typeof toolCall.arguments?.text === 'string' ? toolCall.arguments.text : '';
-    if (text) return { text, toolName: toolCall.name };
+    if (text || toolCall.name !== 'switch_node') {
+      return { text, toolName: toolCall.name };
+    }
   }
   return { text: '' };
 }
@@ -523,63 +527,48 @@ export function createToolBlock(id: string, createdAt: string, toolIds: readonly
 
 // ── Message CRUD ───────────────────────────────────────────────────────────
 
-export function appendHistoryMessage(
-  state: ChatState, message: WsMessage, tools: readonly ToolExecution[],
-  prepend = false,
-): ChatState {
-  const order = state.messageOrderByConversation[message.conversationId] || [];
-  const nextToolExecutionsById = { ...state.toolExecutionsById };
-  const nextToolExecutionOrder = [...state.toolExecutionOrder];
-  const nextToolStableIdByExternalId = { ...state.toolStableIdByExternalId };
-  const nextAssistantMessageByTurn = { ...state.assistantMessageByTurn };
-  const nextTaskTurnKeys = { ...state.taskTurnKeys };
+// Copy each lookup table once per page. Cloning the global tool and message
+// tables for every row makes rebuilding a long conversation quadratic.
+function historyDraft(state: ChatState, conversationId: string) {
+  return {
+    ...state,
+    messagesById: { ...state.messagesById },
+    messageOrderByConversation: { ...state.messageOrderByConversation,
+      [conversationId]: [...(state.messageOrderByConversation[conversationId] || [])] },
+    toolExecutionsById: { ...state.toolExecutionsById },
+    toolExecutionOrder: [...state.toolExecutionOrder],
+    toolStableIdByExternalId: { ...state.toolStableIdByExternalId },
+    toolStableIdByIndex: { ...state.toolStableIdByIndex },
+    assistantMessageByTurn: { ...state.assistantMessageByTurn },
+    taskTurnKeys: { ...state.taskTurnKeys },
+  };
+}
 
+function appendHistoryMessage(
+  state: ReturnType<typeof historyDraft>, message: WsMessage, tools: readonly ToolExecution[],
+): void {
+  const { assistantMessageByTurn, taskTurnKeys } = state;
   for (const tool of tools) {
-    nextToolExecutionsById[tool.stableId] = tool;
-    if (!nextToolExecutionOrder.includes(tool.stableId)) nextToolExecutionOrder.push(tool.stableId);
-    if (tool.id) {
-      nextToolStableIdByExternalId[`${message.id}|external:${tool.id}`] = tool.stableId;
-    }
+    if (!state.toolExecutionsById[tool.stableId]) state.toolExecutionOrder.push(tool.stableId);
+    state.toolExecutionsById[tool.stableId] = tool;
+    if (tool.index !== undefined) state.toolStableIdByIndex[`${message.id}|index:${tool.index}`] = tool.stableId;
+    if (tool.id) state.toolStableIdByExternalId[`${message.id}|external:${tool.id}`] = tool.stableId;
   }
 
   if (message.role === 'assistant' && message.status === 'running_tools') {
     const { taskId, inboundSeq, llmRequestId } = message.source;
-    if (llmRequestId) {
-      if (inboundSeq !== undefined) {
-        nextAssistantMessageByTurn[`inbound:${inboundSeq}:llm:${llmRequestId}`] = message.id;
-      }
-      if (taskId) {
-        nextAssistantMessageByTurn[`task:${taskId}:llm:${llmRequestId}`] = message.id;
-      }
-      nextAssistantMessageByTurn[`session:${message.sessionId}:llm:${llmRequestId}`] = message.id;
-    }
-    if (taskId) {
-      const turnKey = `task:${taskId}`;
-      nextAssistantMessageByTurn[turnKey] = message.id;
-      nextTaskTurnKeys[taskId] = turnKey;
+    const key = (value: string) => scopedKey(message.conversationId, value);
+    const binding = taskId ? key(`task:${taskId}`) : inboundSeq !== undefined ? key(`inbound:${inboundSeq}`) : undefined;
+    const turnKey = llmRequestId ? key(`llm:${llmRequestId}`) : binding;
+    if (turnKey) {
+      assistantMessageByTurn[turnKey] = message.id;
+      if (binding) taskTurnKeys[binding] = turnKey;
     }
   }
 
-  let nextOrder: string[];
-  if (order.includes(message.id)) {
-    nextOrder = [...order];
-  } else {
-    nextOrder = prepend ? [message.id, ...order] : [...order, message.id];
-  }
-
-  return {
-    ...state,
-    messagesById: { ...state.messagesById, [message.id]: message },
-    messageOrderByConversation: {
-      ...state.messageOrderByConversation,
-      [message.conversationId]: nextOrder,
-    },
-    assistantMessageByTurn: nextAssistantMessageByTurn,
-    taskTurnKeys: nextTaskTurnKeys,
-    toolExecutionsById: nextToolExecutionsById,
-    toolExecutionOrder: nextToolExecutionOrder,
-    toolStableIdByExternalId: nextToolStableIdByExternalId,
-  };
+  const order = state.messageOrderByConversation[message.conversationId] as string[];
+  if (!state.messagesById[message.id] || !order.includes(message.id)) order.push(message.id);
+  state.messagesById[message.id] = message;
 }
 
 export function removeConversationMessages(state: ChatState, conversationId: string): ChatState {
@@ -607,7 +596,17 @@ export function removeConversationMessages(state: ChatState, conversationId: str
     if (removedMessageIds.has(location.messageId)) delete approvalBlockById[approvalId];
   }
 
-  return { ...state, messagesById, messageOrderByConversation, toolExecutionsById, toolExecutionOrder, approvalBlockById };
+  const retained = (index: Readonly<Record<string, string>>, targets: Readonly<Record<string, unknown>>) =>
+    Object.fromEntries(Object.entries(index).filter(([, id]) => targets[id]));
+  const assistantMessageByTurn = retained(state.assistantMessageByTurn, messagesById);
+  return {
+    ...state, messagesById, messageOrderByConversation, toolExecutionsById, toolExecutionOrder, approvalBlockById,
+    assistantMessageByTurn,
+    taskTurnKeys: retained(state.taskTurnKeys, assistantMessageByTurn),
+    userMessageByInboundSeq: retained(state.userMessageByInboundSeq, messagesById),
+    toolStableIdByExternalId: retained(state.toolStableIdByExternalId, toolExecutionsById),
+    toolStableIdByIndex: retained(state.toolStableIdByIndex, toolExecutionsById),
+  };
 }
 
 // ── Content Deduplication Helpers ──────────────────────────────────────────
@@ -623,9 +622,9 @@ function getMessageTextForHistoryDedupe(message: WsMessage): string {
     .join('\n');
 }
 
-function createHistoryContentSignature(role: WsMessage['role'], text: string): string | undefined {
-  const compact = collapseForPreview(text);
-  return compact ? `${role}:${compact}` : undefined;
+function createHistoryContentSignature(role: WsMessage['role'], text: string, attachments: readonly Attachment[]): string | undefined {
+  const files = attachments.map(item => item.path || item.url || item.name).sort();
+  return text || files.length ? JSON.stringify([role, text, files]) : undefined;
 }
 
 // ── Main Hydration Function ────────────────────────────────────────────────
@@ -635,13 +634,17 @@ export function hydrateStructuredHistory(
   sessionId: string,
   conversationId: string,
   history: readonly StructuredMessage[],
-  preserveExistingMessages = false,
+  preserveExistingMessages: boolean | 'prepend' = false,
 ): ChatState {
   const scopedResults = buildScopedHistoryToolResultMaps(history);
-  let nextState = preserveExistingMessages ? state : removeConversationMessages(state, conversationId);
+  const nextState = historyDraft(preserveExistingMessages ? state : removeConversationMessages(state, conversationId), conversationId);
   const existingSourceIds = new Set<string>();
+  const existingBySource = new Map<string, WsMessage>();
   const existingMessageIds = new Set<string>();
-  const existingContentSignatures = new Set<string>();
+  const existingContent = new Map<string, WsMessage[]>();
+  const liveRequests = new Map<string, WsMessage>();
+  const matched = new Set<string>();
+  const incomingOrder: string[] = [];
   const unmatchedLivePreemptCounts = new Map<string, number>();
   const historyPrefix = `history:${sessionId}:`;
 
@@ -678,7 +681,10 @@ export function hydrateStructuredHistory(
       if (!existingMessage) continue;
       existingMessageIds.add(existingMessage.id);
       for (const eventId of existingMessage.eventIds || []) {
-        if (eventId.startsWith(historyPrefix)) existingSourceIds.add(eventId);
+        if (eventId.startsWith(historyPrefix)) {
+          existingSourceIds.add(eventId);
+          existingBySource.set(eventId, existingMessage);
+        }
       }
       for (const block of existingMessage.blocks) {
         let blockFromHistory = false;
@@ -695,8 +701,18 @@ export function hydrateStructuredHistory(
           }
         }
       }
-      const signature = createHistoryContentSignature(existingMessage.role, getMessageTextForHistoryDedupe(existingMessage));
-      if (signature) existingContentSignatures.add(signature);
+      if (existingMessage.hydratedFromHistory) continue;
+      if (existingMessage.role === 'assistant' && existingMessage.source.llmRequestId) {
+        liveRequests.set(existingMessage.source.llmRequestId, existingMessage);
+      }
+      // A previous page can contain the same text as a later live message.
+      // Only source and request IDs can establish an overlap during pagination.
+      if (preserveExistingMessages === 'prepend') continue;
+      const signature = createHistoryContentSignature(existingMessage.role, getMessageTextForHistoryDedupe(existingMessage), existingMessage.attachments || []);
+      if (signature) {
+        if (!existingContent.has(signature)) existingContent.set(signature, []);
+        existingContent.get(signature)!.push(existingMessage);
+      }
     }
   }
 
@@ -705,29 +721,59 @@ export function hydrateStructuredHistory(
     messageId: string,
     role: WsMessage['role'],
     text: string,
+    source?: StructuredMessage,
+    attachments: Attachment[] = [],
+    tools: readonly ToolExecution[] = [],
   ): boolean => {
     if (!preserveExistingMessages) return false;
-    if (existingSourceIds.has(sourceEventId) || existingMessageIds.has(messageId)) return true;
-    const signature = createHistoryContentSignature(role, text);
-    return Boolean(signature && existingContentSignatures.has(signature));
+    const previous = existingBySource.get(sourceEventId) || nextState.messagesById[messageId];
+    // Prefer the request identifier. Older records lack it, so match their
+    // complete text and attachment identities one-to-one, never just a preview.
+    const requestId = role === 'assistant' ? source?.llm_request_id : undefined;
+    const signature = existingContent.size ? createHistoryContentSignature(role, text, attachments) : undefined;
+    const live = previous || (requestId && liveRequests.get(requestId)) || (signature && existingContent.get(signature)?.find(item =>
+      !matched.has(item.id) && !(requestId && item.source.llmRequestId)
+      && !(source?.source_task_id && item.source.taskId && source.source_task_id !== item.source.taskId)
+      && !(source?.source_inbound_seq && item.source.inboundSeq && source.source_inbound_seq !== item.source.inboundSeq)));
+    if (!live) return false;
+    if (matched.has(live.id)) return !!previous;
+    matched.add(live.id);
+    incomingOrder.push(live.id);
+    const current = nextState.messagesById[live.id];
+    // An in-flight card may have missed tool_call_end during a disconnect.
+    // Reconcile only the same invocation and retain the live block identity.
+    for (const result of tools) {
+      if (!result.id || result.status === 'running' || result.rawInline === undefined) continue;
+      const stableId = nextState.toolStableIdByExternalId[`${live.id}|external:${result.id}`];
+      const tool = nextState.toolExecutionsById[stableId];
+      if (!tool || tool.name !== result.name || ['success', 'error', 'cancelled'].includes(tool.status)) continue;
+      nextState.toolExecutionsById[stableId] = {
+        ...tool, status: result.status, result: result.result, rawInline: result.rawInline,
+        format: result.format, attachments: result.attachments, elapsedMs: result.elapsedMs,
+        rejected: result.rejected, rejectionCode: result.rejectionCode, hidden: result.hidden,
+      };
+    }
+    const finishedTools = tools.length > 0 && tools.every(t => t.rawInline !== undefined)
+      && current.blocks.every(block => block.kind !== 'tool' || block.toolIds.every(id =>
+        ['success', 'error', 'cancelled'].includes(nextState.toolExecutionsById[id]?.status)));
+    nextState.messagesById[live.id] = {
+      ...current,
+      status: finishedTools && (current.status === 'running_tools' || current.status === 'awaiting_approval')
+        ? 'completed' : current.status,
+      eventIds: previous ? current.eventIds : [...current.eventIds, sourceEventId],
+      attachments: Array.isArray(source?.attachments) || !current.attachments?.length ? attachments : current.attachments,
+    };
+    return true;
   };
 
   const rememberHydratedHistoryMessage = (sourceEventId: string, messageId: string) => {
     if (!preserveExistingMessages) return;
+    if (nextState.messagesById[messageId]) incomingOrder.push(messageId);
     existingSourceIds.add(sourceEventId);
     existingMessageIds.add(messageId);
   };
 
-  let accumulatedThinking: HistoryThinkingSegment[] = [];
-  let accumulatedTools: ToolExecution[] = [];
-  let accumulatedCreatedAt = '';
   let pendingTurnAttachments: Attachment[] = [];
-
-  const resetAccumulatedAssistant = () => {
-    accumulatedThinking = [];
-    accumulatedTools = [];
-    accumulatedCreatedAt = '';
-  };
 
   const flushPendingTurnAttachmentsToLastAssistant = () => {
     if (pendingTurnAttachments.length === 0) return;
@@ -736,15 +782,9 @@ export function hydrateStructuredHistory(
       const candidate = nextState.messagesById[order[k]];
       if (!candidate) continue;
       if (candidate.role === 'assistant') {
-        nextState = {
-          ...nextState,
-          messagesById: {
-            ...nextState.messagesById,
-            [candidate.id]: {
-              ...candidate,
-              attachments: mergeHistoryAttachments(candidate.attachments || [], pendingTurnAttachments),
-            },
-          },
+        nextState.messagesById[candidate.id] = {
+          ...candidate,
+          attachments: mergeHistoryAttachments(candidate.attachments || [], pendingTurnAttachments),
         };
         pendingTurnAttachments = [];
         return;
@@ -760,26 +800,20 @@ export function hydrateStructuredHistory(
     currentTools: readonly ToolExecution[],
     completionType?: WsMessage['completionType'],
   ) => {
-    const createdAt = sourceMessage.created_at || accumulatedCreatedAt || new Date().toISOString();
+    const createdAt = sourceMessage.created_at || new Date().toISOString();
     const messageId = `message:${conversationId}:history:${sourceMessage.id || nextState.messageOrderByConversation[conversationId]?.length || 0}`;
     const historyEventId = getHistoryEventId(sessionId, sourceMessage.id, messageId);
-    if (shouldSkipPreservedHistoryMessage(historyEventId, messageId, 'assistant', text)) {
-      resetAccumulatedAssistant();
-      return;
-    }
-    const thinkingSegments = [
-      ...accumulatedThinking,
-      ...normalizeHistoryThinkingSegments(sourceMessage),
-    ].filter((item) => item.text.trim());
-    const tools = [...accumulatedTools, ...currentTools].map((tool) => ({
+    const thinkingSegments = normalizeHistoryThinkingSegments(sourceMessage);
+    const tools = currentTools.map((tool) => ({
       ...tool,
+      llmRequestId: sourceMessage.llm_request_id,
       messageId,
     }));
+    const saved = tools.filter(tool => CONTROL_TOOL_NAMES.has(tool.name)).flatMap(tool => tool.attachments || []);
     const ownAttachments = mergeHistoryAttachments(
-      ...tools
-        .filter((tool) => !INTERNAL_READ_ATTACHMENT_TOOLS.has(tool.name))
-        .map((tool) => tool.attachments || []),
-      normalizeHistoryAttachments(sourceMessage),
+      saved.length && !sourceMessage.attachments ? saved : normalizeHistoryAttachments(sourceMessage),
+      ...tools.filter(tool => !INTERNAL_READ_ATTACHMENT_TOOLS.has(tool.name) && !CONTROL_TOOL_NAMES.has(tool.name))
+        .map(tool => tool.attachments || []),
     );
     const isFoldedIntermediateWorkCard = !completionType && !text.trim() && tools.length > 0;
     let attachments: Attachment[] = [];
@@ -790,6 +824,9 @@ export function hydrateStructuredHistory(
     } else {
       attachments = mergeHistoryAttachments(pendingTurnAttachments, ownAttachments);
       pendingTurnAttachments = [];
+    }
+    if (shouldSkipPreservedHistoryMessage(historyEventId, messageId, 'assistant', text, sourceMessage, attachments, tools)) {
+      return;
     }
     const rawResponseInfo = normalizeResponseInfo(sourceMessage.response_info);
     const retryNotices = (rawResponseInfo?.notices || []).filter(
@@ -873,23 +910,8 @@ export function hydrateStructuredHistory(
       ...(completionType && { completionType }),
     };
 
-    nextState = appendHistoryMessage(nextState, message, tools.map((tool) => ({
-      ...tool,
-      eventIds: [`history:${sessionId}:${messageId}:tool:${tool.index ?? 0}`],
-    })));
-    const _stored = nextState.messagesById[messageId];
+    appendHistoryMessage(nextState, message, tools);
     rememberHydratedHistoryMessage(historyEventId, messageId);
-    resetAccumulatedAssistant();
-  };
-
-  const flushDanglingAssistant = () => {
-    if (accumulatedThinking.length === 0 && accumulatedTools.length === 0) return;
-    pushAssistantMessage({
-      id: `dangling-${nextState.messageOrderByConversation[conversationId]?.length || 0}`,
-      role: 'assistant',
-      content: '',
-      created_at: accumulatedCreatedAt || new Date().toISOString(),
-    }, '', []);
   };
 
   for (let msgIdx = 0; msgIdx < history.length; msgIdx++) {
@@ -900,7 +922,6 @@ export function hydrateStructuredHistory(
       || message.message_type === 'cancelled'
       || message.message_type === 'summary'
     ) {
-      flushDanglingAssistant();
       flushPendingTurnAttachmentsToLastAssistant();
 
       const createdAt = message.created_at || new Date().toISOString();
@@ -937,7 +958,7 @@ export function hydrateStructuredHistory(
           eventIds: [historyEventId],
           hydratedFromHistory: true,
         };
-        nextState = appendHistoryMessage(nextState, wsMessage, []);
+        appendHistoryMessage(nextState, wsMessage, []);
         rememberHydratedHistoryMessage(historyEventId, messageId);
         continue;
       }
@@ -971,7 +992,7 @@ export function hydrateStructuredHistory(
           eventIds: [historyEventId],
           hydratedFromHistory: true,
         };
-        nextState = appendHistoryMessage(nextState, wsMessage, []);
+        appendHistoryMessage(nextState, wsMessage, []);
         rememberHydratedHistoryMessage(historyEventId, messageId);
         continue;
       }
@@ -1006,14 +1027,13 @@ export function hydrateStructuredHistory(
           eventIds: [historyEventId],
           hydratedFromHistory: true,
         };
-        nextState = appendHistoryMessage(nextState, wsMessage, []);
+        appendHistoryMessage(nextState, wsMessage, []);
         rememberHydratedHistoryMessage(historyEventId, messageId);
       }
       continue;
     }
 
     if (message.role === 'user') {
-      flushDanglingAssistant();
 
       const createdAt = message.created_at || new Date().toISOString();
       const messageId = `message:${conversationId}:history:${message.id || `user-${nextState.messageOrderByConversation[conversationId]?.length || 0}`}`;
@@ -1034,16 +1054,10 @@ export function hydrateStructuredHistory(
             targetMsg && (targetMsg.completionType || targetMsg.blocks.some((b) => b.kind === 'text' && b.text.trim())),
           );
           if (targetMsg && targetHasVisibleReply) {
-            nextState = {
-              ...nextState,
-              messagesById: {
-                ...nextState.messagesById,
-                [targetMsg.id]: {
-                  ...targetMsg,
-                  attachments: mergeHistoryAttachments(targetMsg.attachments || [], attachments),
-                  eventIds: [...targetMsg.eventIds, historyEventId],
-                },
-              },
+            nextState.messagesById[targetMsg.id] = {
+              ...targetMsg,
+              attachments: mergeHistoryAttachments(targetMsg.attachments || [], attachments),
+              eventIds: [...targetMsg.eventIds, historyEventId],
             };
           } else {
             pendingTurnAttachments = mergeHistoryAttachments(pendingTurnAttachments, attachments);
@@ -1107,16 +1121,10 @@ export function hydrateStructuredHistory(
             const nextEventIds = targetMsg.eventIds.includes(historyEventId)
               ? targetMsg.eventIds
               : [...targetMsg.eventIds, historyEventId];
-            nextState = {
-              ...nextState,
-              messagesById: {
-                ...nextState.messagesById,
-                [targetMsg.id]: {
-                  ...targetMsg,
-                  blocks: [...targetMsg.blocks, noticeBlock],
-                  eventIds: nextEventIds,
-                },
-              },
+            nextState.messagesById[targetMsg.id] = {
+              ...targetMsg,
+              blocks: [...targetMsg.blocks, noticeBlock],
+              eventIds: nextEventIds,
             };
           }
           rememberHydratedHistoryMessage(historyEventId, messageId);
@@ -1127,7 +1135,7 @@ export function hydrateStructuredHistory(
           continue;
         }
       }
-      if (shouldSkipPreservedHistoryMessage(historyEventId, messageId, hydratedRole, text)) continue;
+      if (shouldSkipPreservedHistoryMessage(historyEventId, messageId, hydratedRole, text, message, attachments)) continue;
       const userBlocks: RenderBlock[] = [createTextBlock(`${messageId}|block:text:history`, createdAt, text)];
       const wsMessage: WsMessage = {
         id: messageId,
@@ -1157,7 +1165,7 @@ export function hydrateStructuredHistory(
         eventIds: [historyEventId],
         hydratedFromHistory: true,
       };
-      nextState = appendHistoryMessage(nextState, wsMessage, []);
+      appendHistoryMessage(nextState, wsMessage, []);
       rememberHydratedHistoryMessage(historyEventId, messageId);
       continue;
     }
@@ -1166,7 +1174,7 @@ export function hydrateStructuredHistory(
 
     const pendingMessageId = `message:${conversationId}|history-pending:${message.id || 'assistant'}`;
     const toolCalls = normalizeHistoryToolCalls(message.tool_calls);
-    const resultIndex = scopedResults.byAssistantIndex.get(msgIdx) || scopedResults.fallback;
+    const resultIndex = scopedResults.get(msgIdx) || new Map();
     const inFlightTail = isTailInFlightAssistantMessage(history, msgIdx);
     const currentTools = createHistoryToolExecutions(
       toolCalls,
@@ -1179,17 +1187,13 @@ export function hydrateStructuredHistory(
       inFlightTail,
     );
     const controlText = extractControlToolText(toolCalls);
-    const contentText = stringifyContent(message.content);
+    const contentText = getHistoryTextContent(message);
     const displayText = contentText.trim() ? contentText : controlText.text;
-    const hasControlTool = toolCalls.some((toolCall) => CONTROL_TOOL_NAMES.has(toolCall.name));
-
-    if (hasControlTool && controlText.text) {
-      flushDanglingAssistant();
-      const ctName = controlText.toolName;
+    const ctName = controlText.toolName;
+    if (ctName) {
       const ctType: WsMessage['completionType'] =
         ctName === 'finish' ? 'finish' : ctName === 'ask' ? 'ask' : (ctName === 'reply' || ctName === 'intermediate_reply') ? 'reply' : undefined;
-      const _dbgAtts = normalizeHistoryAttachments(message);
-      pushAssistantMessage(message, controlText.text, currentTools, ctType);
+      pushAssistantMessage(message, controlText.text || displayText, currentTools, ctType);
       continue;
     }
 
@@ -1199,12 +1203,33 @@ export function hydrateStructuredHistory(
     // be non-empty. A pure-text assistant message in JSONL means the engine
     // accepted it as a terminal response (hybrid implicit finish).
     const implicitFinishType: WsMessage['completionType'] | undefined =
-      displayText.trim() && toolCalls.length === 0 ? 'finish' : undefined;
+      (displayText.trim() || message.attachments?.length) && toolCalls.length === 0 ? 'finish' : undefined;
     pushAssistantMessage(message, displayText, currentTools, implicitFinishType);
   }
 
-  flushDanglingAssistant();
   flushPendingTurnAttachmentsToLastAssistant();
+  // Insert recovered gaps before their next matched live row, keeping a newer
+  // streaming tail in place when history arrived after socket activity.
+  if (preserveExistingMessages === true && incomingOrder.length) {
+    const prior = state.messageOrderByConversation[conversationId] || [];
+    const known = new Set(prior);
+    const before = new Map<string, string[]>();
+    let pending: string[] = [];
+    for (const id of incomingOrder) {
+      if (!known.has(id)) pending.push(id);
+      else if (pending.length) {
+        before.set(id, pending);
+        pending = [];
+      }
+    }
+    const order = prior.flatMap(id => [...(before.get(id) || []), id]);
+    // With no common anchor the only live cards may have arrived during the
+    // first request. Keep earlier history in front of that live tail.
+    const last = incomingOrder[incomingOrder.length - 1];
+    const first = prior[0];
+    const older = first && last && nextState.messagesById[last].createdAt < nextState.messagesById[first].createdAt;
+    nextState.messageOrderByConversation[conversationId] = [...new Set(older ? pending.concat(order) : order.concat(pending))];
+  }
   return {
     ...nextState,
     conversationIdsBySession: {

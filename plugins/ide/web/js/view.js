@@ -87,18 +87,16 @@ async function loadFileTab(tab) {
   renderStatusbar();
   let resp;
   try {
-    resp = await api('/sessions/' + encodeURIComponent(SESSION_ID)
-      + '/file?path=' + encodeURIComponent(tab.path));
+    resp = await readFile(tab.path);
   } catch (err) {
     if (activePath === tab.path) showStatus('加载失败：' + err.message);
     return;
   }
-  const ct = resp.headers.get('content-type') || '';
+  const ct = resp.type;
   const ext = extOf(tab.path);
   if (ct.startsWith('image/') || IMAGE_EXTS.has(ext)) {
-    const blob = await resp.blob();
     tab.kind = 'image';
-    tab.blobUrl = URL.createObjectURL(blob);
+    tab.blobUrl = URL.createObjectURL(resp);
   } else {
     const buf = await resp.arrayBuffer();
     if (buf.byteLength > MAX_TEXT_BYTES * 4) {
@@ -145,8 +143,7 @@ async function loadDiffTab(tab) {
   const filePath = tab.path.replace(/ \(diff\)$/, '');
   let resp;
   try {
-    resp = await api('/sessions/' + encodeURIComponent(SESSION_ID)
-      + '/file?path=' + encodeURIComponent(filePath));
+    resp = await readFile(filePath);
   } catch (err) {
     if (activePath === tab.path) showStatus('加载失败：' + err.message);
     return;

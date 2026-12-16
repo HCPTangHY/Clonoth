@@ -321,6 +321,7 @@ class AppConfigSecret(BaseModel):
 
 class AppConfigPublic(BaseModel):
     version: int = 1
+    default_entry_node_id: str = ""
     provider: str = "openai"
     openai: OpenAIConfigPublic
     # [2026-06-07] Why: the frontend Header needs to resolve the default model

@@ -501,7 +501,18 @@ async function check(name, test) { await test(); passed++; fs.writeSync(1, `PASS
       },
     });
     const mod = new vm.SourceTextModule(script, { context, identifier: apiPath });
-    await mod.link(() => { throw new Error('API has only erased type imports'); });
+    await mod.link(specifier => {
+      if (specifier === './connection') {
+        const file = path.resolve(path.dirname(apiPath), 'connection.ts');
+        return new vm.SourceTextModule(stripTypeScriptTypes(fs.readFileSync(file, 'utf8')), { context, identifier: file });
+      }
+      if (specifier === './hostAssets.json') {
+        return new vm.SyntheticModule(['default'], function () {
+          this.setExport('default', require(path.resolve(path.dirname(apiPath), specifier)));
+        }, { context });
+      }
+      throw new Error(`Unexpected API import ${specifier}`);
+    });
     await mod.evaluate();
     const api = mod.namespace;
     await api.postInbound({ conversation_key: 'web:one', text: '/goal pause', message_id: 'request-1' });

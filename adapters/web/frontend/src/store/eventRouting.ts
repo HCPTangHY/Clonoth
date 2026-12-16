@@ -10,6 +10,8 @@
 
 import type { SupervisorEvent } from '../types/chat';
 import type { ChatState, WsMessage } from '../types/message';
+import { getEventId } from './eventReducerPayload';
+import { stampEvent } from './eventReducerState';
 import type {
   ChatStoreState,
   ChildNodeState,
@@ -240,15 +242,10 @@ export function seedConversationRouteForEvent(
   if (isDispatchChildEvent(payload)) return state;
 
   const routeSessionIds = collectEventRouteSessionIds(event, payload);
+  if (routeSessionIds.every((sessionId) => state.conversationIdsBySession[sessionId] === conversationId)) return state;
   const conversationIdsBySession = { ...state.conversationIdsBySession };
-  let changed = false;
-  for (const sessionId of routeSessionIds) {
-    if (conversationIdsBySession[sessionId] !== conversationId) {
-      conversationIdsBySession[sessionId] = conversationId;
-      changed = true;
-    }
-  }
-  return changed ? { ...state, conversationIdsBySession } : state;
+  for (const sessionId of routeSessionIds) conversationIdsBySession[sessionId] = conversationId;
+  return { ...state, conversationIdsBySession };
 }
 
 // ── Child Node State ───────────────────────────────────────────────────────
@@ -374,30 +371,8 @@ export function appendAgentRouteEventLog(
   event: SupervisorEvent,
   conversationId: string,
 ): ChatStoreState {
-  const eventId = event.event_id || `${event.session_id}:${event.seq}:${event.type}`;
-  if (state.processedEventIds[eventId]) return state;
-  return {
-    ...state,
-    processedEventIds: { ...state.processedEventIds, [eventId]: true },
-    lastSeqBySession: {
-      ...state.lastSeqBySession,
-      [event.session_id]: Math.max(state.lastSeqBySession[event.session_id] || 0, event.seq || 0),
-    },
-    eventLog: [
-      ...state.eventLog,
-      {
-        id: `log:${eventId}`,
-        eventId,
-        seq: event.seq,
-        ts: event.ts,
-        sessionId: event.session_id,
-        conversationId,
-        type: event.type,
-        component: event.component,
-        payload: event.payload || {},
-      },
-    ].slice(-3000),
-  };
+  const routed = createReducerEventForConversation(event, getEventPayload(event), conversationId, true);
+  return stampEvent(state, routed, getEventId(event)) as ChatStoreState;
 }
 
 // ── Task Activity Tracking ─────────────────────────────────────────────────
@@ -448,12 +423,12 @@ export function updateTaskActivitiesByEvent(
 ): Record<string, TaskActivity> {
   const payload = getEventPayload(event);
   const keys = getTaskActivityKeys(event, payload);
-  if (keys.length === 0) return { ...current };
+  if (keys.length === 0) return current;
 
   const isTerminal = event.type === 'task_completed' || event.type === 'task_cancelled' || event.type === 'task_failed';
   const hasTaskId = Boolean(getStringValue(payload.task_id));
   const phase = getTaskActivityPhase(event, payload);
-  if (!isTerminal && !phase) return { ...current };
+  if (!isTerminal && !phase) return current;
 
   const next = { ...current };
   const lastEventAt = getTaskActivityTimestamp(event);
@@ -508,8 +483,8 @@ export function updateGeneratingByEvent(
   const shouldMarkDone = isTerminalTaskEvent(event) || isOutboundFinish;
   if (!shouldMarkActive && !shouldMarkDone) {
     return {
-      generatingBySession: { ...state.generatingBySession },
-      activeTaskBySession: { ...state.activeTaskBySession },
+      generatingBySession: state.generatingBySession,
+      activeTaskBySession: state.activeTaskBySession,
     };
   }
 
@@ -554,9 +529,9 @@ export function isConversationGenerating(
 // ── Conversation Sync After Event ──────────────────────────────────────────
 
 function getLastEventConversationId(state: ChatState, event: SupervisorEvent, fallbackConversationId: string): string {
-  const eventId = event.event_id || `${event.session_id}:${event.seq}:${event.type}`;
-  const logEntry = state.eventLog.find((entry) => entry.eventId === eventId);
-  return logEntry?.conversationId || fallbackConversationId;
+  const last = state.eventLog[state.eventLog.length - 1];
+  return last?.sessionId === event.session_id && last.eventId === getEventId(event)
+    ? last.conversationId || fallbackConversationId : fallbackConversationId;
 }
 
 function getSidebarSessionIdForEvent(

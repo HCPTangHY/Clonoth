@@ -146,7 +146,10 @@ function renderDiff(tab) {
 // 校正渐进测量造成的高度变化。Purpose: 切换标签页后滚动位置保持。
 function restoreEditorScroll(view, frac) {
   const apply = () => applyScrollFraction(view.scrollDOM, frac);
-  view.requestMeasure({ write: apply });
+  view.requestMeasure({
+    read: () => (view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight) * frac,
+    write: top => { view.scrollDOM.scrollTop = top; },
+  });
   requestAnimationFrame(() => {
     apply();
     requestAnimationFrame(apply);
@@ -268,7 +271,7 @@ function renderEditor(tab) {
 
 // [AutoC 2026-08-24] Markdown 渲染：marked 解析 + 本地 sanitize。
 // 文件可能由 AI 写入，渲染前剥离 script/iframe 等元素、on* 事件属性与
-// javascript: 链接，防止面板页内脚本执行（面板可访问 boot token）。
+// javascript: 链接，防止显示的文件借用面板接口执行操作。
 function sanitizeDom(root) {
   root.querySelectorAll('script,iframe,object,embed,form,link,meta,style').forEach((el) => el.remove());
   root.querySelectorAll('*').forEach((el) => {

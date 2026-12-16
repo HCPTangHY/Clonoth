@@ -4,7 +4,7 @@
 // How: map every ToolStatus to compact styling, show one-line summaries, and expose
 // structured arguments/results in a collapsible details panel. Purpose: keep tool
 // progress visible inside the same message timeline that owns the text output.
-import { useMemo, useState, type ReactNode } from 'react';
+import { createContext, memo, useContext, useMemo, useState, type ReactNode } from 'react';
 
 import { decideApproval } from '../../api/supervisorClient';
 import { useClientPrefsStore } from '../../store/clientPrefsStore';
@@ -13,6 +13,12 @@ import type { ToolExecution, ToolStatus } from '../../types/message';
 import { Icon } from '../common';
 import { PluginSlotHost } from '../plugins/PluginSlotHost';
 import { INLINE_BLOCK_BODY_TEXT_CLASS, INLINE_BLOCK_HEADER_TEXT_CLASS } from './renderingConstants';
+
+// Keep explicit choices in the owning group while its cards are folded.
+export const ToolDisclosure = createContext<{
+  choices: ReadonlyMap<string, boolean>;
+  setChoice: (id: string, open: boolean) => void;
+} | null>(null);
 
 interface ToolCallCardProps {
   tool: ToolExecution;
@@ -110,17 +116,13 @@ function formatByteSize(bytes: number): string {
 }
 
 function getPreviewText(text: string, showFull: boolean): string {
-  const chars = Array.from(text);
-  if (showFull || chars.length <= DETAIL_PREVIEW_CHAR_LIMIT) return text;
-
-  // Why: rendering arbitrarily large details can freeze the chat timeline. How: show
-  // a 10000-character preview and let the user opt in to the full payload. Purpose:
-  // remove the old irreversible 2000-character truncation without losing performance.
-  return chars.slice(0, DETAIL_PREVIEW_CHAR_LIMIT).join('');
-}
-
-function isPreviewLimited(text: string): boolean {
-  return Array.from(text).length > DETAIL_PREVIEW_CHAR_LIMIT;
+  if (showFull || text.length <= DETAIL_PREVIEW_CHAR_LIMIT) return text;
+  // Bound the scan as well as the DOM, without splitting UTF-16 surrogate pairs.
+  let end = 0;
+  for (let i = 0; i < DETAIL_PREVIEW_CHAR_LIMIT && end < text.length; i++) {
+    end += text.codePointAt(end)! > 0xffff ? 2 : 1;
+  }
+  return text.slice(0, end);
 }
 
 function createDisplayText(text: string): DisplayText | null {
@@ -582,7 +584,7 @@ function getToolMeta(toolName: string): ToolMeta {
 
 function getToolTemplateArguments(tool: ToolExecution): Record<string, unknown> {
   const directArgs = isRecord(tool.arguments) ? { ...tool.arguments } : {};
-  if (Object.keys(directArgs).length > 0 || !tool.argumentsText) {
+  if (tool.status === 'args_streaming' || Object.keys(directArgs).length > 0 || !tool.argumentsText) {
     return withDerivedTemplateArguments(directArgs);
   }
 
@@ -824,8 +826,8 @@ interface LayeredPreviewProps {
 
 function LayeredPreview({ text, emptyLabel = '', renderText }: LayeredPreviewProps) {
   const [showFull, setShowFull] = useState(false);
-  const limited = isPreviewLimited(text);
   const visibleText = getPreviewText(text, showFull);
+  const limited = visibleText.length < text.length;
   const renderedText = visibleText || emptyLabel;
 
   return (
@@ -1234,13 +1236,11 @@ function ToolDetailsSection({ tool, expanded, canExpand, isFailed, argumentDispl
   );
 }
 
-export const ToolCallCard = ({ tool }: ToolCallCardProps) => {
+export const ToolCallCard = memo(function ToolCallCard({ tool }: ToolCallCardProps) {
   const toolResultsDefaultCollapsed = useClientPrefsStore(state => state.toolResultsDefaultCollapsed);
-  // [2026-06-01] Tool detail expansion now follows clientPrefsStore.
-  // Why: result disclosure was hard-coded as collapsed. How: initialize the local
-  // disclosure state from the browser preference. Purpose: each frontend can choose
-  // whether tool details start open without changing backend output.
-  const [expanded, setExpanded] = useState(() => !toolResultsDefaultCollapsed);
+  const disclosure = useContext(ToolDisclosure);
+  const [localOpen, setLocalOpen] = useState(!toolResultsDefaultCollapsed);
+  const expanded = disclosure?.choices.get(tool.stableId) ?? localOpen;
   // Why: approval decisions are submitted from inside the tool card. How: keep a
   // local loading flag only for the clicked network request and let WebSocket replay
   // update approvalStatus. Purpose: the UI avoids duplicate clicks without inventing
@@ -1249,17 +1249,19 @@ export const ToolCallCard = ({ tool }: ToolCallCardProps) => {
   const [approvalError, setApprovalError] = useState('');
   const statusStyle = getStatusStyle(tool);
   const argumentsText = useMemo(() => getArgumentsText(tool), [tool]);
-  const resultText = useMemo(() => getResultText(tool), [tool]);
-  const argumentDisplay = useMemo(() => createDisplayText(argumentsText), [argumentsText]);
+  const resultText = useMemo(() => expanded ? getResultText(tool) : '', [expanded, tool]);
+  const argumentDisplay = useMemo(() => expanded ? createDisplayText(argumentsText) : null, [expanded, argumentsText]);
   const resultDisplay = useMemo(() => createDisplayText(resultText), [resultText]);
+  const inlineSummary = useMemo(() => getToolInlineSummary(tool), [tool]);
   const collapsedSummary = tool.summary
     ? getCompactPreview(tool.summary)
     : tool.status === 'args_streaming'
-      ? getCompactPreview(argumentDisplay?.text || '')
-      : getCompactPreview(getToolInlineSummary(tool));
+      ? getCompactPreview(argumentsText.slice(0, 256))
+      : getCompactPreview(inlineSummary);
   const approvalDetails = getApprovalDetailsRecord(tool);
   const approvalOperation = getApprovalOperation(tool);
-  const canExpand = Boolean(argumentDisplay || resultDisplay || tool.taskId || tool.nodeId || tool.nodeName || tool.approvalDetails);
+  const canExpand = Boolean(tool.status === 'args_streaming' || argumentsText || tool.result != null
+    || tool.error || tool.rawInline || tool.taskId || tool.nodeId || tool.nodeName || tool.approvalDetails);
 
   const handleApproval = async (approvalId: string, decision: ApprovalDecision) => {
     // Why: the same tool card owns the approval action. How: call the existing
@@ -1291,7 +1293,6 @@ export const ToolCallCard = ({ tool }: ToolCallCardProps) => {
   // boolean. How: coerce the optional value while preserving the existing error-or-
   // rejected failure rule. Purpose: the refactored section props stay type-safe.
   const isFailed = tool.status === 'error' || Boolean(tool.rejected);
-  const inlineSummary = useMemo(() => getToolInlineSummary(tool), [tool]);
   const resultSuffix = useMemo(() => getToolResultSuffix(tool), [tool]);
   const failureReason = useMemo(() => {
     if (!isFailed) return '';
@@ -1325,11 +1326,11 @@ export const ToolCallCard = ({ tool }: ToolCallCardProps) => {
     // （{data: {result: ...}} 等），按 string 过滤会把对象丢成 undefined，插件渲
     // 染器拿不到结果。与默认渲染共用 getResultText，保证插件和默认渲染看到同一
     // 份文本。
-    result: getResultText(tool) || undefined,
+    result: resultText || undefined,
     error: tool.error,
     elapsedMs: tool.elapsedMs,
     nodeId: tool.nodeId,
-  }), [tool]);
+  }), [tool, resultText]);
 
   return (
     <div className={`font-mono ${INLINE_BLOCK_BODY_TEXT_CLASS} text-[var(--duties-secondary)]`}>
@@ -1343,7 +1344,7 @@ export const ToolCallCard = ({ tool }: ToolCallCardProps) => {
         isFailed={isFailed}
         collapsedSummary={collapsedSummary}
         elapsedMs={tool.elapsedMs}
-        onToggle={() => setExpanded((value) => !value)}
+        onToggle={() => disclosure ? disclosure.setChoice(tool.stableId, !expanded) : setLocalOpen(!expanded)}
       />
       <ToolApprovalSection
         tool={tool}
@@ -1372,6 +1373,6 @@ export const ToolCallCard = ({ tool }: ToolCallCardProps) => {
       )}
     </div>
   );
-};
+});
 
 export type { ToolCallCardProps };

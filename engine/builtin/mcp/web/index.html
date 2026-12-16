@@ -5,9 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MCP Clients</title>
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap');
-  /* 主题值全部由宿主注入（themeBridge 在 iframe load 后把宿主 :root 规则原样
-     写入本页）。本页只声明别名与宿主变量名的映射，不持有任何宿主值。 */
+  /* 主题变量由宿主在加载脚本前提供。 */
   :root {
     --bg: var(--duties-bg); --panel: var(--duties-panel); --muted: var(--duties-muted);
     --text: var(--duties-text); --secondary: var(--duties-secondary); --tertiary: var(--duties-tertiary);
@@ -139,49 +137,15 @@ window.addEventListener('error', (e) => {
   d.textContent = 'JS ERROR: ' + e.message + ' @ ' + (e.filename || '').split('/').pop() + ':' + e.lineno;
 });
 
-// [AutoC 2026-08-28] 双形态：list（默认，主区整页列表）与 editor（宿主右栏
-// 编辑器）。列表点击条目时 postMessage 请宿主在右栏打开本页的 editor 形态；
-// 保存/删除经 BroadcastChannel 通知列表形态刷新，不经过宿主转发。
-const MODE = new URLSearchParams(location.search).get('mode') === 'editor' ? 'editor' : 'list';
+// 列表和编辑器通过当前面板的宿主接口通信。
+const bridge = window.__CLONOTH_PANEL__;
+const MODE = bridge.params.mode === 'editor' ? 'editor' : 'list';
 const PANEL_KEY = 'plugin:mcp:settings';
-const CHAN = ('BroadcastChannel' in window) ? new BroadcastChannel('clonoth-mcp-clients') : null;
-
-function railOpen(params) {
-  try {
-    window.parent.postMessage({ source: 'clonoth-plugin', type: 'open-settings-editor', panel: PANEL_KEY, params }, location.origin);
-  } catch (e) { /* not iframed */ }
-}
-function railClose() {
-  try {
-    window.parent.postMessage({ source: 'clonoth-plugin', type: 'close-settings-editor', panel: PANEL_KEY }, location.origin);
-  } catch (e) { /* not iframed */ }
-}
-function broadcastChanged() {
-  try { if (CHAN) CHAN.postMessage('changed'); } catch (e) { /* ignore */ }
-}
-
-// ── boot / api ─────────────────────────────────────────────
-function boot() {
-  try {
-    const b = window.parent.__CLONOTH_BOOT__;
-    if (b && b.token) return b;
-  } catch (e) { /* cross-origin */ }
-  return { token: '' };
-}
-async function api(path, init) {
-  const b = boot();
-  const resp = await fetch('/v1' + path, Object.assign({}, init, {
-    headers: Object.assign({
-      'Content-Type': 'application/json',
-      ...(b.token ? { Authorization: 'Bearer ' + b.token } : {}),
-    }, (init && init.headers) || {}),
-  }));
-  if (!resp.ok) {
-    let detail = '';
-    try { detail = (await resp.json()).detail || ''; } catch (e) { /* ignore */ }
-    throw new Error(resp.status + (detail ? ' ' + detail : ''));
-  }
-  return resp.json();
+function railOpen(params) { bridge.openEditor(PANEL_KEY, params); }
+function railClose() { bridge.closeEditor(PANEL_KEY); }
+function broadcastChanged() { bridge.changed(); }
+function api(path, init) {
+  return bridge.request(path, init?.body ? { ...init, headers: { 'Content-Type': 'application/json' } } : init);
 }
 
 // ── state ──────────────────────────────────────────────────
@@ -509,7 +473,7 @@ async function save() {
 
 async function removeSelected() {
   if (!S.form || !S.selectedId) return;
-  if (!confirm(`确定要删除 MCP Client ${S.selectedId} 吗？`)) return;
+  if (!await bridge.confirm(`确定要删除 MCP Client ${S.selectedId} 吗？`)) return;
   try {
     delete S.rawDoc.clients[S.selectedId];
     await saveRaw(S.rawDoc);
@@ -527,9 +491,9 @@ async function removeSelected() {
 async function createClient() {
   const input = $('new-id');
   const id = input.value.trim();
-  if (!id) { alert('请输入 Client ID'); return; }
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id)) { alert('Client ID 需匹配 ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'); return; }
-  if (S.clients.some((c) => c.id === id)) { alert('该 Client 已存在'); return; }
+  if (!id) { await bridge.alert('请输入 Client ID'); return; }
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id)) { await bridge.alert('Client ID 需匹配 ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'); return; }
+  if (S.clients.some((c) => c.id === id)) { await bridge.alert('该 Client 已存在'); return; }
   try {
     S.rawDoc.clients[id] = {
       transport: 'streamable_http',
@@ -544,7 +508,7 @@ async function createClient() {
     await loadAll();
     railOpen({ id });
   } catch (e) {
-    alert('创建失败：' + e.message);
+    await bridge.alert('创建失败：' + e.message);
   }
 }
 
@@ -555,7 +519,7 @@ if (MODE === 'editor') {
   const closeBtn = $('rail-close');
   closeBtn.hidden = false;
   closeBtn.addEventListener('click', railClose);
-  const id = new URLSearchParams(location.search).get('id') || '';
+  const id = bridge.params.id || '';
   (async () => {
     try {
       const [clients, raw] = await Promise.all([
@@ -580,10 +544,8 @@ if (MODE === 'editor') {
     }
   })();
 } else {
-  if (CHAN) {
-    CHAN.onmessage = (ev) => { if (ev.data === 'changed') loadAll().catch(() => undefined); };
-  }
-  $('refresh').addEventListener('click', () => { loadAll().catch((e) => alert('加载失败：' + e.message)); });
+  window.addEventListener('clonoth:changed', () => loadAll().catch(() => undefined));
+  $('refresh').addEventListener('click', () => loadAll().catch((e) => bridge.alert('加载失败：' + e.message)));
   $('new-btn').addEventListener('click', createClient);
   $('new-id').addEventListener('keydown', (e) => { if (e.key === 'Enter') createClient(); });
   loadAll().catch((e) => {

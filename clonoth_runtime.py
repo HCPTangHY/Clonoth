@@ -109,7 +109,9 @@ DEFAULT_RUNTIME_CONFIG: dict[str, Any] = {
         "max_budget_chars": 0,
     },
     "routing": {
-        "entry_node_id": "bootstrap.shell_orchestrator",
+        # Leave fallback resolution to get_entry_node_id so a legacy shell
+        # setting is not masked by the built-in default during the merge.
+        "entry_node_id": "",
     },
     # [deprecated] shell section 仅供 adapters/shell CLI/TUI 使用。
     # entry_node_id 已迁移到 routing.entry_node_id。

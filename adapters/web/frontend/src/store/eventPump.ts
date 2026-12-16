@@ -10,6 +10,7 @@ import { connectGlobalWS, disconnectGlobalWS, getSessionChildren } from '../api'
 import { useSessionApprovalStore } from './sessionApprovalStore';
 import { dispatchPluginEvent } from './pluginRuntime';
 import { reduceChatEvent } from './eventReducer';
+import { closeDesktopNotifications, onSessionNotification, reconcileNotifications } from './notifications';
 import {
   appendAgentRouteEventLog,
   createReducerEventForChildSession,
@@ -43,9 +44,55 @@ import {
   replayPendingApprovals,
   restoreGeneratingStateFromBackend,
 } from './sessionRecovery';
-import { loadSessionHistoryIntoStore } from './historyLoader';
+import { captureStoreGeneration, isCurrentStoreGeneration, loadSessionHistoryIntoStore } from './historyLoader';
+import { MAX_EVENT_LOG } from './eventReducerShared';
 
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+// Keep every event in wire order while publishing at most one snapshot per
+// frame. The timer also works when a hidden tab pauses animation frames.
+type StreamUpdate = (state: ChatStoreState) => ChatStoreState;
+let pending: StreamUpdate[] = [];
+let frame: number | undefined;
+let deadline: ReturnType<typeof setTimeout> | undefined;
+
+function clearPending() {
+  if (frame !== undefined) cancelAnimationFrame(frame);
+  clearTimeout(deadline);
+  frame = deadline = undefined;
+  pending = [];
+}
+
+function flushPending(set: StoreSetter) {
+  if (!pending.length) return;
+  const updates = pending;
+  clearPending();
+  set((state) => {
+    // Routing only needs the latest log entry. Append to a short private
+    // tail here and copy the existing (up to 3000-row) window once per frame.
+    const start: ChatStoreState = { ...state, eventLog: [] };
+    let next = start;
+    for (const update of updates) {
+      try { next = update(next); }
+      catch (error) { console.warn('Invalid stream event', error); }
+    }
+    if (next === start) return state;
+    if (!next.eventLog.length) return { ...next, eventLog: state.eventLog };
+    const startIndex = Math.max(0, state.eventLog.length + next.eventLog.length - MAX_EVENT_LOG);
+    const eventLog = state.eventLog.slice(startIndex);
+    eventLog.push(...next.eventLog);
+    return { ...next, eventLog };
+  });
+}
+
+function enqueue(update: StreamUpdate, set: StoreSetter) {
+  pending.push(update);
+  if (pending.length > 1) return;
+  const batch = pending;
+  const flush = () => { if (pending === batch) flushPending(set); };
+  if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(flush);
+  deadline = setTimeout(flush, 64);
+}
 
 function clearReconnectTimer() {
   if (reconnectTimer) {
@@ -108,6 +155,7 @@ export function stopEventPump(): void {
   // Why: resetState must close WebSocket without knowing eventPump internals. How:
   // clear the reconnect timer and delegate socket closure to the API client. Purpose:
   // chatStore reset remains small and deterministic.
+  clearPending();
   clearReconnectTimer();
   stopChildrenPolling();
   disconnectGlobalWS();
@@ -115,8 +163,10 @@ export function stopEventPump(): void {
 
 export function resetEventPumpState(): void {
   // Logout invalidates cached rules and in-flight reads as well as live events.
+  clearPending();
   clearReconnectTimer();
   stopChildrenPolling();
+  closeDesktopNotifications();
   useSessionApprovalStore.getState().reset();
 }
 
@@ -125,7 +175,9 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
   // accessors. Why: importing the store singleton here would create a cycle. How: all
   // store reads and writes go through set/get supplied by chatStore. Purpose: realtime
   // routing, reconnect recovery, and history reconciliation stay behavior-compatible.
+  flushPending(set);
   clearReconnectTimer();
+  const generation = captureStoreGeneration();
   const currentConnectionStatus = get().connectionStatus;
   if (currentConnectionStatus !== 'open' && currentConnectionStatus !== 'reconnecting') {
     set({ connectionStatus: 'connecting' });
@@ -135,24 +187,40 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
   connectGlobalWS(
     0,
     (event) => {
+      if (!isCurrentStoreGeneration(generation)) return;
       // [AutoC 2026-08-22] Plugin event tap: every incoming event reaches plugin
       // subscribers before the store reducer runs, regardless of whether the
       // reducer routes it to a conversation. Slot plugins get reactivity without
       // the host re-rendering for them.
+      // Transport/notification frames are not chat events: a read on a second
+      // device must not reorder conversations or append a card to the chat.
+      // Final replies, notifications and approval changes must observe every
+      // earlier delta, even when the browser has not painted the frame yet.
+      const streaming = event.type === 'stream_delta' || event.type === 'tool_call_delta';
+      if (!streaming) flushPending(set);
+      if (event.type === 'notification_ready') {
+        void reconcileNotifications(set, get);
+        return;
+      }
+      if (event.type === 'session_notification') {
+        onSessionNotification(event, set, get);
+        return;
+      }
       dispatchPluginEvent(event.type, event.payload);
+      if (!isCurrentStoreGeneration(generation)) return;
 
       let shouldReconcileTerminalTask = false;
       let shouldRefreshContextUsage = false;
 
       maybeUpdateContextUsageFromEvent(event, get);
 
-      set((state) => {
+      const update = (state: ChatStoreState): ChatStoreState => {
         const taskActivities = updateTaskActivitiesByEvent(state.taskActivities, event);
         const stateWithTaskActivity = { ...state, taskActivities };
         const conversationId = resolveEventConversationId(stateWithTaskActivity, event);
 
         if (!conversationId) {
-          return { connectionStatus: 'open', taskActivities };
+          return { ...state, connectionStatus: 'open', taskActivities };
         }
 
         const payload = getEventPayload(event);
@@ -199,7 +267,8 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
           }
         }
 
-        const reducedState = reduceChatEvent(routedState, reducerEvent);
+        const reducedState = reduceChatEvent(routedState, reducerEvent) as ChatStoreState;
+        if (reducedState === routedState) return state;
         const conversations = syncConversationsAfterEvent(state.conversations, reducedState, reducerEvent, conversationId);
         const { generatingBySession, activeTaskBySession } = updateGeneratingByEvent({ ...state, conversations }, reducerEvent, conversationId);
         const isGenerating = isConversationGenerating(
@@ -234,7 +303,9 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
           connectionStatus: 'open',
           isGenerating,
         };
-      });
+      };
+      if (streaming) return enqueue(update, set);
+      set(update);
 
       if (event.type === 'session_approval_rules_changed') {
         useSessionApprovalStore.getState().refresh();
@@ -253,6 +324,7 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
       }
     },
     () => {
+      if (!isCurrentStoreGeneration(generation)) return;
       const wasReconnecting = get().connectionStatus === 'reconnecting';
       set({ connectionStatus: 'open' });
       if (wasReconnecting) {
@@ -263,13 +335,17 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
           void (async () => {
             const pendingApprovalsPromise = prefetchSessionPendingApprovals(active.sessionId);
             await loadSessionHistoryIntoStore(active.id, active.sessionId, set, get);
+            if (!isCurrentStoreGeneration(generation) || getActiveConversation(get())?.sessionId !== active.sessionId) return;
             await replayPendingApprovals(active.sessionId, set, get, pendingApprovalsPromise);
+            if (!isCurrentStoreGeneration(generation) || getActiveConversation(get())?.sessionId !== active.sessionId) return;
             await restoreGeneratingStateFromBackend(active.id, active.sessionId, set, get, { reloadHistory: false });
           })();
         }
       }
     },
     () => {
+      if (!isCurrentStoreGeneration(generation)) return;
+      flushPending(set);
       set({ connectionStatus: 'reconnecting' });
       reconnectTimer = setTimeout(() => startEventPump(set, get), 2000);
     },

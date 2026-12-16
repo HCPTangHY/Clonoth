@@ -15,7 +15,6 @@ import type {
   WsMessage,
 } from '../types/message';
 import {
-  CONTROL_TOOL_NAMES,
   TERMINAL_TOOL_STATUSES,
   type ToolPatch,
   getPayload,
@@ -43,6 +42,7 @@ import {
   upsertMessage,
   upsertToolRecord,
   stampEvent,
+  scopedKey,
   getTurnKey,
   getConversationId,
   getInboundMessageRole,
@@ -120,7 +120,7 @@ export function createInitialChatState(): ChatState {
     toolExecutionsById: {},
     toolExecutionOrder: [],
     eventLog: [],
-    processedEventIds: {},
+    processedEventIds: [],
     lastSeqBySession: {},
     conversationIdsBySession: {},
     assistantMessageByTurn: {},
@@ -173,15 +173,8 @@ function applyContextUsage(state: ChatState, event: SupervisorEvent): ChatState 
 export function reduceChatEvent(state: ChatState, event: SupervisorEvent): ChatState {
   const eventId = getEventId(event);
 
-  if (state.processedEventIds[eventId]) {
-    // Why: EventLog catch-up and WebSocket live delivery can overlap. Returning the
-    // original object proves idempotency to callers that rely on structural sharing.
-    return state;
-  }
-
-  if (!isChatEventType(event.type)) {
-    return stampEvent(state, event, eventId);
-  }
+  let nextState = stampEvent(state, event, eventId);
+  if (nextState === state || !isChatEventType(event.type)) return nextState;
 
   // Skip card rendering for system node events (memory_extractor, dream, etc.)
   // Exception: system.compactor task lifecycle events produce user-visible notices.
@@ -189,11 +182,8 @@ export function reduceChatEvent(state: ChatState, event: SupervisorEvent): ChatS
   const isCompactorLifecycle = eventNodeId === COMPACTOR_NODE_ID
     && (event.type === 'task_created' || event.type === 'task_completed');
   if (eventNodeId.startsWith(SYSTEM_NODE_PREFIX) && !isCompactorLifecycle) {
-    // Still stamp the event so it's tracked in processedEventIds and eventLog
-    return stampEvent(state, event, eventId);
+    return nextState;
   }
-
-  let nextState = stampEvent(state, event, eventId);
 
   switch (event.type) {
     case 'inbound_message':
@@ -282,23 +272,6 @@ export function reduceChatEvent(state: ChatState, event: SupervisorEvent): ChatS
 // second replay implementation while the refactor settles on final naming.
 export const reduceSupervisorEvent = reduceChatEvent;
 
-function attachmentNameFromPath(path: string): string {
-  const clean = path.replace(/\\/g, '/').split('?')[0].split('#')[0];
-  try { return decodeURIComponent(clean.split('/').pop() || '附件'); } catch { return clean.split('/').pop() || '附件'; }
-}
-
-function attachmentFromPath(pathValue: unknown): Attachment | undefined {
-  const path = getString(pathValue).replace(/^file:\/\//, '').replace(/^\/+/, '').trim();
-  if (!path) return undefined;
-  const imageLike = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i.test(path);
-  return {
-    name: attachmentNameFromPath(path),
-    type: imageLike ? 'image' : 'file',
-    path,
-    mime_type: imageLike ? 'image/*' : undefined,
-  };
-}
-
 function mergeAttachments(...groups: readonly (readonly Attachment[] | undefined)[]): Attachment[] {
   const result: Attachment[] = [];
   const seen = new Set<string>();
@@ -316,15 +289,6 @@ function mergeAttachments(...groups: readonly (readonly Attachment[] | undefined
 
 const INTERNAL_READ_ATTACHMENT_TOOLS = new Set(['read_file', 'read_media']);
 
-function attachmentsFromToolArguments(toolName: string, args: Record<string, unknown> | undefined): Attachment[] {
-  if (!args || !CONTROL_TOOL_NAMES.has(toolName)) return [];
-  const direct = getAttachments(args.attachments);
-  const paths = Array.isArray(args.attachment_paths)
-    ? args.attachment_paths.map(attachmentFromPath).filter((item): item is Attachment => Boolean(item))
-    : [];
-  return mergeAttachments(direct, paths);
-}
-
 function collectSingleCardToolAttachments(state: ChatState, message: WsMessage): Attachment[] {
   const groups: Attachment[][] = [];
   for (const block of message.blocks) {
@@ -332,7 +296,7 @@ function collectSingleCardToolAttachments(state: ChatState, message: WsMessage):
     for (const toolId of block.toolIds) {
       const tool = state.toolExecutionsById[toolId];
       if (!tool || INTERNAL_READ_ATTACHMENT_TOOLS.has(tool.name)) continue;
-      groups.push(mergeAttachments(tool.attachments, attachmentsFromToolArguments(tool.name, tool.arguments)));
+      if (tool.attachments?.length) groups.push([...tool.attachments]);
     }
   }
   return mergeAttachments(...groups);
@@ -455,7 +419,7 @@ function applyInboundMessage(state: ChatState, event: SupervisorEvent): ChatStat
     },
     userMessageByInboundSeq: {
       ...nextState.userMessageByInboundSeq,
-      [String(inboundSeq)]: messageId,
+      [scopedKey(event.session_id, String(inboundSeq))]: messageId,
     },
   };
 }
@@ -536,7 +500,7 @@ function applyStreamEnd(state: ChatState, event: SupervisorEvent): ChatState {
 function applyOutboundMessage(state: ChatState, event: SupervisorEvent): ChatState {
   const payload = getPayload(event);
   const text = getString(payload.text);
-  const attachments = getAttachments(payload.attachments);
+  const attachments = getAttachments(payload.attachments ?? payload.attachment_paths, true);
 
   // [2026-06-12] Why: even empty outbound_message must finalize the card and clean
   // up pending tool spinners. How: only skip the text/attachment replacement block
@@ -601,9 +565,7 @@ function applyOutboundMessage(state: ChatState, event: SupervisorEvent): ChatSta
     return upsertMessage(nextState, message);
   }
   const actionType = rawActionType as WsMessage['completionType'] | '';
-  const resolvedAttachments = attachments.length > 0
-    ? attachments
-    : collectMessageAttachmentsFromTools(nextState, message);
+  const resolvedAttachments = mergeAttachments(collectMessageAttachmentsFromTools(nextState, message), attachments);
   message = {
     ...setMessageStatus(finalizeStreamingBlocks(message, event), 'completed', event),
     attachments: resolvedAttachments.length > 0 ? resolvedAttachments : message.attachments,
@@ -645,7 +607,7 @@ function applyOutboundMessage(state: ChatState, event: SupervisorEvent): ChatSta
 function applyIntermediateReply(state: ChatState, event: SupervisorEvent): ChatState {
   const payload = getPayload(event);
   const text = getString(payload.text);
-  const attachments = getAttachments(payload.attachments);
+  const attachments = getAttachments(payload.attachments ?? payload.attachment_paths, true);
 
   if (!text && attachments.length === 0) {
     return state;
@@ -658,15 +620,14 @@ function applyIntermediateReply(state: ChatState, event: SupervisorEvent): ChatS
   // preceding it may be a preview. How: close active stream blocks before appending
   // the intermediate block. Purpose: the UI does not show an endless streaming mark.
   message = finalizeStreamingBlocks(message, event);
-  message = appendOrMergeTextBlock(message, event, text, 'intermediate', false);
+  if (text) message = appendOrMergeTextBlock(message, event, text, 'intermediate', false);
+  // Carry generated files to the next visible reply. Only the delivery event
+  // knows which requested paths were validated and where the copies live.
+  const generated = collectMessageAttachmentsFromTools(nextState, message);
   message = {
     ...setMessageStatus(message, 'running_tools', event),
     completionType: 'reply',
-    // [AutoC 2026-08-11] Why: intermediate_reply can carry attachment_paths
-    // (e.g. generated images). How: merge incoming attachments into the message
-    // the same way outbound_message does. Purpose: web UI renders intermediate
-    // reply attachments inline instead of silently dropping them.
-    ...(attachments.length > 0 ? { attachments: mergeAttachments(attachments, message.attachments || []) } : {}),
+    attachments: mergeAttachments(generated, attachments, message.attachments),
   };
 
   nextState = upsertMessage(nextState, message);

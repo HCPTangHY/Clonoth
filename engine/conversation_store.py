@@ -14,7 +14,7 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +148,10 @@ class Message:
 #  带内存缓存，cache miss 时从文件加载。
 # ---------------------------------------------------------------------------
 
+# A missing parent must keep its position when a branch already has history.
+HistoryFiles = tuple[tuple[Path, tuple[int, int, int] | None], ...]
+
+
 class ConversationStore:
     """Session-level conversation store backed by JSONL files.
 
@@ -197,6 +201,34 @@ class ConversationStore:
             return (st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
             return None
+
+    def history_files(self, session_ids: list[str]) -> HistoryFiles:
+        """Snapshot the backing files for a paged view, including external writes."""
+        paths = (self._path(sid) for sid in session_ids)
+        return tuple((path, self._file_sig(path)) for path in paths)
+
+    @staticmethod
+    def history_snapshot_valid(before: HistoryFiles, after: HistoryFiles) -> bool:
+        # Writes append to the inode or replace it atomically. The captured
+        # prefix of a growing log remains readable during an active turn.
+        return len(before) == len(after) and all(
+            path == new_path and (old == new or (
+                old is not None and new is not None and old[2] == new[2] and old[1] < new[1]
+            ))
+            for (path, old), (new_path, new) in zip(before, after)
+        )
+
+    @staticmethod
+    def history_records(path: Path, size: int) -> Iterator[tuple[int, Message]]:
+        """Scan at most the captured extent, skipping damaged rows like load()."""
+        with path.open("rb") as stream:
+            offset = 0
+            while offset < size and (line := stream.readline(size - offset)):
+                try:
+                    yield offset, Message.from_dict(json.loads(line))
+                except (ValueError, TypeError, AttributeError, RecursionError):
+                    pass
+                offset += len(line)
 
     def _drop_cache(self, session_id: str) -> None:
         self._cache.pop(session_id, None)

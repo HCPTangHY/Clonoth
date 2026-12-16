@@ -8,7 +8,7 @@
 // dropped whenever the plugin list refreshes — disappearance is automatic since
 // the registry is rebuilt from the manifest. Purpose: plugins annotate message
 // text without touching host DOM or host business semantics.
-import { listPlugins, type PluginAnnotatorDecl } from '../api/supervisorClient';
+import { pluginApiRequest, type PluginListItem, type PluginAnnotatorDecl } from '../api/supervisorClient';
 
 export interface AnnotatorMatch {
   start: number;
@@ -20,6 +20,7 @@ export interface AnnotatorMatch {
 export interface AnnotatorCtx {
   role: string;
   sessionId: string;
+  request?: typeof pluginApiRequest;
 }
 
 export type AnnotatorMatchFn = (text: string, ctx: AnnotatorCtx) => AnnotatorMatch[];
@@ -50,16 +51,10 @@ function annotatorKey(owner: string, decl: PluginAnnotatorDecl): string {
  * blob modules; annotators absent from the manifest are revoked. Concurrent or
  * overlapping refreshes are collapsed onto one in-flight rebuild.
  */
-export function refreshAnnotators(): Promise<void> {
+export function refreshAnnotators(plugins: PluginListItem[]): Promise<void> {
   if (loading) return loading;
   const myEpoch = ++epoch;
   loading = (async () => {
-    let plugins;
-    try {
-      plugins = await listPlugins();
-    } catch {
-      return; // backend unreachable; keep existing set
-    }
     if (myEpoch !== epoch) return;
 
     const wanted = new Map<string, { owner: string; priority: number; script: string }>();
@@ -132,7 +127,7 @@ export function annotateText(text: string, ctx: AnnotatorCtx): AnnotatorMatch[] 
   for (const annotator of list) {
     let matches: AnnotatorMatch[];
     try {
-      matches = annotator.match(text, ctx) || [];
+      matches = annotator.match(text, { ...ctx, request: pluginApiRequest }) || [];
     } catch (err) {
       console.error(`[annotator] ${annotator.id} match failed`, err);
       continue;

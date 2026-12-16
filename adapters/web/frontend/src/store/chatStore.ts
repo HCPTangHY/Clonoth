@@ -17,7 +17,6 @@ import {
   cancelActiveTasks,
   createClientRequestId,
   deleteSession,
-  getSessionHistoryPage,
   listAllSessions,
   postInbound,
   preemptTask,
@@ -73,7 +72,7 @@ import {
   selectChildNodesFromState,
   selectHasActiveChildNodesFromState,
 } from './eventRouting';
-import { hydrateStructuredHistory, removeConversationMessages } from './historyHydration';
+import { removeConversationMessages } from './historyHydration';
 import { resetEventPumpState, startEventPump, stopEventPump } from './eventPump';
 import {
   loadContextUsageIntoStore,
@@ -82,7 +81,8 @@ import {
   restoreGeneratingStateFromBackend,
 } from './sessionRecovery';
 import {
-  HISTORY_PAGE_SIZE,
+  loadMoreHistoryIntoStore,
+  resetHistoryPagination,
   captureStoreGeneration,
   invalidateStoreGeneration,
   isCurrentStoreGeneration,
@@ -91,6 +91,13 @@ import {
 } from './historyLoader';
 
 // ── Module-level State ─────────────────────────────────────────────────────
+
+// Omitting the id lets Supervisor resolve its current default. A previously
+// viewed session's active node is never a preference for a new conversation.
+function newConversationEntry(): string | undefined {
+  const { pendingEntryNodeId, entryNodeId } = useSettingsStore.getState();
+  return pendingEntryNodeId || entryNodeId || undefined;
+}
 
 let startupLoaded = false;
 
@@ -103,14 +110,17 @@ export async function ensureComposerSession(conversationId: string, isCurrent: (
   let pending = composerSessions.get(conversationId);
   if (!pending) {
     const settings = useSettingsStore.getState();
-    const nodeId = settings.activeNodeId || settings.entryNodeId;
+    const nodeId = newConversationEntry();
     const override = settings.pendingProviderOverride;
     const defaults = useClientPrefsStore.getState();
     const rules = compileApprovalPreset(defaults.approvalLevel, defaults.autoApproveTools);
     pending = (async () => {
       const result = await getOrCreateWebSession(`web:${conversationId}`);
       if (!isCurrent()) throw new Error('会话已切换，目标未提交。');
-      if (nodeId) await switchNode(result.session_id, nodeId);
+      if (nodeId) {
+        const switched = await switchNode(result.session_id, nodeId);
+        if (!switched.ok) throw new Error(switched.error || '无法设置入口节点');
+      }
       if (!isCurrent()) throw new Error('会话已切换，目标未提交。');
       if (override) {
         const saved = await updateSessionProviderOverride(result.session_id, getStoredAdminToken(), override);
@@ -138,9 +148,13 @@ export function bindComposerSession(conversationId: string, sessionId: string, t
       updatedAt: new Date().toISOString(),
     }),
     conversationIdsBySession: { ...current.conversationIdsBySession, [sessionId]: conversationId },
-    ...(activate ? { activeConversationId: conversationId } : {}),
+    ...(activate ? { activeConversationId: conversationId, ...(conversationId === state.activeConversationId ? {} : resetHistoryPagination()) } : {}),
   }));
-  if (activate) { setHashForConversation(conversationId); saveLastActiveConversationId(conversationId); }
+  if (activate) {
+    useSettingsStore.getState().setPendingEntryNodeId('');
+    setHashForConversation(conversationId);
+    saveLastActiveConversationId(conversationId);
+  }
   void useSessionApprovalStore.getState().load(sessionId);
   startEventPump(useChatStore.setState, useChatStore.getState);
 }
@@ -250,6 +264,8 @@ async function loadStartupSessions(set: StoreSetter, get: StoreGetter) {
   const sortedConversations = sortConversationsByRecency(conversations);
   set((state) => ({
     conversations: sortedConversations,
+    notifications: Object.fromEntries(userSessions.filter((s) => s.notification).map((s) => [s.session_id, s.notification!])),
+    generatingBySession: Object.fromEntries(userSessions.filter((s) => s.running).map((s) => [s.session_id, true])),
     activeConversationId: state.activeConversationId || null,
     conversationIdsBySession: sortedConversations.reduce<Record<string, string>>((acc, conversation) => {
       if (conversation.sessionId) acc[conversation.sessionId] = conversation.id;
@@ -266,7 +282,8 @@ async function loadStartupSessions(set: StoreSetter, get: StoreGetter) {
     ? sortedConversations.find((c) => c.id === currentActive)
     : null) || sortedConversations[0] || null;
   if (activeConv) {
-    set({ activeConversationId: activeConv.id });
+    const current = get().activeConversationId;
+    set({ activeConversationId: activeConv.id, ...(current === activeConv.id ? {} : resetHistoryPagination()) });
     saveLastActiveConversationId(activeConv.id);
   }
   if (activeConv?.sessionId) {
@@ -274,9 +291,9 @@ async function loadStartupSessions(set: StoreSetter, get: StoreGetter) {
     const pendingApprovalsPromise = prefetchSessionPendingApprovals(activeConv.sessionId);
     await loadSessionHistoryIntoStore(activeConv.id, activeConv.sessionId, set, get);
     // 历史加载期间登出：后续的两个恢复请求属于旧账号，不再发出。
-    if (!isCurrentStoreGeneration(storeGeneration)) return;
+    if (!isCurrentStoreGeneration(storeGeneration) || get().activeConversationId !== activeConv.id) return;
     await replayPendingApprovals(activeConv.sessionId, set, get, pendingApprovalsPromise);
-    if (!isCurrentStoreGeneration(storeGeneration)) return;
+    if (!isCurrentStoreGeneration(storeGeneration) || get().activeConversationId !== activeConv.id) return;
     void restoreGeneratingStateFromBackend(activeConv.id, activeConv.sessionId, set, get, { reloadHistory: false });
   }
 }
@@ -313,6 +330,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
 
   selectConversation: (id) => {
     const state = get();
+    if (id !== state.activeConversationId) useSettingsStore.getState().setPendingEntryNodeId('');
     const target = state.conversations.find((conversation) => conversation.id === id);
     const targetIsGenerating = target?.sessionId ? Boolean(state.generatingBySession[target.sessionId]) : false;
     setHashForConversation(id);
@@ -323,15 +341,15 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       viewingChildConversationKey: null,
       contextUsage: target?.sessionId ? state.contextUsageBySession[target.sessionId] || null : null,
       isGenerating: targetIsGenerating,
-      historyFullyLoaded: false,
-      historyLoadedCount: 0,
-      historyTotal: 0,
-      isLoadingMoreHistory: false,
+      ...(id === state.activeConversationId ? {} : resetHistoryPagination()),
     });
     if (target?.sessionId) {
       const isConnected = state.connectionStatus === 'open';
       const hasExistingMessages = Boolean(state.messageOrderByConversation[id]?.length);
-      if (targetIsGenerating && isConnected && hasExistingMessages) {
+      const unreadNotLoaded = (state.notifications[target.sessionId]?.last_notification_seq || 0)
+        > (state.deliveredSeq[target.sessionId] || 0);
+      if (targetIsGenerating && isConnected && hasExistingMessages && !unreadNotLoaded
+          && id === state.activeConversationId && state.historyLoadedCount > 0 && !state.historyError) {
         void loadContextUsageIntoStore(target.sessionId, set, get);
         void replayPendingApprovals(target.sessionId, set, get);
         return;
@@ -339,8 +357,10 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       void (async () => {
         // Fetch pending approvals in parallel with history so large history payloads
         // never delay rendering approval buttons after hydration completes.
+        const generation = captureStoreGeneration();
         const pendingApprovalsPromise = prefetchSessionPendingApprovals(target.sessionId);
         await loadSessionHistoryIntoStore(target.id, target.sessionId, set, get);
+        if (!isCurrentStoreGeneration(generation) || get().activeConversationId !== id) return;
         await replayPendingApprovals(target.sessionId, set, get, pendingApprovalsPromise);
       })();
       void loadContextUsageIntoStore(target.sessionId, set, get);
@@ -416,9 +436,11 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
   createConversation: () => {
     const current = get().activeConversationId;
     if (current) {
+      useSettingsStore.getState().setPendingEntryNodeId('');
       setHashForConversation(null);
       saveLastActiveConversationId(null);
       set({
+        ...resetHistoryPagination(),
         activeConversationId: null,
         viewingChildSessionId: null,
         viewingChildConversationKey: null,
@@ -431,6 +453,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     saveLastActiveConversationId(meta.id);
     set((state) => ({
       conversations: upsertConversationMeta(state.conversations, meta),
+      ...resetHistoryPagination(),
       activeConversationId: meta.id,
       viewingChildSessionId: null,
       viewingChildConversationKey: null,
@@ -439,6 +462,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
   },
 
   deleteConversation: (id) => {
+    const wasActive = get().activeConversationId === id;
     const conversation = get().conversations.find((item) => item.id === id);
     if (conversation?.sessionId) {
       void deleteSession(conversation.sessionId).catch(() => undefined);
@@ -452,6 +476,12 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
         saveLastActiveConversationId(activeConversationId);
       }
       const nextChatState = removeConversationMessages(state, id);
+      const notifications = { ...state.notifications };
+      const deliveredSeq = { ...state.deliveredSeq };
+      if (conversation?.sessionId) {
+        delete notifications[conversation.sessionId];
+        delete deliveredSeq[conversation.sessionId];
+      }
       const conversationIdsBySession = Object.fromEntries(
         Object.entries(nextChatState.conversationIdsBySession).filter(([, conversationId]) => conversationId !== id),
       );
@@ -465,6 +495,9 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
 
       return {
         ...nextChatState,
+        ...(wasActive ? resetHistoryPagination() : {}),
+        notifications,
+        deliveredSeq,
         conversationIdsBySession,
         conversations,
         activeConversationId,
@@ -484,6 +517,8 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
         isGenerating: isConversationGenerating(conversations, activeConversationId, generatingBySession, false, state.viewingChildSessionId),
       };
     });
+    const nextId = get().activeConversationId;
+    if (wasActive && nextId) get().selectConversation(nextId);
   },
 
   renameConversation: (id, newTitle) => {
@@ -646,6 +681,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     const conversationKey = `web:${conversationId}`;
     const existingConversation = get().conversations.find((conversation) => conversation.id === conversationId);
     const defaults = useClientPrefsStore.getState();
+    const initialEntry = existingConversation?.sessionId ? undefined : newConversationEntry();
     const initialApprovalRules = existingConversation?.sessionId ? undefined
       : compileApprovalPreset(defaults.approvalLevel, defaults.autoApproveTools);
 
@@ -674,11 +710,14 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
         text: trimmed,
         attachments: uploadedAttachments,
         use_context: true,
-        entry_node_id: entryNodeId,
+        entry_node_id: entryNodeId ?? initialEntry,
         provider_override: providerOverride ?? undefined,
         approval_rules: initialApprovalRules,
       });
       sessionId = result.session_id;
+      if (!existingConversation?.sessionId && get().activeConversationId === conversationId) {
+        useSettingsStore.getState().setPendingEntryNodeId('');
+      }
       handled = Boolean(result.handled);
       if (providerOverride) {
         useSettingsStore.getState().setSessionProviderOverride(providerOverride);
@@ -923,52 +962,5 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     void loadStartupSessions(set, get);
   },
 
-  loadMoreHistory: async () => {
-    const state = get();
-    if (state.historyFullyLoaded || state.isLoadingMoreHistory) return;
-    const active = getActiveConversation(state);
-    if (!active?.sessionId) return;
-    const conversationId = state.activeConversationId;
-    if (!conversationId) return;
-
-    set({ isLoadingMoreHistory: true });
-    try {
-      const page = await getSessionHistoryPage(
-        active.sessionId, HISTORY_PAGE_SIZE, state.historyLoadedCount,
-      );
-      if (page.messages.length === 0) {
-        set({ historyFullyLoaded: true, isLoadingMoreHistory: false });
-        return;
-      }
-      set((current) => {
-        const tempState = hydrateStructuredHistory(
-          { ...current, messageOrderByConversation: { ...current.messageOrderByConversation, [conversationId]: [] } },
-          active.sessionId, conversationId, page.messages, false,
-        );
-        const olderOrder = tempState.messageOrderByConversation[conversationId] || [];
-        const existingOrder = current.messageOrderByConversation[conversationId] || [];
-        const existingSet = new Set(existingOrder);
-        const prependOrder = olderOrder.filter((id) => !existingSet.has(id));
-        return {
-          ...current,
-          messagesById: { ...current.messagesById, ...tempState.messagesById },
-          messageOrderByConversation: {
-            ...current.messageOrderByConversation,
-            [conversationId]: [...prependOrder, ...existingOrder],
-          },
-          toolExecutionsById: { ...current.toolExecutionsById, ...tempState.toolExecutionsById },
-          toolExecutionOrder: [
-            ...tempState.toolExecutionOrder.filter((id) => !current.toolExecutionOrder.includes(id)),
-            ...current.toolExecutionOrder,
-          ],
-          historyLoadedCount: current.historyLoadedCount + page.messages.length,
-          historyFullyLoaded: !page.has_more,
-          historyTotal: page.total,
-          isLoadingMoreHistory: false,
-        };
-      });
-    } catch {
-      set({ isLoadingMoreHistory: false });
-    }
-  },
+  loadMoreHistory: () => loadMoreHistoryIntoStore(set, get),
 }));

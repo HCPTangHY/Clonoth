@@ -2,7 +2,7 @@
 // [AutoC 2026-06-16] Extracted from chatStore.ts. Pure types, factory functions,
 // and conversation metadata helpers. No WebSocket, no reducer, no side effects.
 
-import type { ChildSessionInfo } from '../api/supervisorClient';
+import type { ChildSessionInfo, SessionNotification } from '../api/supervisorClient';
 import type { Attachment, ChatState, WsMessage } from '../types/message';
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -61,6 +61,9 @@ export interface ChatStoreState extends ChatState {
   activeConversationId: string | null;
   isGenerating: boolean;
   connectionStatus: ConnectionStatus;
+  notifications: Readonly<Record<string, SessionNotification>>;
+  // Only rendered live events or a successfully hydrated history page advance this.
+  deliveredSeq: Readonly<Record<string, number>>;
   generatingBySession: Readonly<Record<string, boolean>>;
   activeTaskBySession: Readonly<Record<string, string>>;
   childNodes: Readonly<Record<string, ChildNodeState>>;
@@ -91,6 +94,7 @@ export interface ChatStoreState extends ChatState {
   historyLoadedCount: number;
   historyTotal: number;
   isLoadingMoreHistory: boolean;
+  historyError: string | null;
 
   selectConversation: (id: string) => void;
   selectChildNodes: (conversationId: string) => ChildNodeState[];
@@ -159,8 +163,10 @@ export const CHILD_NODE_STATUS_BY_EVENT: Readonly<Record<string, ChildNodeStatus
   task_cancelled: 'cancelled',
 };
 
-export const LS_KEY_TITLES = 'clonoth_conversation_titles';
-export const LS_KEY_LAST_ACTIVE_CONVERSATION = 'clonoth_last_active_conversation_id';
+import { desktopWindowId, scopedKey } from '../api/connection';
+export const LS_KEY_TITLES = scopedKey('clonoth_conversation_titles');
+const lastActiveKey = scopedKey('clonoth_last_active_conversation_id');
+export const LS_KEY_LAST_ACTIVE_CONVERSATION = desktopWindowId ? `${lastActiveKey}:window:${desktopWindowId}` : lastActiveKey;
 
 // ── LocalStorage Utilities ─────────────────────────────────────────────────
 
@@ -220,12 +226,14 @@ export function createConversationMeta(id = createConversationId(), sessionId = 
   return { id, sessionId, title: '新对话', updatedAt: timestamp };
 }
 
-export function createStoreBase(): Pick<ChatStoreState, 'conversations' | 'activeConversationId' | 'isGenerating' | 'connectionStatus' | 'generatingBySession' | 'activeTaskBySession' | 'childNodes' | 'viewingChildSessionId' | 'viewingChildConversationKey' | 'viewingChildTaskId' | 'childSessionMessages' | 'childSessionEmpty' | 'childSessionLoadFailed' | 'taskActivities' | 'contextUsage' | 'contextUsageBySession' | 'historyFullyLoaded' | 'historyLoadedCount' | 'historyTotal' | 'isLoadingMoreHistory'> {
+export function createStoreBase(): Pick<ChatStoreState, 'conversations' | 'activeConversationId' | 'isGenerating' | 'connectionStatus' | 'notifications' | 'deliveredSeq' | 'generatingBySession' | 'activeTaskBySession' | 'childNodes' | 'viewingChildSessionId' | 'viewingChildConversationKey' | 'viewingChildTaskId' | 'childSessionMessages' | 'childSessionEmpty' | 'childSessionLoadFailed' | 'taskActivities' | 'contextUsage' | 'contextUsageBySession' | 'historyFullyLoaded' | 'historyLoadedCount' | 'historyTotal' | 'isLoadingMoreHistory' | 'historyError'> {
   return {
     conversations: [],
     activeConversationId: null,
     isGenerating: false,
     connectionStatus: 'idle',
+    notifications: {},
+    deliveredSeq: {},
     generatingBySession: {},
     activeTaskBySession: {},
     childNodes: {},
@@ -242,6 +250,7 @@ export function createStoreBase(): Pick<ChatStoreState, 'conversations' | 'activ
     historyLoadedCount: 0,
     historyTotal: 0,
     isLoadingMoreHistory: false,
+    historyError: null,
   };
 }
 

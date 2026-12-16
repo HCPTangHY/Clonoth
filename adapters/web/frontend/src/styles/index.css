@@ -4,6 +4,14 @@
 @import url('https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap');
 @import 'tailwindcss';
 
+@theme {
+  --animate-unread: unread-pulse 2s ease-in-out infinite;
+
+  @keyframes unread-pulse {
+    50% { opacity: 0.45; }
+  }
+}
+
 :root {
   --duties-bg: #f1f0ee;
   --duties-panel: #e8e7e5;

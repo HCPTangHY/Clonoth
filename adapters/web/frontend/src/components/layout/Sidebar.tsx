@@ -7,10 +7,12 @@ import { useMemo } from 'react';
 
 import { useChatStore, type ChildNodeState, type ConversationMeta } from '../../store/chatStore';
 import { shouldHideChildNode } from '../../store/chatTypes';
+import { noticeLabel, unreadKind } from '../../store/notifications';
 import { useSettingsStore } from '../../store/settingsStore';
 import { useViewStore } from '../../store/viewStore';
 import { Button, getChildNodeStatusLabel, Icon, StatusDot } from '../common';
 import { PluginSlotHost } from '../plugins/PluginSlotHost';
+import { ConnectionMenu } from './ConnectionMenu';
 
 interface SidebarProps {
   conversations: ConversationMeta[];
@@ -21,8 +23,8 @@ interface SidebarProps {
   childNodesByConversation?: Record<string, ChildNodeState[]>;
 }
 
-const formatTime = (isoDate: string) =>
-  new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' }).format(new Date(isoDate));
+const sidebarTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
+const formatTime = (isoDate: string) => sidebarTime.format(new Date(isoDate));
 
 function groupChildNodesByConversation(
   childNodes: Readonly<Record<string, ChildNodeState>>,
@@ -55,6 +57,54 @@ function groupChildNodesByConversation(
   });
 
   return grouped;
+}
+
+function ConversationSummary({ conv }: { conv: ConversationMeta }) {
+  const { sessionId, title, workspaceName, updatedAt } = conv;
+  const kind = useChatStore((s) => unreadKind(s.notifications[sessionId]));
+  const running = useChatStore((s) => !!s.generatingBySession[sessionId]);
+  const unread = kind === 'finish' || kind === 'goal_completed';
+  const failed = kind === 'fail' || kind === 'goal_blocked';
+  const status = kind && !unread ? noticeLabel(kind) : '';
+  const time = formatTime(updatedAt);
+
+  return (
+    <>
+      <span className={`block pr-4 font-mono text-xs [overflow-wrap:anywhere] ${unread ? 'font-bold' : 'font-normal'}`}>
+        {title}
+      </span>
+      <span
+        className={`mt-1.5 flex items-center gap-1 truncate text-[0.7rem] text-[var(--duties-tertiary)] ${
+          unread ? '[mask-image:linear-gradient(to_left,transparent_0.75rem,black_1.5rem)]' : ''
+        }`}
+        title={workspaceName}
+      >
+        {workspaceName
+          ? <><Icon name="folder" size={10} className="shrink-0" /><span className="truncate">{workspaceName}</span></>
+          : sessionId ? `会话 ${sessionId.slice(0, 8)}` : '暂无会话'}
+      </span>
+      <span className="mt-2 flex h-4 items-center gap-1 text-[11px] leading-4 text-[var(--duties-tertiary)]" title={kind ? `${noticeLabel(kind)} · ${time}` : time}>
+        {status ? (
+          <span className={failed ? 'text-red-700 group-hover:text-red-950' : 'text-amber-800 group-hover:text-amber-950'}>
+            {kind === 'ask' ? '等待回复' : kind === 'fail' ? '执行失败' : status}
+          </span>
+        ) : running ? (
+          <>
+            <Icon name="progress_activity" size={12} className="motion-safe:animate-spin" />
+            正在运行
+          </>
+        ) : (
+          <time dateTime={updatedAt} className="font-mono text-[0.6rem] tracking-[0.16em]">{time}</time>
+        )}
+      </span>
+      {/* Anchor to the conversation button, not its plugin slots or child sessions. */}
+      {unread && (
+        <span className="pointer-events-none absolute right-3 top-1/2 size-2 -translate-y-1/2 rounded-full bg-red-600 motion-safe:animate-unread">
+          <span className="sr-only">{noticeLabel(kind)}</span>
+        </span>
+      )}
+    </>
+  );
 }
 
 export const Sidebar = ({
@@ -103,19 +153,11 @@ export const Sidebar = ({
               key={conv.id}
             >
               <button
-                className="block w-full p-3 text-left focus:outline-none"
+                className="relative block w-full p-3 text-left focus:outline-none"
                 onClick={() => onSelectConversation(conv.id)}
                 type="button"
               >
-                <span className="block font-mono text-xs font-semibold">{conv.title}</span>
-                <span className="mt-1.5 flex items-center gap-1 truncate text-[0.7rem] text-[var(--duties-tertiary)]">
-                  {conv.workspaceName
-                    ? <><Icon name="folder" size={10} className="shrink-0" /><span className="truncate">{conv.workspaceName}</span></>
-                    : conv.sessionId ? `会话 ${conv.sessionId.slice(0, 8)}` : '暂无会话'}
-                </span>
-                <span className="mt-2 block font-mono text-[0.6rem] uppercase tracking-[0.16em] text-[var(--duties-tertiary)]">
-                  {formatTime(conv.updatedAt)}
-                </span>
+                <ConversationSummary conv={conv} />
               </button>
               {/* Reserved slot: plugins may append badges under each conversation row. */}
               <PluginSlotHost
@@ -180,10 +222,7 @@ export const Sidebar = ({
 
       {/* Bottom — connection status + settings */}
       <div className="border-t border-[var(--duties-border)] p-3">
-        <div className="flex items-center gap-2 text-[0.7rem] text-[var(--duties-tertiary)]">
-          <span className={`inline-block h-1.5 w-1.5 rounded-full ${isConnected ? 'bg-green-500' : 'bg-red-500'}`} />
-          {isConnected ? '已连接' : '已断开'}
-        </div>
+        <ConnectionMenu connected={isConnected} />
         <button
           className="mt-2 flex w-full items-center gap-2 px-2 py-1.5 text-xs text-[var(--duties-secondary)] transition-colors hover:bg-[var(--duties-muted)]"
           onClick={() => {

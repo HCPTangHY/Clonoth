@@ -24,14 +24,15 @@ interface HeaderProps {
 
 export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingChildNodeId, onExitChildSession }: HeaderProps) => {
   const {
-    adminToken, availableNodes, activeNodeId, entryNodeId, activeEffectiveModel,
+    adminToken, availableNodes, activeNodeId, pendingEntryNodeId, entryNodeId, defaultNodeId, activeEffectiveModel,
     setActiveNode, setGlobalConfig, setAvailableNodes,
+    sessionWorkspaceName: workspaceName, setSessionWorkspaceName: setWorkspaceName,
   } = useSettingsStore();
-  const displayNodeId = activeNodeId || entryNodeId || '';
+  const hasSession = sessionId && sessionId !== 'no-session';
+  const displayNodeId = hasSession ? activeNodeId : pendingEntryNodeId || entryNodeId || defaultNodeId;
   const activeNode = availableNodes.find(n => n.id === displayNodeId);
   const [configModalFocus, setConfigModalFocus] = useState<'node' | 'model' | 'workspace' | 'title' | null>(null);
   const [draftTitle, setDraftTitle] = useState(title);
-  const [workspaceName, setWorkspaceName] = useState('');
   // [AutoC 2026-08-27] Standalone panel entries come from the unified registry
   // (host built-ins may declare standalone too; today only plugins do).
   const pluginPanels = usePluginsStore((s) => s.standalonePanels);
@@ -40,7 +41,7 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
   useEffect(() => { setDraftTitle(title); }, [title]);
 
   // 后端 /active_node 返回已解析的有效模型；Header 不再自行拼 fallback。
-  const displayModel = activeEffectiveModel || '(默认)';
+  const displayModel = (hasSession && activeEffectiveModel) || '(默认)';
 
   const openSessionConfigModal = (focus: 'node' | 'model' | 'workspace' | 'title') => {
     if (focus === 'title') {
@@ -62,8 +63,10 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
   // Fetch active node from backend when sessionId changes — backend is source of truth
   useEffect(() => {
     if (!sessionId || sessionId === 'no-session') return;
+    let cancelled = false;
     getActiveNode(sessionId)
       .then(r => {
+        if (cancelled) return;
         setActiveNode(r.node_id, r.is_override, r.default_node_id, {
           provider: r.effective_provider || '',
           model: r.effective_model || '',
@@ -71,6 +74,7 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
         });
       })
       .catch(() => {});
+    return () => { cancelled = true; };
   }, [sessionId, setActiveNode]);
 
   // Fetch global config once
@@ -84,19 +88,19 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
   useEffect(() => {
     if (availableNodes.length > 0 || !adminToken) return;
     getNodes(adminToken)
-      .then(n => setAvailableNodes(n.filter((nd: any) => nd.type === 'ai' && !nd.id.startsWith('system.'))))
+      .then(nodes => setAvailableNodes(nodes))
       .catch(() => {});
   }, [adminToken, availableNodes.length, setAvailableNodes]);
 
   // Fetch session workspace name for the header badge
   useEffect(() => {
-    if (!sessionId || sessionId === 'no-session' || !adminToken) {
-      setWorkspaceName('');
-      return;
-    }
-    getSessionWorkspace(sessionId, adminToken)
-      .then(ws => setWorkspaceName(ws?.name || ''))
-      .catch(() => setWorkspaceName(''));
+    setWorkspaceName('');
+    if (!sessionId || sessionId === 'no-session' || !adminToken) return;
+    let current = true;
+    void getSessionWorkspace(sessionId, adminToken)
+      .then(ws => { if (current) setWorkspaceName(ws?.name || ''); })
+      .catch(() => {});
+    return () => { current = false; };
   }, [sessionId, adminToken, setWorkspaceName]);
 
   return (

@@ -1,4 +1,4 @@
-/* 基础层：boot 凭证、常量、DOM 引用、api 封装、通用工具。 */
+/* 基础层：面板接口、常量、DOM 引用与通用工具。 */
 
 /* [AutoC 2026-08-24] IDE 面板：单主页 + 标签栏切换 + 文本编辑保存。
  *
@@ -8,24 +8,14 @@
  * 脏状态在标签上显示圆点，Ctrl+S 或状态栏按钮保存，写回走本插件注册的
  * PUT /v1/plugins/ide/file。 */
 
-const boot = (window.parent && window.parent.__CLONOTH_BOOT__) || {};
-const TOKEN = boot.token || '';
-const SESSION_ID = boot.sessionId || '';
+const bridge = window.__CLONOTH_PANEL__;
+const { request: api, sessionId: SESSION_ID } = bridge;
 
 const IMAGE_EXTS = new Set(['png','jpg','jpeg','gif','webp','svg','ico','bmp','avif']);
 
-// [AutoC 2026-08-24] Tab 缩进宽度可调：状态栏按钮在 2/4/8 间循环，
-// 偏好持久化到 localStorage，作用于所有文本标签页（重建编辑器生效）。
-const LS_INDENT = 'clonoth_ide_indent';
+// 宿主按当前服务器保存缩进设置，面板无需访问浏览器存储。
 const INDENT_STEPS = [2, 4, 8];
-function readIndent() {
-  try {
-    const n = Number(localStorage.getItem(LS_INDENT));
-    if (INDENT_STEPS.includes(n)) return n;
-  } catch (e) {}
-  return 2;
-}
-let indentWidth = readIndent();
+let indentWidth = INDENT_STEPS.includes(bridge.indent) ? bridge.indent : 2;
 const MAX_TEXT_BYTES = 512 * 1024;
 const TREE_TAB = '::tree';
 
@@ -33,17 +23,13 @@ const tabbarEl = document.getElementById('tabbar');
 const viewEl = document.getElementById('view');
 const statusbarEl = document.getElementById('statusbar');
 
-async function api(path, init) {
-  init = init || {};
-  init.headers = Object.assign(
-    {}, TOKEN ? { Authorization: 'Bearer ' + TOKEN } : {}, init.headers || {});
-  const resp = await fetch('/v1' + path, init);
-  if (!resp.ok) {
-    let detail = '';
-    try { detail = (await resp.json()).detail || ''; } catch (e) {}
-    throw new Error(resp.status + (detail ? ' ' + detail : ''));
-  }
-  return resp;
+// 文件和差异预览需要保留源字节，包括 JSON 原文中的空白。
+async function readFile(path) {
+  const file = await api('/sessions/' + encodeURIComponent(SESSION_ID)
+    + '/file?path=' + encodeURIComponent(path));
+  if (file instanceof Blob) return file;
+  if (typeof file === 'string') return new Blob([file]);
+  throw new Error('无法获取文件原文，请更新客户端。');
 }
 
 function esc(s) {

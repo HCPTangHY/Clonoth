@@ -5,11 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>插件管理</title>
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap');
-  /* 主题值全部由宿主注入（themeBridge.ts 在 iframe load 后把 :root 规则文本
-     原样写入本页）。本页只声明本地别名与宿主变量名的映射，不持有任何宿主值；
-     注入完成前页面短暂无主题，属于可接受的加载瞬间。
-     --ok/--danger/--warn 是本页局部语义色，与宿主主题无关，保持本地定义。 */
+  /* 主题变量由宿主在加载脚本前提供。 */
   :root {
     --bg: var(--duties-bg); --panel: var(--duties-panel); --muted: var(--duties-muted);
     --text: var(--duties-text); --secondary: var(--duties-secondary); --tertiary: var(--duties-tertiary);
@@ -180,31 +176,7 @@
 
 /* ── 基础设施 ──────────────────────────────────────────── */
 
-function boot() {
-  try {
-    const b = window.parent.__CLONOTH_BOOT__;
-    if (b && b.token) return b;
-  } catch (e) { /* cross-origin fallback below */ }
-  return { token: '' };
-}
-
-async function api(path, init) {
-  const b = boot();
-  const resp = await fetch('/v1' + path, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(b.token ? { Authorization: 'Bearer ' + b.token } : {}),
-      ...((init && init.headers) || {}),
-    },
-  });
-  if (!resp.ok) {
-    let detail = '';
-    try { detail = (await resp.json()).detail || ''; } catch (e) {}
-    throw new Error(resp.status + (detail ? ' ' + detail : ''));
-  }
-  return resp.json();
-}
+const api = window.__CLONOTH_PANEL__.request;
 
 function say(text, isErr) {
   const el = document.getElementById('msg');

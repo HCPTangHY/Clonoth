@@ -70,8 +70,7 @@ async function runSearch() {
   if (regex) params.set('regex', '1');
   if (ci) params.set('case', 'i');
   try {
-    const resp = await api('/plugins/ide/search?' + params);
-    const data = await resp.json();
+    const data = await api('/plugins/ide/search?' + params);
     if (seq !== searchSeq) return;
     searchResults = data;
   } catch (e) {
