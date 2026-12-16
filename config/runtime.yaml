@@ -12,6 +12,10 @@ engine:
   poll_interval_sec: 1.0
   max_workers: 4               # 并发 task 处理数（默认 4）
 
+  parallel_tools:
+    enabled: true              # 同轮连续的已审核只读工具允许并发执行
+    max_concurrency: 6         # 每个推理步骤的并发读取上限，设为 1 逐个执行
+
   memory_metrics:
     enabled: true              # 仅记录运行统计，不记录对话内容
     interval_sec: 60.0

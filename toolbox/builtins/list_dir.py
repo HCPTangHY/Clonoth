@@ -6,6 +6,7 @@ Ignores ``.git`` by default.
 """
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -189,10 +190,8 @@ async def list_dir(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             })
             continue
 
-        if recursive:
-            entries, fc, dc = _list_entries_recursive(p, ignore_dirs)
-        else:
-            entries, fc, dc = _list_entries_flat(p, ignore_dirs)
+        list_entries = _list_entries_recursive if recursive else _list_entries_flat
+        entries, fc, dc = await asyncio.to_thread(list_entries, p, ignore_dirs)
 
         results.append({
             "path": dir_path, "success": True,

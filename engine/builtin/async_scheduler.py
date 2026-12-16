@@ -168,6 +168,9 @@ class AsyncScheduler:
         # wait only until the effective threshold, then deliver the same task in
         # the background if it is still pending. Purpose: the model receives an
         # immediate tool result placeholder while the subprocess keeps running.
+        # 同轮还有其他调用时必须等前台工作结束，包括被伪工具分隔的下一组调用。
+        if ctx.extra.get("has_later_calls"):
+            return None
         threshold = _execute_command_async_upgrade_threshold(tool_name, tool_args, ls.runtime_cfg)
         if threshold is None:
             return None  # default synchronous execution

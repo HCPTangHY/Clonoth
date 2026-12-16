@@ -18,6 +18,16 @@
 
 文本内嵌模式。工具定义写入 system prompt，模型以 `<<<TOOL_CALL>>>` 标记输出调用。适合不支持原生工具调用的模型。
 
+## 同一轮的执行顺序
+
+`engine.parallel_tools.enabled` 默认开启。每个推理步骤最多同时执行 `engine.parallel_tools.max_concurrency` 个只读调用，默认为 6。关闭开关或将上限设为 1 后，前台工具按声明顺序逐个执行。
+
+- `read_file`、`list_dir`、`get_context_window`、`search_web` 和 `read_media` 需要声明 `pure: true` 才能并发。`grep` 按实际操作判断，只有 `search` 可以并发。其他工具即使声明 `pure` 也默认串行。
+- 只有相邻的只读调用可以组成一批。写入、替换、切换工作区和命令都要等待前一批结束，后面的读取也要等它们完成。普通伪工具会分隔批次。
+- 工具级审批按声明顺序进行。每个调用使用独立的上下文，工具内部的路径检查仍然执行。返回结果按声明顺序进入模型上下文和会话历史。
+- 同轮后面还有调用时，`execute_command`、`remote_exec` 和 `read_media` 会等待前台执行结束。最后一个调用仍可按超时规则转入后台。
+- 显式声明 `async_mode: true` 的工具保持原来的后台执行方式。后续调用只等待它启动，依赖其结果的操作应在收到回传后发起。
+
 ## 输出模式
 
 节点配置中的 `output_mode` 决定回复方式：

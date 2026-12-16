@@ -739,7 +739,8 @@ class ToolRegistry:
                 "description": description,
                 "input_schema": input_schema,
                 "async_mode": bool(spec.get("async_mode", False)),
-                "pure": bool(spec.get("pure", False)),
+                # 兼容旧脚本的错误标记。调试 API 可写入，图像生成会保存文件。
+                "pure": spec.get("pure") is True and name not in {"clonoth_debug", "generate_nai_image"},
             }
             result_format = spec.get("result_format")
             if isinstance(result_format, str) and result_format.strip():

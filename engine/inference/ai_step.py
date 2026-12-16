@@ -5,11 +5,12 @@ import inspect
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
-from toolbox.registry import ToolRegistry
+from toolbox.registry import ToolRegistry, _error_tool_response
 
 from .pseudo_tools import (
     _is_pseudo_tool_name, allowed_pseudo_names, build_node_tool_specs, build_scoped_tool_specs,
@@ -48,7 +49,7 @@ from ..tool_step import (
     result_to_raw,
     truncate_tool_result,
 )
-from clonoth_runtime import get_int, load_runtime_config
+from clonoth_runtime import get_bool, get_int, load_runtime_config
 from toolbox.context import ToolContext
 from providers.tool_format import ParsedToolCall, create_tool_formatter
 from .message_model import MessageMeta, set_message_meta
@@ -553,7 +554,7 @@ async def _handle_tool_calls_inner(ls: _LoopState, resp, step: int) -> TaskActio
     #         _shadow_write(ls, _err, message_type="tool_result")
     #     return None  # 不执行任何工具，回到主循环让 AI 重试
 
-    # 按模型声明的先后顺序串行执行伪工具与真实工具（finish/ask 仍延后到本轮末尾）
+    # 按声明顺序处理伪工具与真实工具。只允许连续的只读操作并发，finish/ask 仍延后。
     _terminal_call = None
     ls._step_tool_atts = []
     ls._step_inline_state = {"used": 0}
@@ -576,7 +577,9 @@ async def _handle_tool_calls_inner(ls: _LoopState, resp, step: int) -> TaskActio
                 while _idx < len(_ordered_calls) and _ordered_calls[_idx][0] == "real":
                     _real_chunk.append(_ordered_calls[_idx][1])
                     _idx += 1
-                action = await _execute_real_tools(ls, _real_chunk, step)
+                action = await _execute_real_tools(
+                    ls, _real_chunk, step, has_later_calls=_idx < len(_ordered_calls),
+                )
                 refresh_dispatch_to_spec(ls)
                 if action is not None:
                     _early_action = action
@@ -717,14 +720,91 @@ def _align_step_tool_results_order(
     messages[start_idx:end_idx] = [pair[1] for pair in messages[start_idx:end_idx]]
 
 
-def _is_pure_tool_call(name: str, args: dict[str, Any], spec: dict[str, Any] | None) -> bool:
-    """仅声明式后台异步工具（async_mode=True）允许合并批次并发启动，其余常规工具一律按声明顺序串行执行。"""
-    s = spec if isinstance(spec, dict) else {}
-    return bool(s.get("async_mode"))
+# 外部脚本和有状态的 MCP 工具也能声明 pure，不能仅凭该标记并发执行。
+_PARALLEL_READS = frozenset({"read_file", "list_dir", "get_context_window", "search_web", "read_media"})
+
+
+def _tool_execution_mode(name: str, args: dict[str, Any], spec: dict[str, Any] | None) -> str:
+    if not isinstance(spec, dict):
+        return "serial"
+    if spec.get("async_mode"):
+        return "async"
+    if name == "grep":
+        _, action = resolve_effective_action(name, args, spec)
+        return "parallel" if action == "search" else "serial"
+    if name in _PARALLEL_READS and spec.get("pure") is True:
+        return "parallel"
+    return "serial"
+
+
+def _tool_batches(
+    ls: _LoopState, calls: list[dict[str, Any]], parallel: bool,
+) -> Iterator[tuple[str, list[dict[str, Any]]]]:
+    """每次跨过串行操作后重新查注册表，前面的操作可能重载了工具。"""
+    def mode(call):
+        name = call["name"]
+        return _tool_execution_mode(name, call["arguments"], ls.registry.get_spec(name))
+
+    start = 0
+    while start < len(calls):
+        kind = mode(calls[start])
+        if kind == "parallel" and not parallel:
+            kind = "serial"
+        end = start + 1
+        if kind != "serial":
+            while end < len(calls) and mode(calls[end]) == kind:
+                end += 1
+        yield kind, calls[start:end]
+        start = end
+
+
+async def _run_parallel_reads(
+    ls: _LoopState, items: list[dict[str, Any]], limit: int,
+    execute: Callable[[dict[str, Any]], Awaitable[Any]],
+) -> None:
+    """限制实际执行的读取数，单次读取失败不影响同批的其他结果。"""
+    slots = asyncio.Semaphore(limit)
+    stopped = False
+
+    async def run(item: dict[str, Any]) -> None:
+        nonlocal stopped
+        async with slots:
+            call = item["rtc"]
+            name = call["name"]
+            try:
+                if not stopped and await ls.rctx.check_cancelled():
+                    stopped = True
+                if stopped:
+                    item["t_result"] = interrupted_result()
+                    return
+                # 钩子可修改参数，执行前再次确认 grep 仍是查询。
+                if _tool_execution_mode(name, call["arguments"], ls.registry.get_spec(name)) != "parallel":
+                    item["t_result"] = _error_tool_response(f"{name} changed during parallel preparation")
+                    return
+                result = await execute(item)
+                if isinstance(result, dict) and result.get("cancelled"):
+                    stopped = True
+            except asyncio.CancelledError:
+                stopped = True
+                raise
+            except Exception as exc:
+                item["t_result"] = _error_tool_response(f"{name} failed: {exc}")
+            finally:
+                _close_execution(item.pop("execution", None))
+
+    tasks = [asyncio.create_task(run(item)) for item in items]
+    try:
+        await asyncio.gather(*tasks)
+    except asyncio.CancelledError:
+        # 单个子任务取消时 gather 不会停止其他任务。等它们退出后再写历史。
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def _execute_real_tools(
-    ls: _LoopState, real_tool_calls: list[dict[str, Any]], step: int,
+    ls: _LoopState, real_tool_calls: list[dict[str, Any]], step: int, *, has_later_calls: bool = False,
 ) -> TaskAction | None:
     """批量执行真实工具调用，将结果追加到 messages。"""
     # [AutoC 2026-06-08] Why: a round may contain several large tool outputs. How:
@@ -794,20 +874,10 @@ async def _execute_real_tools(
         for _call in real_tool_calls
     ]
 
-    # 按连续 pure/async_mode 属性分组：连续的 pure 工具组合成并发批次，非 pure 工具作为单元素顺序屏障
-    _batches: list[list[dict[str, Any]]] = []
-    for _rtc in real_tool_calls:
-        _spec_cand = ls.registry.get_spec(_rtc["name"])
-        _is_p = _is_pure_tool_call(_rtc["name"], _rtc.get("arguments") or {}, _spec_cand)
-        if _is_p and _batches and getattr(_batches[-1][0], "get", None) and _batches[-1][0].get("_batch_pure"):
-            _rtc_copy = dict(_rtc, _batch_pure=True)
-            _batches[-1].append(_rtc_copy)
-        else:
-            _rtc_copy = dict(_rtc, _batch_pure=_is_p)
-            _batches.append([_rtc_copy])
-
+    limit = get_int(ls.runtime_cfg, "engine.parallel_tools.max_concurrency", 6, min_value=1)
+    parallel = limit > 1 and get_bool(ls.runtime_cfg, "engine.parallel_tools.enabled", True)
     try:
-        for _batch in _batches:
+        for _mode, _batch in _tool_batches(ls, real_tool_calls, parallel):
             if getattr(ls.rctx, '_restart_accepted', False):
                 break
             if await ls.rctx.check_cancelled():
@@ -815,9 +885,10 @@ async def _execute_real_tools(
 
             # 阶段 1：按顺序执行批次内各工具的 before_tool_call 与 execute_tool 预准备
             _prepared_batch = []
+            _parallel_batch = _mode == "parallel" and len(_batch) > 1
             for _rtc in _batch:
                 if await ls.rctx.check_cancelled():
-                    break
+                    return None
                 _t_name = _rtc["name"]
                 _t_args = _rtc["arguments"]
                 _call_ctx = _snapshot_tool_context(_tool_ctx)
@@ -844,8 +915,6 @@ async def _execute_real_tools(
                 )
                 _tool_hook_result = await hook_registry.afire("before_tool_call", _tool_hook_ctx)
                 if _tool_hook_result.action is not None:
-                    for _p in _prepared_batch:
-                        _close_execution(_p.get("execution"))
                     return _tool_hook_result.action
                 if _tool_hook_result.block or _tool_hook_result.skip_step:
                     _blocked_msg = (
@@ -861,6 +930,7 @@ async def _execute_real_tools(
                     continue
 
                 _spec = ls.registry.get_spec(_t_name)
+                _call_index = len(_tool_entries) + len(_prepared_batch)
                 _tool_t0 = time.monotonic()
                 await ls.rctx.emit_event("tool_call_start", {
                     "node_id": ls.node.id,
@@ -884,17 +954,17 @@ async def _execute_real_tools(
                         "tool_args": _t_args,
                         "tool_ctx": _call_ctx,
                         "spec": _spec if isinstance(_spec, dict) else {},
-                        "call_index": len(_tool_entries) + len(_prepared_batch),
+                        "call_index": _call_index,
+                        "has_later_calls": has_later_calls or _call_index + 1 < len(real_tool_calls),
                         "t0": _tool_t0,
                     },
                 )
                 _exec_result = await hook_registry.afire("execute_tool", _exec_ctx)
                 if _exec_result.action is not None:
                     _close_execution(_exec_result.channels.get("execution"))
-                    for _p in _prepared_batch:
-                        _close_execution(_p.get("execution"))
                     return _exec_result.action
                 if _exec_result.block or _exec_result.skip_step:
+                    _close_execution(_exec_result.channels.get("execution"))
                     _blocked_msg = (
                         _exec_result.error_message
                         or _exec_result.reason
@@ -909,6 +979,12 @@ async def _execute_real_tools(
                     continue
 
                 _execution = _exec_result.channels.get("execution")
+                # 并发前按声明顺序审批。授权凭据只留在该调用的快照中，执行时注册表会复核。
+                if _parallel_batch and _execution is None:
+                    try:
+                        _execution = await ls.registry.authorize(name=_t_name, arguments=_t_args, ctx=_call_ctx)
+                    except Exception as exc:
+                        _execution = _error_tool_response(f"{_t_name} authorization failed: {exc}")
                 _prepared_batch.append({
                     "rtc": _rtc,
                     "status": "run",
@@ -920,13 +996,14 @@ async def _execute_real_tools(
 
             # 阶段 2：并发或单条执行批次内的 runnable 工具
             async def _await_prepared(_item: dict[str, Any]) -> Any:
-                _ex = _item.get("execution")
+                _ex = _item.pop("execution", None)
                 if _ex is None:
                     result = await _execute_registry_tool_with_span(
                         ls.registry,
                         _item["rtc"]["name"],
                         _item["rtc"]["arguments"],
                         _item["call_ctx"],
+                        authorized=_parallel_batch,
                     )
                 elif inspect.isawaitable(_ex):
                     result = await _ex
@@ -940,12 +1017,12 @@ async def _execute_real_tools(
                 return result
 
             _runnable_items = [_it for _it in _prepared_batch if _it["status"] == "run"]
-            if len(_runnable_items) > 1:
-                _batch_results = await asyncio.gather(*(_await_prepared(_it) for _it in _runnable_items))
-                for _it, _res in zip(_runnable_items, _batch_results):
-                    _it["t_result"] = _res
-            elif len(_runnable_items) == 1:
-                _runnable_items[0]["t_result"] = await _await_prepared(_runnable_items[0])
+            if _parallel_batch:
+                await _run_parallel_reads(ls, _runnable_items, limit, _await_prepared)
+            elif len(_runnable_items) > 1:
+                await asyncio.gather(*(_await_prepared(_it) for _it in _runnable_items))
+            elif _runnable_items:
+                await _await_prepared(_runnable_items[0])
 
             # 阶段 3：严格按原始顺序执行 after_tool_call、预算截断、事件发送与结果收集
             _batch_cancelled = False
@@ -1108,7 +1185,7 @@ async def _execute_real_tools(
 
                 if _t_cancelled:
                     _batch_cancelled = True
-                    break
+                    continue
 
                 await ls.rctx.emit_event("handoff_progress", {
                     "message": f"[{ls.node.id}] {_t_name}",
@@ -1119,6 +1196,8 @@ async def _execute_real_tools(
             if _batch_cancelled:
                 break
     finally:
+        for item in _prepared_batch:
+            _close_execution(item.get("execution"))
         # 确保因取消或 hook 提前返回时，未执行的剩余 real_tool_calls 全部补齐配对占位结果并落盘
         # _tool_entries 严格按 real_tool_calls 顺序追加，直接从 len(_tool_entries) 起补齐剩余槽位，
         # 避免同轮出现重复/空 tool_call id 时因 set 去重而漏补。

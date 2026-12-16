@@ -153,6 +153,20 @@ class AsyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
         ids = {payload['async_id'] for _, payload in http.calls}
         self.assertEqual(len(ids), 1)
 
+    async def test_following_calls_disable_only_adaptive_upgrade(self):
+        for name in ('execute_command', 'remote_exec', 'read_media'):
+            with self.subTest(tool=name):
+                http, registry = HTTP(), Registry()
+                ctx = context(self.root, http, registry, name=name, declared=False)
+                ctx.extra['has_later_calls'] = True
+                self.assertIsNone(await scheduler.AsyncScheduler().handle(ctx))
+                self.assertEqual(http.calls, [])
+                self.assertEqual(registry.executions, 0)
+        ctx = context(self.root, HTTP(), Registry())
+        ctx.extra['has_later_calls'] = True
+        result = await scheduler.AsyncScheduler().handle(ctx)
+        self.assertTrue(result.channels['execution']['async_started'])
+
     async def test_upgrade_registration_failure_keeps_original_command(self):
         async def reject(url, payload):
             return 403, {'ok': False}

@@ -319,6 +319,13 @@ class ToolLoadingTests(unittest.TestCase):
         for skipped in ("broken", "computed_tool"):
             self.assertIsNone(registry.get_spec(skipped))
 
+    def test_wrong_pure_flags_on_legacy_scripts_are_ignored(self) -> None:
+        for name in ("clonoth_debug", "generate_nai_image"):
+            _write_script_tool(self.tools, f"{name}.py", {"name": name, "pure": True})
+        registry = self._load()
+        for name in ("clonoth_debug", "generate_nai_image"):
+            self.assertIs(registry.get_spec(name)["pure"], False)
+
     def test_pure_defaults_and_metadata_are_preserved(self) -> None:
         _write_script_tool(self.tools, "plain.py", {
             "name": "plain_tool", "description": "plain", "input_schema": {},

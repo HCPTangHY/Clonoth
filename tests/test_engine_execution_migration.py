@@ -107,6 +107,9 @@ class FakeRegistry:
     def list_specs(self):
         return list(self._specs.values())
 
+    async def authorize(self, *, name, arguments, ctx):
+        return None
+
     async def execute(self, *, name, arguments, ctx, _authorized=False):
         self.started.append(name)
         self.arguments[name] = dict(arguments or {})
@@ -316,17 +319,22 @@ class AsyncBarrierTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen, ["async-1", "async-2", "sync"])
             self.assertTrue(first_started.is_set())
 
-    async def test_batching_uses_async_mode_not_pure(self):
+    async def test_only_reviewed_reads_or_explicit_background_calls_can_batch(self):
         cases = (
-            (None, False),
-            (spec("plain"), False),
-            (spec("pure", pure=True), False),
-            (spec("sync", pure=True, async_mode=False), False),
-            (spec("background", pure=False, async_mode=True), True),
+            ("read_file", {}, None, "serial"),
+            ("read_file", {}, spec("read_file", pure=False), "serial"),
+            ("grep", {}, spec("grep"), "parallel"),
+            ("grep", {"mode": "replace", "action": "search"}, spec("grep", pure=True), "serial"),
+            ("grep", {"mode": "other"}, spec("grep"), "serial"),
+            ("read_media", {}, spec("read_media", pure=True, async_mode=True), "async"),
         )
-        for tool_spec, expected in cases:
-            with self.subTest(spec=tool_spec):
-                self.assertIs(ai_step._is_pure_tool_call("tool", {}, tool_spec), expected)
+        for name, args, tool_spec, expected in cases:
+            with self.subTest(name=name, args=args):
+                self.assertEqual(ai_step._tool_execution_mode(name, args, tool_spec), expected)
+        for name in ("read_file", "list_dir", "get_context_window", "search_web", "read_media"):
+            self.assertEqual(ai_step._tool_execution_mode(name, {}, spec(name, pure=True)), "parallel")
+        for name in ("clonoth_debug", "generate_nai_image", "mcp_browser_read", "unknown", "write_file"):
+            self.assertEqual(ai_step._tool_execution_mode(name, {}, spec(name, pure=True)), "serial")
 
         order: list[str] = []
 
@@ -349,6 +357,166 @@ class AsyncBarrierTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(ai_step.hook_registry, "afire", side_effect=no_hook):
                 await ai_step._handle_tool_calls(ls, calls, 0)
         self.assertEqual(order, [item for cid in ("c1", "c2", "c3", "c4") for item in (f"start:{cid}", f"end:{cid}")])
+
+    async def test_parallel_reads_stop_at_writes_and_commit_in_declaration_order(self):
+        seen, after = [], []
+        ready = {key: asyncio.Event() for key in ("b", "e")}
+
+        async def run(args, ctx):
+            key = ctx.tool_call_id
+            seen.append("start:" + key)
+            if key in ("a", "d"):
+                await ready[{"a": "b", "d": "e"}[key]].wait()
+            elif key in ready:
+                ready[key].set()
+            seen.append("end:" + key)
+            return {"ok": True, "data": {"result": key}}
+
+        async def hook(point, ctx):
+            if point == "after_tool_call":
+                after.append(ctx.tool_call.id)
+            return HookResult()
+
+        names = ("read_file", "grep", "list_dir", "write_file")
+        registry = FakeRegistry({n: spec(n, pure=n in ("read_file", "list_dir")) for n in names},
+                                {n: run for n in names})
+        store = RecordingStore()
+        calls = response(tool_call("a", "read_file"), tool_call("b", "grep"),
+                         tool_call("c", "grep", {"mode": "replace"}),
+                         tool_call("d", "list_dir"), tool_call("e", "read_file"),
+                         tool_call("f", "write_file"), tool_call("g", "read_file"))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ai_step.hook_registry, "afire", side_effect=hook):
+            ls = make_ls(tmp, registry=registry, allowed_real=names, store=store)
+            await asyncio.wait_for(ai_step._handle_tool_calls(ls, calls, 0), 3)
+        self.assertEqual(seen, ["start:a", "start:b", "end:b", "end:a", "start:c", "end:c",
+                                "start:d", "start:e", "end:e", "end:d", "start:f", "end:f", "start:g", "end:g"])
+        self.assertEqual(after, list("abcdefg"))
+        self.assertEqual([m["content"] for m in ls.messages if m["role"] == "tool"], after)
+        self.assertEqual([m.tool_call_id for m in store.rows if m.role == "tool"], after)
+
+    async def test_parallel_limit_and_serial_fallback(self):
+        for config, expected in (({}, 6), ({"max_concurrency": 2}, 2), ({"max_concurrency": 0}, 1),
+                                 ({"enabled": False}, 1)):
+            with self.subTest(config=config):
+                running = peak = 0
+
+                async def run(args, ctx):
+                    nonlocal running, peak
+                    running += 1
+                    peak = max(peak, running)
+                    await asyncio.sleep(0)
+                    running -= 1
+                    return {"ok": True, "data": {"result": ctx.tool_call_id}}
+
+                reg = FakeRegistry({"read_file": spec("read_file", pure=True)}, {"read_file": run})
+                with tempfile.TemporaryDirectory() as tmp, patch.object(ai_step.hook_registry, "afire", side_effect=no_hook):
+                    ls = make_ls(tmp, registry=reg, allowed_real={"read_file"})
+                    ls.runtime_cfg = {"engine": {"parallel_tools": config}}
+                    calls = response(*(tool_call(str(i), "read_file") for i in range(9)))
+                    await ai_step._handle_tool_calls(ls, calls, 0)
+                self.assertEqual(peak, expected)
+                self.assertEqual(len(reg.started), 9)
+
+    async def test_approval_denial_and_failure_are_local_to_one_call(self):
+        events = []
+
+        async def approve(*, name, arguments, ctx):
+            events.append("approve:" + ctx.tool_call_id)
+            if ctx.tool_call_id == "b":
+                return {"ok": False, "error": "denied"}
+            ctx._approved_guard_fps = {ctx.tool_call_id}
+
+        async def read(args, ctx):
+            events.append("read:" + ctx.tool_call_id)
+            await asyncio.sleep(0)
+            if ctx.tool_call_id == "a":
+                raise OSError("read failed")
+            return {"ok": True, "data": {"result": sorted(ctx._approved_guard_fps)[0]}}
+
+        reg = FakeRegistry({"read_file": spec("read_file", pure=True)}, {"read_file": read})
+        reg.authorize = approve
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ai_step.hook_registry, "afire", side_effect=no_hook):
+            ls = make_ls(tmp, registry=reg, allowed_real={"read_file"})
+            calls = response(*(tool_call(i, "read_file") for i in "abc"))
+            await ai_step._handle_tool_calls(ls, calls, 0)
+        self.assertEqual(events, ["approve:a", "approve:b", "approve:c", "read:a", "read:c"])
+        results = [m["_meta"]["tool_result_structured"] for m in ls.messages if m["role"] == "tool"]
+        self.assertIn("read failed", results[0]["error"])
+        self.assertEqual(results[1]["error"], "denied")
+        self.assertEqual(results[2]["data"]["result"], "c")
+
+    async def test_parallel_cancellation_drains_siblings_preserves_completed_and_skips_write(self):
+        entered, stopped = asyncio.Event(), asyncio.Event()
+
+        async def read(args, ctx):
+            if ctx.tool_call_id == "a":
+                return {"ok": True, "data": {"result": "kept"}}
+            if ctx.tool_call_id == "c":
+                await entered.wait()
+                raise asyncio.CancelledError
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        reg = FakeRegistry({"read_file": spec("read_file", pure=True)}, {"read_file": read})
+        store = RecordingStore()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ai_step.hook_registry, "afire", side_effect=no_hook):
+            ls = make_ls(tmp, registry=reg, allowed_real={"read_file", "write_file"}, store=store)
+            calls = response(*(tool_call(i, "read_file") for i in "abc"), tool_call("d", "write_file"))
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(ai_step._handle_tool_calls(ls, calls, 0), 3)
+        self.assertTrue(stopped.is_set())
+        self.assertNotIn("write_file", reg.started)
+        self.assertEqual([m.tool_call_id for m in store.rows if m.role == "tool"], list("abcd"))
+        results = [m["_meta"]["tool_result_structured"] for m in ls.messages if m["role"] == "tool"]
+        self.assertEqual(results[0]["data"]["result"], "kept")
+        self.assertTrue(all(r["cancelled"] for r in results[1:]))
+
+    async def test_grep_changed_by_hook_cannot_write_in_read_batch(self):
+        async def hook(point, ctx):
+            if point == "before_tool_call" and ctx.tool_call and ctx.tool_call.id == "b":
+                ctx.extra["tool_args"]["mode"] = "replace"
+            return HookResult()
+
+        reg = FakeRegistry({"grep": spec("grep")})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ai_step.hook_registry, "afire", side_effect=hook):
+            ls = make_ls(tmp, registry=reg, allowed_real={"grep"})
+            await ai_step._handle_tool_calls(ls, response(tool_call("a", "grep"), tool_call("b", "grep")), 0)
+        self.assertEqual(reg.started, ["grep"])
+        self.assertNotIn("mode", reg.arguments["grep"])
+        self.assertFalse(ls.messages[-1]["_meta"]["tool_result_structured"]["ok"])
+
+    async def test_cancelled_result_stops_queued_reads_and_next_write(self):
+        async def read(args, ctx):
+            return {"ok": False, "cancelled": True, "error": "cancelled"}
+
+        reg = FakeRegistry({"read_file": spec("read_file", pure=True)}, {"read_file": read})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ai_step.hook_registry, "afire", side_effect=no_hook):
+            ls = make_ls(tmp, registry=reg, allowed_real={"read_file", "write_file"})
+            ls.runtime_cfg = {"engine": {"parallel_tools": {"max_concurrency": 2}}}
+            calls = response(*(tool_call(i, "read_file") for i in "abcd"), tool_call("e", "write_file"))
+            await ai_step._handle_tool_calls(ls, calls, 0)
+        self.assertEqual(reg.started, ["read_file"])
+        self.assertEqual([m["tool_call_id"] for m in ls.messages if m["role"] == "tool"], list("abcde"))
+        self.assertTrue(all(m["_meta"]["tool_result_structured"]["cancelled"] for m in ls.messages[1:]))
+
+    async def test_commands_before_real_or_pseudo_calls_cannot_upgrade(self):
+        flags = []
+
+        async def hook(point, ctx):
+            if point == "execute_tool":
+                flags.append(ctx.extra["has_later_calls"])
+            return HookResult()
+
+        calls = response(tool_call("a", "execute_command"), tool_call("b", "remote_exec"),
+                         tool_call("c", "intermediate_reply"), tool_call("d", "execute_command"))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ai_step.hook_registry, "afire", side_effect=hook), \
+                patch.object(ai_step, "_handle_pseudo_tool", new=AsyncMock(return_value=None)):
+            ls = make_ls(tmp, allowed_real={"execute_command", "remote_exec"}, allowed_pseudo={"intermediate_reply"})
+            await ai_step._handle_tool_calls(ls, calls, 0)
+        self.assertEqual(flags, [True, True, False])
 
     async def test_shared_step_budget_spans_every_batch(self):
         registry = FakeRegistry({}, {
