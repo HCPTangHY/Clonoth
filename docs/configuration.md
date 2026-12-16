@@ -38,7 +38,8 @@ supervisor: {}
 
 - `compact`：`threshold_tokens` 为自动压缩阈值，`keep_recent` 为优先保留的最近任务段数。压缩时保留完整工具调用配对，并根据剩余空间调整保留量；不再每轮自动删减历史前部。
   **历史保留提示**：当前等待压缩结果的恢复路径仍包含应急裁剪策略。摘要未通过校验时，可能用失败提示替代旧消息以恢复运行；这不等同于保留全部原文，不能将上下文压缩当作历史备份。
-- `child_session`：子会话隔离配置，例如 `ttl_hours`、`max_per_parent`、`main_session_enabled`。
+- `child_session.ttl_hours` 默认保留普通 `fresh` 和 `fork` 子会话 24 小时。`child_session.short_lived_ttl_hours` 默认保留输出审核和压缩会话 1 小时。两项配置的最小值均为 1 小时。启动时和每分钟检查一次，保留活跃任务引用的会话及 `accumulate` 长期会话。
+- 自动记忆提取的临时会话随任务结束清理。每小时检查一次未登记的旧文件，只有确认来自记忆提取、未被任务引用且会话及相关记录均超过 24 小时没有更新时才清理。
 - `parallel_tools.enabled` 默认开启同轮连续只读调用并发，`parallel_tools.max_concurrency` 默认值为 6，设为 1 后逐个执行。
 - `retry`：LLM 调用失败后的重试配置，例如最大重试次数、初始延迟、最大延迟和退避倍数。
 - `http`：引擎 HTTP 客户端超时。

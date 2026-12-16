@@ -292,6 +292,7 @@ def main() -> None:
         from .types import ApprovalStatus
         _REAP_INTERVAL = 60.0
         _GRACE = timedelta(seconds=60)
+        next_memory_sweep = 0.0
         while True:
             time.sleep(_REAP_INTERVAL)
             try:
@@ -358,6 +359,10 @@ def main() -> None:
                     # stale registry 清理。Purpose: 旧遗留 reset 行和 24h 无活动的
                     # fresh/fork child 会话会被自动移除，accumulate 会话保留。
                     state._cleanup_stale_sessions_locked()
+                # 孤立文件按小时扫描，避免在主锁内逐个解析会话文件。
+                if time.monotonic() >= next_memory_sweep:
+                    next_memory_sweep = time.monotonic() + 3600
+                    state.cleanup_orphaned_memory_sessions()
             except Exception as e:
                 _log(f"[zombie-reaper] error: {e}")
 

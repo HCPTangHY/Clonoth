@@ -997,6 +997,7 @@ class TaskStoreMixin:
                 task.completed_execution_id = execution_id
                 task.input["_completed_worker_id"] = wid
                 self._event_task_snapshot("task_cancelled", task, component="engine")
+                self._cleanup_task_child_session_if_needed(task)
                 return task
 
             task.result = dict(result or {})

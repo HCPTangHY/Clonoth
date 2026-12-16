@@ -5,6 +5,7 @@ import copy
 import json
 import logging
 import queue
+import re
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -1964,19 +1965,20 @@ class TaskRouterMixin:
     # ------------------------------------------------------------------ #
 
     def _cleanup_task_child_session_if_needed(self, task: Task) -> None:
-        """task 终态时保留其 child session，交由 TTL sweep 统一回收。
-
-        [2026-11-02] 审计修复：fresh/fork dispatch session 不再完成即删。
-        Why: Web 子会话视图靠回调消息里的 child_session_id 定位历史，终态立即
-        _expire_child_session 会让回调到达前的子会话变成空态死链。How: 终态只保留
-        （与 accumulate 同级），删除统一交给 _cleanup_stale_sessions_locked 的 24h
-        TTL sweep，由它保护仍被非终态 task 引用的 child/branch。Purpose: 「完成保
-        留 + TTL 回收」单一出口，与前端历史视图和 test_child_session_retention 契约一致。
-        """
-        child_sid = str(task.input.get("child_session_id") or "").strip()
-        if not child_sid:
+        """普通子会话由 TTL 回收，自动记忆提取的独立临时会话在终态清理。"""
+        if not (task.input.get("_temporary_memory_session") is True
+                and task.input.get("_system_task") is True and self._task_terminal(task)):
             return
-        return
+        child_sid = str(task.input.get("child_session_id") or "")
+        if (not re.fullmatch(r"child_[0-9a-f]{12}", child_sid) or child_sid == task.session_id
+                or child_sid in self._session_store._registry or child_sid in self.sessions
+                or child_sid in self.child_session_map.values() or child_sid in self.conversation_map.values()
+                or child_sid in self._task_referenced_session_ids_locked()):
+            return
+        try:
+            self._delete_conversation_session_locked(child_sid)
+        except OSError:
+            log.warning("Unable to clean temporary memory session %s", child_sid, exc_info=True)
 
     # ------------------------------------------------------------------ #
     #  压缩 dispatch 结果处理

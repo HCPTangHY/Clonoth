@@ -27,7 +27,8 @@ engine:
 
   # Child Session 隔离：dispatch 子节点使用独立 session，替代 node_contexts snapshot 机制
   child_session:
-    ttl_hours: 24              # child session 不活跃超过此时间后过期
+    ttl_hours: 24              # 普通 fresh/fork 会话保留时间
+    short_lived_ttl_hours: 1   # output_chain 审核和 system.compactor 的保留时间
     max_per_parent: 50         # 单个父 session 最多关联的子 session 数
     # Step 2（2026-04-16）：主节点是否也走 ConversationStore，替代 node_contexts snapshot。
     # true  = 主节点入口 task 不再注入 context_ref，history 从 data/conversations/{session_id}.jsonl 加载，

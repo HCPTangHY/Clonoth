@@ -14,8 +14,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+import json
+import os
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 import uuid
@@ -28,6 +32,8 @@ from supervisor.types import TaskStatus  # noqa: E402
 # 只绑定实际用到的方法，保持对象是 SimpleNamespace（不跑 SupervisorState.__init__）。
 _BOUND_METHODS = (
     "_cleanup_stale_sessions_locked",
+    "cleanup_orphaned_memory_sessions",
+    "_reconcile_after_restart",
     "_cleanup_task_child_session_if_needed",
     "_task_referenced_session_ids_locked",
     "_task_terminal",
@@ -70,6 +76,9 @@ def _task(*, status: TaskStatus, session_id: str = "sess_parent", task_id: str =
 def _make_state(tmp: Path) -> SimpleNamespace:
     state = SimpleNamespace(
         workspace_root=tmp,
+        _lock=threading.RLock(),
+        restart_recovery=SimpleNamespace(protected_sessions=set()),
+        _is_entry_branch_session_locked=lambda sid: False,
         sessions={},
         session_generations={},
         tasks={},
@@ -241,6 +250,91 @@ class ChildSessionRetentionTests(unittest.TestCase):
         self.assertTrue(_conv_file(self.ws, child).exists())
 
     # ---- 24h TTL sweep：记录 + JSONL + 映射一起清 ---------------------- #
+
+    def test_short_retention_matches_on_restart_and_periodic_sweep(self) -> None:
+        for sweep in (self.state._reconcile_after_restart, self.state._cleanup_stale_sessions_locked):
+            with self.subTest(sweep=sweep.__name__):
+                for name in ("qa", "compact", "normal", "active", "recent", "long"):
+                    sid = _add_child(self.state, child_sid="child_" + name,
+                                     context_mode="accumulate" if name == "long" else "fresh",
+                                     hours_ago=0.5 if name == "recent" else 2)
+                    row = self.state._session_store._registry[sid]
+                    if name == "compact":
+                        row["node_id"] = "system.compactor"
+                    elif name != "normal":
+                        row["context_key"] = "output_chain:example"
+                self.state.restart_recovery.protected_sessions.add("child_active")
+                self.state.tasks["t"] = _task(status=TaskStatus.running, child_session_id="child_active")
+                sweep()
+                self.assertEqual(set(self.state._session_store._registry),
+                                 {"child_" + n for n in ("active", "normal", "recent", "long")})
+                for name in ("qa", "compact"):
+                    self.assertFalse(_conv_file(self.ws, "child_" + name).exists())
+                    self.assertFalse(_tr_file(self.ws, "child_" + name).exists())
+
+    def test_configured_retention_and_invalid_date(self) -> None:
+        (self.ws / "config").mkdir()
+        (self.ws / "config/runtime.yaml").write_text(
+            "engine:\n  child_session:\n    ttl_hours: 3\n    short_lived_ttl_hours: 2\n", encoding="utf-8")
+        for sid, age in (("ordinary", 4), ("qa", 1.5), ("broken", 99)):
+            _add_child(self.state, child_sid=sid, hours_ago=age)
+        rows = self.state._session_store._registry
+        rows["qa"]["context_key"] = "output_chain:abc"
+        rows["broken"]["last_active_at"] = "bad-date"
+        self.state._cleanup_stale_sessions_locked()
+        self.assertEqual(set(rows), {"qa", "broken"})
+
+    def test_memory_dispatch_creates_disposable_session_and_only_cleans_it_at_terminal(self) -> None:
+        from engine.builtin.memory_extract import MemoryExtractHandler
+        for status in (TaskStatus.completed, TaskStatus.failed, TaskStatus.cancelled):
+            created = {}
+            MemoryExtractHandler()._dispatch_memory_extract_locked(
+                ctx={"create_task": lambda **kwargs: created.update(kwargs), "workspace_root": self.ws},
+                session_id="parent", pending_extract={"transcript": "fixture"},
+            )
+            task = _task(status=TaskStatus.suspended, session_id="parent", **created["input_data"])
+            sid = task.input["child_session_id"]
+            conv = _write_jsonl(self.ws, "conversations", sid)
+            transcript = _write_jsonl(self.ws, "transcripts", sid)
+            parent = _write_jsonl(self.ws, "conversations", "parent")
+            self.state._cleanup_task_child_session_if_needed(task)
+            self.assertTrue(conv.exists())
+            task.status = status
+            self.state.tasks["other"] = _task(status=TaskStatus.pending, child_session_id=sid)
+            self.state._cleanup_task_child_session_if_needed(task)
+            self.assertTrue(conv.exists())
+            self.state.tasks.clear()
+            self.state._cleanup_task_child_session_if_needed(task)
+            self.assertFalse(conv.exists())
+            self.assertFalse(transcript.exists())
+            self.assertTrue(parent.exists())
+
+    def test_orphan_sweep_checks_ownership_age_and_live_references(self) -> None:
+        old = time.time() - 90000
+        paths = {}
+        for n, case in enumerate(("old", "recent", "live", "registered", "other", "corrupt", "new_transcript", "mapped")):
+            sid = f"child_{n:012x}"
+            path = _write_jsonl(self.ws, "conversations", sid)
+            transcript = _write_jsonl(self.ws, "transcripts", sid)
+            paths[case] = (path, transcript)
+            first = {"role": "user", "message_type": "user_input", "source_task_id": "t",
+                     "source_node_id": "ereuna_qa" if case == "other" else "system.memory_extractor"}
+            path.write_text("{" if case == "corrupt" else json.dumps(first) + "\n", encoding="utf-8")
+            if case != "recent":
+                os.utime(path, (old, old))
+            if case != "new_transcript":
+                os.utime(transcript, (old, old))
+            if case == "live":
+                self.state.tasks["t"] = _task(status=TaskStatus.suspended, child_session_id=sid)
+            if case == "registered":
+                self.state._session_store._registry[sid] = {"context_mode": "accumulate"}
+            if case == "mapped":
+                self.state.conversation_map["external"] = sid
+        self.assertEqual(self.state.cleanup_orphaned_memory_sessions(), 1)
+        self.assertEqual(self.state.cleanup_orphaned_memory_sessions(), 0)
+        for case, pair in paths.items():
+            for path in pair:
+                self.assertEqual(path.exists(), case != "old", case)
 
     def test_sweep_removes_stale_child_with_jsonl_and_mapping(self) -> None:
         stale = _add_child(self.state, child_sid="child_stale", context_mode="fresh", hours_ago=25)

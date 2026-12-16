@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
+import stat
 import sys
 import threading
 import uuid
@@ -11,6 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from clonoth_runtime import get_int, load_runtime_config
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +40,27 @@ from .types import (
     TaskKind,
     TaskStatus,
 )
+
+
+def _child_expired(entry: dict, now: datetime, cfg: dict) -> bool:
+    """启动和定时清理共用保留期。时间异常时保留，避免误删。"""
+    mode = str(entry.get("context_mode") or "").strip()
+    if mode == "accumulate":
+        return False
+    if not mode:
+        return True  # 旧版临时子会话没有 context_mode
+    short = (str(entry.get("context_key") or "").startswith("output_chain:")
+             or entry.get("node_id") == "system.compactor")
+    key = "short_lived_ttl_hours" if short else "ttl_hours"
+    hours = get_int(cfg, f"engine.child_session.{key}", 1 if short else 24, min_value=1)
+    stamp = entry.get("last_active_at") or entry.get("updated_at") or entry.get("created_at")
+    try:
+        updated = datetime.fromisoformat(str(stamp))
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        return (now - updated).total_seconds() > hours * 3600
+    except (ValueError, OverflowError):
+        return False
 
 
 class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
@@ -593,39 +618,16 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
             if str(sid).startswith("branch_"):
                 mark_stale(sid)
 
-        # 3. 清理非 accumulate 的 child session。
-        # [AutoC 2026-05-30] 与 _cleanup_stale_sessions_locked 保持一致：
-        #   - accumulate: 永久保留
-        #   - 无 context_mode（历史遗留）: 直接清理，不等 TTL
-        #   - fresh/fork: 24h 无活动后清理
-        stale_threshold = datetime.now(timezone.utc) - timedelta(hours=24)
+        # 3. 与定时清理使用相同的保留期，恢复中的任务由 mark_stale 保护。
+        now = _now()
+        cfg = load_runtime_config(self.workspace_root)
         for sid, entry in list(self._session_store._registry.items()):
             if sid in seen_stale or not isinstance(entry, dict):
                 continue
             if not entry.get("is_child"):
                 continue
-            ctx_mode = str(entry.get("context_mode") or "").strip()
-            if ctx_mode == "accumulate":
-                continue
-            # 无 context_mode 的历史 child session 直接清理
-            if not ctx_mode:
+            if _child_expired(entry, now, cfg):
                 mark_stale(sid)
-                continue
-            # fresh/fork: 正常 TTL 检查
-            updated_str = (
-                entry.get("last_active_at")
-                or entry.get("updated_at")
-                or entry.get("created_at")
-                or ""
-            )
-            try:
-                updated_at = datetime.fromisoformat(str(updated_str))
-                if updated_at.tzinfo is None:
-                    updated_at = updated_at.replace(tzinfo=timezone.utc)
-                if updated_at < stale_threshold:
-                    mark_stale(sid)
-            except Exception:
-                pass
 
         # 执行清理。
         for sid in stale_sids:
@@ -671,18 +673,7 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
                 if children
             }
 
-            conv_path = self.workspace_root / "data" / "conversations" / f"{sid}.jsonl"
-            if conv_path.exists():
-                try:
-                    conv_path.unlink()
-                except Exception:
-                    pass
-            tr_path = self.workspace_root / "data" / "transcripts" / f"{sid}.jsonl"
-            if tr_path.exists():
-                try:
-                    tr_path.unlink()
-                except Exception:
-                    pass
+            self._delete_conversation_session_locked(sid)
             if self._session_store._registry.pop(sid, None) is not None:
                 cleaned += 1
 
@@ -1326,28 +1317,10 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         Child Session 隔离（Phase A）：从 sessions.json 的 last_active_at 字段
         判定是否过期。如果记录不存在或已 reset，视为过期。
         """
-        from clonoth_runtime import get_int, load_runtime_config
-        runtime_cfg = load_runtime_config(self.workspace_root)
-        ttl_hours = get_int(runtime_cfg, "engine.child_session.ttl_hours", 24, min_value=1)
-
         entry = self._session_store._registry.get(child_session_id)
         if entry is None or entry.get("reset"):
             return True
-        # [AutoC 2026-05-30] Why: accumulate child session 是长期上下文，老大要求
-        # 永久保留，不能再按 24h TTL 失效。How: 在 TTL 判断前直接保留明确标记
-        # 为 accumulate 的记录。Purpose: get_or_create_child_session 不会因时间流逝
-        # 创建新的 accumulate 会话并留下旧记录。
-        if str(entry.get("context_mode") or "").strip() == "accumulate":
-            return False
-        last_active_str = entry.get("last_active_at", "")
-        if not last_active_str:
-            return True
-        try:
-            last_active = datetime.fromisoformat(last_active_str)
-            age_hours = (_now() - last_active).total_seconds() / 3600
-            return age_hours > ttl_hours
-        except (ValueError, TypeError):
-            return True
+        return _child_expired(entry, _now(), load_runtime_config(self.workspace_root))
 
     def _expire_child_session(self, child_session_id: str) -> None:
         """删除一个过期的 child session。
@@ -1427,6 +1400,56 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
                 protected.update(branches_for_parent(pid))
         return protected
 
+    def cleanup_orphaned_memory_sessions(self) -> int:
+        """低频回收旧版记忆提取文件。读取首条消息时不持有 Supervisor 锁。"""
+        data = self.workspace_root / "data"
+        cutoff = (_now() - timedelta(hours=24)).timestamp()
+        with self._lock:
+            registered = set(self._session_store._registry)
+        candidates = []
+        for path in (data / "conversations").glob("child_*.jsonl"):
+            if path.stem in registered or not re.fullmatch(r"child_[0-9a-f]{12}", path.stem):
+                continue
+            try:
+                info = path.lstat()
+                if info.st_mtime >= cutoff or not stat.S_ISREG(info.st_mode):
+                    continue
+                with path.open("rb") as stream:
+                    first = json.loads(stream.readline(65536))
+                if (isinstance(first, dict) and first.get("source_node_id") == "system.memory_extractor"
+                        and first.get("source_task_id") and first.get("role") == "user"
+                        and first.get("message_type") == "user_input"):
+                    candidates.append((path, info))
+            except (OSError, ValueError, RecursionError):
+                continue
+
+        removed = 0
+        for start in range(0, len(candidates), 32):
+            with self._lock:
+                protected = self._task_referenced_session_ids_locked()
+                protected.update(self._session_store._registry)
+                protected.update(self.sessions)
+                protected.update(self.child_session_map.values())
+                protected.update(self.conversation_map.values())
+                for path, info in candidates[start:start + 32]:
+                    if path.stem in protected:
+                        continue
+                    try:
+                        current = path.lstat()
+                        if (current.st_ino != info.st_ino or current.st_mtime_ns != info.st_mtime_ns
+                                or current.st_size != info.st_size or not stat.S_ISREG(current.st_mode)):
+                            continue
+                        transcript = data / "transcripts" / path.name
+                        if transcript.is_symlink() or (transcript.exists() and transcript.stat().st_mtime >= cutoff):
+                            continue
+                        self._delete_conversation_session_locked(path.stem)
+                        removed += 1
+                    except OSError:
+                        logger.warning("Unable to clean memory session %s", path.stem, exc_info=True)
+        if removed:
+            logger.info("Removed %d orphaned memory extraction sessions", removed)
+        return removed
+
     def _cleanup_stale_sessions_locked(self) -> None:
         """清理 sessions.json 中已无用的 branch 和 child session 记录。
 
@@ -1437,8 +1460,8 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         _delete_conversation_session_locked + 映射收缩。Purpose: 完成/历史对话在 TTL
         内可回看（与历史 UI 一致），过期后磁盘与索引一起干净回收。
         """
-        now = datetime.now(timezone.utc)
-        stale_threshold = now - timedelta(hours=24)
+        now = _now()
+        cfg = load_runtime_config(self.workspace_root)
         protected = self._task_referenced_session_ids_locked()
         to_remove: list[str] = []
 
@@ -1470,29 +1493,8 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
             )
             if not is_child:
                 continue
-            ctx_mode = str(info.get("context_mode") or "").strip()
-            # accumulate 是长期上下文，永久保留。
-            if ctx_mode == "accumulate":
-                continue
-            # 无 context_mode 的历史 child session 直接清理，不等 TTL。
-            if not ctx_mode:
+            if _child_expired(info, now, cfg):
                 to_remove.append(sid)
-                continue
-            updated_str = str(
-                info.get("last_active_at")
-                or info.get("updated_at")
-                or info.get("created_at")
-                or ""
-            )
-            try:
-                updated_at = datetime.fromisoformat(updated_str)
-                if updated_at.tzinfo is None:
-                    updated_at = updated_at.replace(tzinfo=timezone.utc)
-                if updated_at < stale_threshold:
-                    to_remove.append(sid)
-            except Exception:
-                # 时间不可解析时保守保留，避免误删。
-                pass
 
         if to_remove:
             for sid in to_remove:

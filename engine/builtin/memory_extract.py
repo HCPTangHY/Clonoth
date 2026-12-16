@@ -447,6 +447,7 @@ class MemoryExtractHandler:
                 "instruction": book_list_header + transcript,
                 "child_session_id": child_sid,
                 "_system_task": True,
+                "_temporary_memory_session": True,
                 **_extra_input,
             },
             continuation={},

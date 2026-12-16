@@ -36,6 +36,7 @@ DEFAULT_RUNTIME_CONFIG: dict[str, Any] = {
         "streaming": True,
         "history_limit": 80,
         "poll_interval_sec": 1.0,
+        "child_session": {"ttl_hours": 24, "short_lived_ttl_hours": 1},
         "parallel_tools": {"enabled": True, "max_concurrency": 6},
         "approval_poll_interval_sec": 0.5,
         "http": {"client_timeout_sec": 60.0},

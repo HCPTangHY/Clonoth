@@ -152,7 +152,7 @@ def _make_state(ws: Path):
         "_apply_compact_via_conv_store_locked", "_clone_compact_summary_message",
         "_sync_compact_to_branches", "_sync_entry_branch_compact_locked",
         "_sync_child_session_compact_locked",
-        "_apply_standalone_compact_result_locked",
+        "_apply_standalone_compact_result_locked", "_resume_coalesced_compact_waiters_locked",
     ):
         setattr(state, name, types.MethodType(getattr(TaskRouterMixin, name), state))
     setattr(state, "_merge_branch_locked",
