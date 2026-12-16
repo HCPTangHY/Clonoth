@@ -63,8 +63,15 @@ def run():
                     if accepted:
                         bar = await wait_for_window(pending)
                         if action == 'stop':
-                            gui.PostMessage(gui.GetDlgItem(bar, c.IDCANCEL), c.BM_CLICK, 0, 0)
-                            assert stopped.wait(2)
+                            # The status bar deliberately uses WS_EX_NOACTIVATE. BM_CLICK
+                            # can fail on an inactive dialog. Exercise its actual stop button.
+                            stop = gui.GetDlgItem(bar, c.IDCANCEL)
+                            assert stop and gui.IsWindowEnabled(stop)
+                            _, _, width, height = gui.GetClientRect(stop)
+                            point = (height // 2 << 16) | (width // 2)
+                            gui.PostMessage(stop, c.WM_LBUTTONDOWN, c.MK_LBUTTON, point)
+                            gui.PostMessage(stop, c.WM_LBUTTONUP, 0, point)
+                            assert stopped.wait(2), 'Stop button did not revoke observation'
                 assert stopped.is_set() == (action == 'stop')
             finally:
                 device.clear()
