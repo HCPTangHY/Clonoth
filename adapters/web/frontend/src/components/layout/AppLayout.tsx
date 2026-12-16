@@ -9,7 +9,10 @@
 // splits. How: a 6px drag handle on each side boundary (desktop only), pointer
 // events with clamped live width updates, final width persisted via settingsStore.
 // Purpose: column sizing is user-controlled layout state, not a fixed constant.
-import { type PropsWithChildren, type ReactNode, useRef, useState } from 'react';
+import { type PropsWithChildren, type ReactNode, useEffect, useRef, useState } from 'react';
+import { android } from '../../api/android';
+import { useViewStore } from '../../store/viewStore';
+import { useChatStore } from '../../store/chatStore';
 
 import { useSettingsStore } from '../../store/settingsStore';
 import { Icon } from '../common';
@@ -57,6 +60,29 @@ export const AppLayout = ({ sidebar, attentionCount = 0, header, mainTop, compos
     useSettingsStore.getState().setRightPanelWidth(RIGHT_MAX_EXPANDED);
   }
   const hasRightPanel = Boolean(logPanel || rightPanel);
+  useEffect(() => {
+    if (!android) return;
+    const back = (event: Event) => {
+      const view = useViewStore.getState();
+      const chat = useChatStore.getState();
+      const narrow = window.innerWidth < 768;
+      if (document.querySelector('[role="dialog"]')) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      } else if (narrow && sidebarOpen) setSidebarOpen(false);
+      else if (narrow && rightPanelOpen && hasRightPanel) setRightPanelOpen(false);
+      else if (view.viewMode === 'settings') view.closeSettings();
+      else if (chat.viewingChildSessionId) chat.exitChildSession();
+      else return;
+      event.preventDefault();
+    };
+    const closeSidebar = () => setSidebarOpen(false);
+    window.addEventListener('clonoth:close-sidebar', closeSidebar);
+    window.addEventListener('clonoth:back', back);
+    return () => {
+      window.removeEventListener('clonoth:back', back);
+      window.removeEventListener('clonoth:close-sidebar', closeSidebar);
+    };
+  }, [sidebarOpen, rightPanelOpen, hasRightPanel, setRightPanelOpen]);
   const touchStart = useRef<{ x: number; y: number } | null>(null);
 
   // [AutoC 2026-08-24] Drag-to-resize. Pointer capture keeps tracking outside
@@ -154,7 +180,7 @@ export const AppLayout = ({ sidebar, attentionCount = 0, header, mainTop, compos
       )}
 
       <aside
-        className={`fixed inset-y-0 left-0 z-40 flex-shrink-0 border-r border-[var(--duties-border)] bg-[var(--duties-panel)] transition-transform duration-200 md:relative md:z-auto md:translate-x-0 md:transition-[width] ${
+        className={`fixed inset-y-0 left-0 z-40 flex-shrink-0 border-r border-[var(--duties-border)] bg-[var(--duties-panel)] transition-transform duration-200 md:relative md:translate-x-0 md:transition-[width] ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
         style={{ width: '15rem' }}

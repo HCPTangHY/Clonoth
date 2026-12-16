@@ -42,6 +42,7 @@ pub struct Preferences {
     pub startup: bool,
     pub protect: bool,
     pub notices: bool,
+    pub taskbar_flash: bool,
     pub badges: bool,
 }
 impl Default for Preferences {
@@ -53,6 +54,7 @@ impl Default for Preferences {
             startup: false,
             protect: true,
             notices: false,
+            taskbar_flash: true,
             badges: true,
         }
     }
@@ -278,7 +280,11 @@ mod tests {
         let initial = first.load();
         assert_eq!(initial.close, Close::Ask);
         assert!(initial.protect && !initial.hidden && !initial.startup && !initial.notices);
+        assert!(initial.taskbar_flash);
+        let legacy: Preferences = serde_json::from_str(r#"{"notices":true}"#).unwrap();
+        assert!(legacy.taskbar_flash && legacy.notices);
         let next = Preferences {
+            taskbar_flash: false,
             close: Close::Tray,
             hidden: true,
             ..initial
@@ -286,6 +292,7 @@ mod tests {
         first.save(initial, next).unwrap();
         assert_eq!(first.load().close, Close::Tray);
         assert!(first.load().hidden);
+        assert!(!first.load().taskbar_flash);
         first.save(next, initial).unwrap();
         assert_eq!(first.load().close, Close::Ask);
         fs::write(&first.settings, b"{").unwrap();

@@ -6,6 +6,7 @@ import {
   checkAdminAuth, getAppConfig, getAuthStatus, getNodes, getProviders,
   loginWithCredentials, setupAuth,
 } from '../../api/supervisorClient';
+import { android } from '../../api/android';
 import { desktopWindowId, tokenKey } from '../../api/connection';
 import { useSettingsStore } from '../../store/settingsStore';
 import { Button } from '../common';
@@ -33,7 +34,8 @@ export const LoginPage = () => {
 
   // ── Post-login data loading ──
   const completeLogin = async (token: string) => {
-    setAdminToken(token);
+    try { await setAdminToken(token); }
+    catch { setError('无法保存登录凭据，请检查设备存储并重试。'); return; }
     const [nodes, config] = await Promise.all([
       getNodes(token).catch(() => null),
       getAppConfig().catch(() => null),
@@ -77,7 +79,8 @@ export const LoginPage = () => {
           return;
         }
         // Saved token invalid — clear it
-        setAdminToken(null);
+        try { await setAdminToken(null); }
+        catch { setError('无法移除失效的登录凭据，请检查设备存储。'); }
       }
 
       // 3. Decide login mode
@@ -153,7 +156,7 @@ export const LoginPage = () => {
             <img src={`${import.meta.env.BASE_URL}logo-sm.jpg`} alt="Clonoth" className="h-11 w-11 rounded-lg" />
             <div>
               <h1 className="font-mono text-xl font-semibold tracking-[-0.04em]">Clonoth</h1>
-              <p className="text-[0.6rem] text-[var(--duties-tertiary)]">调度器网页界面</p>
+              <p className="text-[0.6rem] text-[var(--duties-tertiary)]">{android ? 'Android 远程客户端' : '调度器网页界面'}</p>
             </div>
           </div>
 

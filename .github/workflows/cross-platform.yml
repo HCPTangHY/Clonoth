@@ -5,7 +5,38 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+  client-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: adapters/web/frontend/package-lock.json
+      - name: Check Windows package inputs
+        run: python3 -B -m unittest discover -s tests -p test_desktop_packaging.py
+      - name: Build and test the bundled and standalone clients
+        working-directory: adapters/web/frontend
+        run: |
+          npm ci
+          npm run build
+          npm run build:standalone
+          export CLONOTH_OFFLINE_OUT="$RUNNER_TEMP/offline.mjs"
+          node test/build.mjs
+          node "$CLONOTH_OFFLINE_OUT"
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-save playwright-core@1.66.0
+          export NODE_PATH="$RUNNER_TEMP/browser/node_modules"
+          export CHROMIUM_PATH="$(command -v google-chrome)"
+          node --test test/android.cjs test/standalone.cjs test/timeline.cjs
+
   core-tests:
     strategy:
       fail-fast: false

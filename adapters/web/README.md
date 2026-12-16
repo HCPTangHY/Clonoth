@@ -6,7 +6,7 @@
 
 在 `adapters/web/frontend` 执行 `npm ci` 和 `npm run build:standalone`，将 `dist-standalone/` 的内容发布到网站根目录。Cloudflare Pages 可直接使用该目录作为构建输出，构建根目录为 `adapters/web/frontend`。浏览器直接连接 Supervisor，Pages 无需转发 `/v1`。选择自己信任的静态站点，提供前端脚本的站点有能力访问登录信息。
 
-将实际使用的客户端来源加入服务器 `data/config.yaml`，保留其他配置，并重启该 Supervisor。以下示例同时允许独立网站和 Windows 客户端。
+将实际使用的客户端来源加入服务器 `data/config.yaml`，保留其他配置，并重启该 Supervisor。以下示例同时允许独立网站、Windows 客户端和 Android 客户端。
 
 ```yaml
 web:
@@ -15,6 +15,8 @@ web:
     - https://your-project.pages.dev
     - http://tauri.localhost
 ```
+
+Windows 和 Android 0.1.2 及以上共用 `http://tauri.localhost`。只有仍需兼容 Android 0.1.0 或 0.1.1 时才需额外允许 `https://tauri.localhost`。
 
 每个来源只填写协议、主机和可选的端口。默认只允许同源访问，`CLONOTH_WEB_ALLOWED_ORIGINS` 可用逗号分隔的列表覆盖配置。`serve_frontend: false` 跳过内置 Web 构建和挂载，适合仅提供 API 的服务器。使用本地 Desktop 模式时保留 `true`。反向代理应保留外部 Host、转发协议，并支持 WebSocket 升级。仅信任自己的反向代理。
 

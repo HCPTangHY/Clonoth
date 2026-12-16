@@ -53,8 +53,8 @@ class WebAccessTests(unittest.TestCase):
         return TestClient(app)
 
     def test_http_preflight_and_auth_are_independent(self) -> None:
-        with self.client(f"web:\n  allowed_origins: [{ORIGIN}, http://tauri.localhost]") as client:
-            for origin in (ORIGIN, "http://tauri.localhost"):
+        with self.client(f"web:\n  allowed_origins: [{ORIGIN}, http://tauri.localhost, https://tauri.localhost]") as client:
+            for origin in (ORIGIN, "http://tauri.localhost", "https://tauri.localhost"):
                 headers = {"Origin": origin}
                 preflight = client.options("/v1/inbound", headers={
                     **headers, "Access-Control-Request-Method": "POST",
@@ -88,7 +88,7 @@ class WebAccessTests(unittest.TestCase):
                 self.assertEqual(client.post("/v1/admin/auth/setup", headers=headers).status_code, 403)
 
     def test_ws_policy_precedes_accept_and_preserves_native_clients(self) -> None:
-        with self.client(f"web:\n  allowed_origins: [{ORIGIN}]") as client:
+        with self.client(f"web:\n  allowed_origins: [{ORIGIN}, http://tauri.localhost]") as client:
             for path in ("/v1/ws", "/v1/sessions/example/ws", "/v1/ws/worker"):
                 with self.assertRaises(WebSocketDisconnect):
                     with client.websocket_connect(path, headers={**AUTH, "Origin": "null"}):
@@ -96,7 +96,7 @@ class WebAccessTests(unittest.TestCase):
             with self.assertRaises(WebSocketDisconnect):
                 with client.websocket_connect("/v1/ws/worker", headers={"Origin": ORIGIN}):
                     self.fail("Browser opened the worker channel")
-            for headers in (AUTH, {"Origin": ORIGIN}, {"Origin": "http://testserver"}):
+            for headers in (AUTH, {"Origin": ORIGIN}, {"Origin": "http://tauri.localhost"}, {"Origin": "http://testserver"}):
                 with client.websocket_connect("/v1/ws", headers=headers) as ws:
                     if "Authorization" not in headers:
                         ws.send_json({"type": "auth", "token": TOKEN})

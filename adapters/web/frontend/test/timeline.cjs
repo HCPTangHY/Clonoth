@@ -40,6 +40,13 @@ async function open(t, rows, intercept, { site = 'http://127.0.0.1:59600', serve
       window.__CLONOTH_WINDOW_ID__ = windowId;
       window.calls = [];
       window.clonothDesktop = {
+        Notice: class {
+          constructor(title, { data }) {
+            this.event = data.clonothEvent;
+            window.calls.push(['notice', title, data]);
+          }
+          close() { window.calls.push(['clear', this.event]); this.onclose?.(); }
+        },
         setContext: (...args) => window.calls.push(['context', ...args]),
         picker: async (...args) => window.calls.push(['picker', ...args]),
         open: async (...args) => window.calls.push(['open', ...args]),
@@ -94,6 +101,63 @@ async function open(t, rows, intercept, { site = 'http://127.0.0.1:59600', serve
   assert.ok(socket);
   return { page, send, browser };
 }
+
+test('desktop alerts on blur and minimize with browser notifications off', async t => {
+  const { page, send } = await open(t, [user(1)], null, { desktop: true, windowId: 'flash' });
+  await page.waitForFunction(() => window.calls.some(([key,,, sid]) => key === 'context' && sid === 'a'));
+  await page.evaluate(() => {
+    localStorage.setItem('clonoth_desktop_notifications', 'off');
+    window.focused = true;
+    window.minimized = false;
+    document.hasFocus = () => window.focused;
+    Object.defineProperty(document, 'hidden', { get: () => window.minimized });
+    window.alerts = () => window.calls.filter(([name]) => name === 'notice');
+  });
+  const approval = count => send('session_notification', {
+    cause: count ? 'approval' : 'decided', pending_approvals: count,
+  }, 'b');
+  approval(1);
+  await page.waitForTimeout(750);
+  assert.equal(await page.evaluate(() => window.alerts().length), 0);
+  await page.evaluate(() => { window.focused = false; });
+  approval(2);
+  await page.waitForFunction(() => window.alerts().length === 1);
+  assert.deepEqual(await page.evaluate(() => window.alerts()[0]),
+    ['notice', 'Clonoth', {clonothEvent:'e102', session:'b', kind:'approval'}]);
+  approval(0);
+  await page.waitForFunction(() => window.calls.some(([k, id]) => k === 'clear' && id === 'e102'));
+  await page.evaluate(() => { window.minimized = true; window.focused = true; });
+  send('session_notification', {cause:'finish', notification_seq:201}, 'b');
+  await page.waitForFunction(() => window.alerts().length === 2);
+  assert.equal(await page.evaluate(() => window.alerts()[1][2].kind), 'finish');
+  send('session_notification', {cause:'ask', notification_seq:202}, 'b');
+  await page.waitForTimeout(100);
+  await page.evaluate(() => { window.minimized = false; });
+  await page.waitForTimeout(700);
+  assert.equal(await page.evaluate(() => window.alerts().length), 2);
+});
+
+test('desktop connection menu stays above chat outside the sidebar', async t => {
+  const { page } = await open(t, [user(1)], null, { desktop: true, windowId: 'one' });
+  await page.getByRole('button', { name: /^服务器连接，/ }).click();
+  const menu = page.getByRole('group', { name: '服务器连接' });
+  const button = menu.getByRole('region', { name: '远程服务' }).getByRole('button', { name: '当前窗口打开' });
+  await button.waitFor();
+  const covered = await menu.evaluate(el => {
+    const { right, top, bottom } = el.getBoundingClientRect();
+    const x = right - 8;
+    if (x <= el.closest('aside').getBoundingClientRect().right) return 'menu does not extend beyond sidebar';
+    for (let y = top + 4; y < bottom; y += 8) {
+      if (!el.contains(document.elementFromPoint(x, y))) return `menu obscured at ${x}, ${y}`;
+    }
+    return null;
+  });
+  assert.equal(covered, null);
+  const rect = await button.boundingBox();
+  await button.click({ position: { x: rect.width - 8, y: rect.height / 2 } });
+  assert.deepEqual(await page.evaluate(() => window.calls.find(([key]) => key === 'open')),
+    ['open', 'https://example.org', 'replace']);
+});
 
 test('desktop multi-window selection, inactive drafts and same-server sign-in changes', async t => {
   const { page } = await open(t, [user(1)], null, { desktop: true, windowId: 'one' });

@@ -1,4 +1,5 @@
-import { apiBase, desktop } from '../../api/connection';
+import { apiBase, desktop, remoteOrigin } from '../../api/connection';
+import { android, androidCall } from '../../api/android';
 import { useSettingsStore } from '../../store/settingsStore';
 
 // Keep only preview bytes here. Each visible image owns its object URL, so
@@ -159,6 +160,12 @@ export async function downloadAttachment(path: string, name: string, signal: Abo
   const current = useSettingsStore.getState();
   if (!current.isAuthenticated || current.adminToken !== adminToken) return;
   if (typeof ticket !== 'string' || !/^[a-zA-Z0-9_-]{43}$/.test(ticket)) throw new Error('下载凭证无效');
+
+  if (android) {
+    report(0, 0);
+    await androidCall('download', remoteOrigin, { name, ticket }, signal);
+    return 'saved';
+  }
 
   // A separate target keeps both the chat and the desktop WebView on their
   // original page. A failed response cannot run scripts in that frame.

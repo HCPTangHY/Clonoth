@@ -128,6 +128,7 @@ pub(super) fn hide(app: &AppHandle, id: &str, release: bool) {
             return;
         }
         let _ = w.as_ref().hide();
+        tray::stop_flash(app, id, None);
         if let Some(c) = app
             .state::<Desktop>()
             .state
@@ -368,6 +369,8 @@ fn spawn(app: &AppHandle, slot: Saved, replace: Option<String>, minimized: bool)
             ready: false,
             release: false,
             workspace: String::new(),
+            session: None,
+            attention: Default::default(),
             dirty: false,
             downloads: Default::default(),
             status: Status::default(),

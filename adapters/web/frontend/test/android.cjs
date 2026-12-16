@@ -1,0 +1,104 @@
+// npm run build:standalone && node --test test/android.cjs
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const test = require('node:test');
+const { chromium } = require('playwright-core');
+
+test('Android remote login, download ticket, resume and logout', { timeout: 45000 }, async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium' });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  page.setDefaultTimeout(7000);
+  const origin = 'http://tauri.localhost';
+  const server = 'https://phone.example';
+  const credentials = new Map();
+  const calls = [], sockets = [], errors = [];
+  let currentSocket;
+  const ticket = 'a'.repeat(43);
+  page.on('pageerror', e => errors.push(e.message));
+  await page.exposeFunction('nativeCall', request => {
+    calls.push(request);
+    assert.equal(request.origin, server);
+    if (request.action === 'write') credentials.set(request.origin, request.token);
+    if (request.action === 'read') return credentials.get(request.origin) || '';
+    if (request.action === 'permission') return 'granted';
+    return 'ok';
+  });
+  await page.addInitScript(() => {
+    window.__CLONOTH_ANDROID__ = true;
+    window.ClonothAndroid = { async postMessage(text) {
+      const request = JSON.parse(text);
+      const value = await window.nativeCall(request);
+      this.onmessage({ data: JSON.stringify({ id: request.id, value }) });
+    } };
+  });
+  const now = new Date().toISOString();
+  const fixtures = {
+    health: { status: 'ok' }, 'admin/auth/status': { mode: 'token' }, 'admin/auth/check': { ok: true },
+    'config/providers': { providers: { demo: { api_key_present: true } } }, config: { openai: { model: 'demo' } },
+    plugins: { plugins: [] }, sessions: [{ session_id: 's', conversation_key: 'web:s', channel: 'web', updated_at: now, created_at: now }],
+    'sessions/s/history': { messages: [{ role: 'user', content: 'Android test', created_at: now, id: 'm',
+      attachments: [{ path: 'data/attachments/s/sample.bin', name: 'sample.bin', type: 'file' }] }], total: 1, has_more: false },
+    'sessions/s/download-ticket': { ticket },
+  };
+  await page.routeWebSocket(/.*/, socket => {
+    assert.equal(socket.url(), 'wss://phone.example/v1/ws');
+    currentSocket = socket;
+    const frames = [];
+    sockets.push(frames);
+    socket.onMessage(data => frames.push(JSON.parse(String(data))));
+  });
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin === origin) return route.fulfill({ path: path.join(__dirname, '../dist-standalone', url.pathname === '/' ? 'index.html' : url.pathname) });
+    assert.equal(url.origin, server);
+    const name = url.pathname.slice(4);
+    const auth = route.request().headers().authorization;
+    if (name === 'health' && !credentials.size) assert.equal(auth, undefined);
+    if (name.endsWith('/download-ticket')) assert.equal(auth, 'Bearer test-mobile');
+    return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin }, json: fixtures[name] || [] });
+  });
+  await page.goto(origin);
+  assert.equal(await page.evaluate(() => window.isSecureContext && !!crypto.subtle && typeof crypto.randomUUID === 'function'), true);
+  const input = page.locator('input[type=url]');
+  const button = name => page.getByRole('button', { name, exact: true });
+  await input.fill('http://127.0.0.1:9999');
+  await button('连接').click();
+  await page.getByRole('alert').filter({ hasText: /仅支持 HTTPS/ }).waitFor();
+  await input.fill(server);
+  await button('连接').click();
+  await page.getByPlaceholder('管理员令牌').fill('test-mobile');
+  await button('登录').click();
+  await page.getByText('Android test', { exact: true }).waitFor();
+  assert.equal(credentials.get(server), 'test-mobile');
+  assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('test-mobile')), false);
+  await page.getByText('sample.bin', { exact: true }).first().click();
+  await page.getByText('已保存').waitFor();
+  const download = calls.find(c => c.action === 'download');
+  assert.equal(download.ticket, ticket);
+  assert.equal(download.token, undefined);
+  await page.reload();
+  await page.getByText('Android test', { exact: true }).waitFor();
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForFunction(() => !!document.querySelector('[data-message-id]'));
+  await page.getByTitle('收起侧栏').click();
+  await button(`管理服务器，${server}，已连接`).click();
+  await page.getByRole('switch', { name: '系统通知' }).click();
+  await page.getByRole('switch', { name: '系统通知', checked: true }).waitFor();
+  assert.equal(sockets.length, 3);
+  await page.evaluate(() => Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true }));
+  currentSocket.send(JSON.stringify({ type: 'session_notification', event_id: 'note', session_id: 's', ts: now,
+    payload: { cause: 'approval', pending_approvals: 1 } }));
+  await page.waitForTimeout(1000);
+  assert.deepEqual(calls.filter(c => c.action === 'notify'), [{ action: 'notify', origin: server }]);
+  await page.evaluate(() => { delete document.visibilityState; });
+  for (const frames of sockets) assert.deepEqual(frames[0], { type: 'auth', token: 'test-mobile' });
+  assert.equal(await page.evaluate(() => window.dispatchEvent(new Event('clonoth:back', { cancelable: true }))), false);
+  await page.getByText('Android test', { exact: true }).waitFor();
+  await page.getByTitle('收起侧栏').click();
+  await button(`管理服务器，${server}，已连接`).click();
+  await button('退出登录').click();
+  await page.getByPlaceholder('管理员令牌').waitFor();
+  assert.equal(credentials.get(server), '');
+  assert.deepEqual(errors, []);
+});

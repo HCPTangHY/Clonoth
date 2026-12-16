@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
 const path = require('node:path');
 const options = { executablePath: process.env.CHROMIUM || '/usr/bin/chromium' };
-const prefs = { close: 'ask', hidden: false, startup: false, notices: false, badges: true, protect: true, startupMode: 'demand' };
+const prefs = { close: 'ask', hidden: false, startup: false, notices: false, taskbarFlash: true, badges: true, protect: true, startupMode: 'demand' };
 const status = { service: 'online', tasks: 3, approvals: 1, local: true, granted: false, cu_known: true };
 
 async function panel(browser, scale) {
@@ -84,13 +84,16 @@ async function panel(browser, scale) {
   downloads = 0;
   await check(400, 'choice');
   assert.match(await page.textContent('#exit-help'), /仅断开/);
-  await check(572,'settings');
+  await check(612,'settings');
+  assert.equal(await page.isChecked('#taskbarFlash'), true);
+  assert.equal(await page.isChecked('#notices'), false);
+  await page.click('#taskbarFlash');
   await page.selectOption('#startupMode', 'manual');
   await page.click('#settings fieldset label:nth-of-type(3)');
   await page.click('#startup');
   await page.click('#accept');
   await page.waitForTimeout(50);
-  assert.deepEqual(calls.pop(), {action:'save',prefs:{...prefs, close:'exit',startup:true,startupMode:'manual'}});
+  assert.deepEqual(calls.pop(), {action:'save',prefs:{...prefs, close:'exit',startup:true,taskbarFlash:false,startupMode:'manual'}});
   await page.keyboard.press('Escape');
   await page.waitForTimeout(50);
   assert.deepEqual(calls.pop(), {action:'cancel'});
@@ -154,6 +157,16 @@ async function bridge(browser) {
   assert.doesNotMatch(JSON.stringify(calls),/test-login|private-id/);
   await page.evaluate(id => window.clonothDesktop.activate(id),notice.id);
   assert.equal(await page.evaluate(() => window.clicked),true);
+  await page.evaluate(() => {
+    window.clonothDesktop.configure(false);
+    window.taskbarOnly = new window.clonothDesktop.Notice('Clonoth', {
+      tag:'clonoth:one', body:'等待你的回复', data:{ kind:'ask', session:'one', clonothEvent:'e47' },
+    });
+  });
+  const flash = calls.at(-1)[1];
+  assert.deepEqual(flash, {kind:'ask', session:'one', eventKey:'e47', id:flash.id});
+  await page.evaluate(() => window.taskbarOnly.close());
+  assert.deepEqual(calls.at(-1), ['desktop_notice', {kind:'clear',id:flash.id}]);
   offline = true;
   await page.evaluate(() => window.clonothDesktop.poll(18));
   assert.equal(calls.at(-1)[1].status.service,'offline');

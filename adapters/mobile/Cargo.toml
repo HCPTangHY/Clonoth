@@ -1,0 +1,22 @@
+[package]
+name = "clonoth-mobile"
+version = "0.1.2"
+edition = "2021"
+publish = false
+
+[lib]
+name = "clonoth_mobile"
+crate-type = ["cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = "2"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+strip = true

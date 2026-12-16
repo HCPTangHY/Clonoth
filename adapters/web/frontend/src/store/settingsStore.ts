@@ -8,7 +8,7 @@ import { create } from 'zustand';
 
 import type { NodeDef } from '../types';
 
-import { scopedKey, tokenKey as LS_KEY_TOKEN } from '../api/connection';
+import { saveToken, scopedKey, storedToken } from '../api/connection';
 const LS_KEY_NODE = scopedKey('clonoth_entry_node');
 const LS_KEY_SIDEBAR_WIDTH = 'clonoth_sidebar_width';
 const LS_KEY_RIGHT_WIDTH = 'clonoth_right_width';
@@ -73,7 +73,7 @@ interface SettingsState {
   // [2026-06-12] True when the backend reports no provider has a valid API key.
   needsSetup: boolean;
 
-  setAdminToken: (token: string | null) => void;
+  setAdminToken: (token: string | null) => Promise<void>;
   setAuthenticated: (v: boolean) => void;
   setConnected: (v: boolean) => void;
   setEntryNodeId: (id: string) => void;
@@ -93,7 +93,7 @@ interface SettingsState {
 }
 
 export const useSettingsStore = create<SettingsState>((set) => ({
-  adminToken: localStorage.getItem(LS_KEY_TOKEN),
+  adminToken: storedToken(),
   isAuthenticated: false,
   isConnected: false,
   // Wait for the server's eligibility flags before using a saved preference.
@@ -121,12 +121,8 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   })(),
   needsSetup: false,
 
-  setAdminToken: (token) => {
-    if (token) {
-      localStorage.setItem(LS_KEY_TOKEN, token);
-    } else {
-      localStorage.removeItem(LS_KEY_TOKEN);
-    }
+  setAdminToken: async (token) => {
+    await saveToken(token);
     set(token ? { adminToken: token } : {
       adminToken: null, availableNodes: [], entryNodeId: '', pendingEntryNodeId: '',
       activeNodeId: '', activeNodeIsOverride: false, defaultNodeId: '',

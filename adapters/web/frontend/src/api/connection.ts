@@ -1,3 +1,5 @@
+import { android, androidCall } from './android';
+
 // The selected origin is immutable for the lifetime of a document. A switch
 // unloads the entire client, including pending events, plugins and blob caches.
 declare const __STANDALONE__: boolean;
@@ -17,7 +19,8 @@ declare global {
       picker: (origin?: string) => Promise<void>;
       list: () => Promise<{ servers: DesktopServer[] }>;
       open: (origin: string, mode: 'new' | 'replace' | 'focus', id?: string) => Promise<void>;
-      setContext: (workspace: string, dirty: boolean) => void;
+      setContext: (workspace: string, dirty: boolean, session: string | null) => void;
+      Notice?: typeof Notification;
       downloads: (count: number, percent: number | null, received: number, total: number) => void;
     };
   }
@@ -36,6 +39,7 @@ export function parseServer(input: string): string {
   if (url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
     throw new Error('请只填写协议、主机和端口，不要包含账号、路径或参数。');
   }
+  if (android && url.protocol !== 'https:') throw new Error('Android 客户端仅支持 HTTPS 服务器。');
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname))) {
     throw new Error('远程服务器需要 HTTPS。本机可使用 http://127.0.0.1 加端口。');
   }
@@ -43,7 +47,7 @@ export function parseServer(input: string): string {
 }
 function readOrigin() {
   try {
-    const value = desktop ? window.__CLONOTH_DESKTOP_SERVER__ : sessionStorage.getItem(selected);
+    const value = desktop ? window.__CLONOTH_DESKTOP_SERVER__ : (android ? localStorage : sessionStorage).getItem(selected);
     return value ? parseServer(value) : '';
   } catch { return ''; }
 }
@@ -54,13 +58,34 @@ export const scopedKey = (key: string) => remoteOrigin ? `${key}:${remoteOrigin}
 export const tokenKey = scopedKey('clonoth_admin_token');
 export const apiBase = remoteOrigin + '/v1';
 
+let mobileToken: string | null = null;
+export function storedToken() {
+  return android ? mobileToken : localStorage.getItem(tokenKey);
+}
+export async function restoreMobileLogin() {
+  if (android && remoteOrigin) mobileToken = await androidCall('read', remoteOrigin) || null;
+  return mobileToken;
+}
+export async function saveToken(token: string | null) {
+  if (android) {
+    if (mobileToken === token) return;
+    await androidCall('write', remoteOrigin, { token: token || '' });
+    mobileToken = token;
+  } else if (token) localStorage.setItem(tokenKey, token);
+  else localStorage.removeItem(tokenKey);
+}
+
 export function recentServers(): string[] {
   try {
     const values: unknown = JSON.parse(localStorage.getItem(recent) || '[]');
     return Array.isArray(values) ? values.map(parseServer).slice(0, 12) : [];
   } catch { return []; }
 }
-export function forgetServer(origin: string) {
+export async function forgetServer(origin: string) {
+  if (android) {
+    await androidCall('write', origin, { token: '' });
+    localStorage.removeItem(`clonoth_name:${origin}`);
+  }
   localStorage.removeItem(`clonoth_admin_token:${origin}`);
   localStorage.setItem(recent, JSON.stringify(recentServers().filter(value => value !== origin)));
 }
@@ -76,7 +101,9 @@ export async function connectServer(value: string) {
     await host.connect(origin);
     return;
   }
-  if (origin) sessionStorage.setItem(selected, origin);
-  else sessionStorage.removeItem(selected);
-  window.location.reload();
+  const storage = android ? localStorage : sessionStorage;
+  if (origin) storage.setItem(selected, origin);
+  else storage.removeItem(selected);
+  if (android) window.location.replace(window.location.pathname);
+  else window.location.reload();
 }

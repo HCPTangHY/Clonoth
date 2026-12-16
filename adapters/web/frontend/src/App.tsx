@@ -10,7 +10,9 @@
 // remains a small composition root instead of a business-routing file.
 import { useEffect } from 'react';
 
-import { checkHealth, resetConversation } from './api/supervisorClient';
+import { checkHealth, disconnectGlobalWS, resetConversation } from './api/supervisorClient';
+import { android } from './api/android';
+import { startEventPump } from './store/eventPump';
 import { LoginPage } from './components/auth/LoginPage';
 import { desktopWindowId, needsServer, tokenKey } from './api/connection';
 import { reportWindowContext } from './store/desktopWindow';
@@ -38,6 +40,7 @@ const MainApp = () => {
   // subscribe to toolExecutionsById directly from chatStore. Purpose: preserve the
   // reducer-owned data model without reintroducing legacy streamPreview state.
   const attentionCount = useChatStore(unreadCount);
+  useEffect(reportWindowContext, [activeConversation?.sessionId]);
   useEffect(() => {
     const title = document.title;
     if (attentionCount) document.title = `(${attentionCount}) ${title}`;
@@ -84,6 +87,21 @@ const MainApp = () => {
   // 完成（停泵 + 清私有会话缓存 + startupLoaded=false）；MainApp 不重复建 socket。
   useEffect(() => {
     useChatStore.getState().loadStartup();
+    if (!android) return;
+    // A suspended WebView may report OPEN long after the server has closed
+    // the socket. Reuse the store's history, notification and approval recovery.
+    const resume = () => {
+      if (document.hidden || !useSettingsStore.getState().isAuthenticated) return;
+      disconnectGlobalWS();
+      useChatStore.setState({ connectionStatus: 'reconnecting' });
+      startEventPump(useChatStore.setState, useChatStore.getState);
+    };
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('online', resume);
+    return () => {
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('online', resume);
+    };
   }, []);
 
   // [AutoC 2026-08-22] Plugin manifest: panels/slots/styles all come from the

@@ -1,0 +1,169 @@
+name: Client packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 构建平台
+        type: choice
+        options: [all, windows, android]
+        default: all
+        required: true
+      sign_android:
+        description: 使用受保护的 Android 签名（仅 main 分支）
+        type: boolean
+        default: false
+  push:
+    tags: ['desktop-v*', 'android-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: (github.event_name == 'workflow_dispatch' && inputs.target != 'android') || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v'))
+    uses: ./.github/workflows/windows-desktop.yml
+
+  android:
+    if: (github.event_name == 'workflow_dispatch' && inputs.target != 'windows') || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/android-v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Android version and signing ref
+        id: version
+        env:
+          SIGN_ANDROID: ${{ inputs.sign_android }}
+        run: |
+          version=$(jq -er .version adapters/mobile/tauri.conf.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "android-v$version" ]]; then
+            echo "::error::The release tag must match android-v$version"
+            exit 1
+          fi
+          if [[ "$SIGN_ANDROID" == true && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo '::error::Select main to sign a manual Android build.'
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: adapters/web/frontend/package-lock.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            adapters/mobile/Cargo.lock
+            adapters/mobile/prepare-android.sh
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: android-${{ runner.os }}-${{ hashFiles('adapters/mobile/Cargo.lock') }}
+      - name: Build the standalone client
+        working-directory: adapters/web/frontend
+        run: |
+          npm ci
+          npm run build:standalone
+      - name: Build ARM64 APK
+        working-directory: adapters/mobile
+        run: |
+          rustup target add aarch64-linux-android
+          sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.3.13750724'
+          export NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+          export ANDROID_NDK_HOME="$NDK_HOME"
+          python -m pip install Pillow==12.2.0
+          npm install --prefix "$RUNNER_TEMP/tauri" --no-save @tauri-apps/cli@2.12.4
+          export PATH="$RUNNER_TEMP/tauri/node_modules/.bin:$PATH"
+          sh prepare-android.sh
+          tauri android build --ci --apk --target aarch64
+          git diff --exit-code -- Cargo.lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Clonoth-Android-arm64-unsigned
+          path: adapters/mobile/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  sign-android:
+    needs: android
+    if: github.event_name == 'push' || inputs.sign_android
+    runs-on: ubuntu-24.04
+    environment: android-signing
+    permissions: {}
+    timeout-minutes: 10
+    steps:
+      # No checkout or project scripts on the runner with the signing key.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Clonoth-Android-arm64-unsigned
+          path: incoming
+      - name: Sign APK and verify the preview certificate
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          VERSION: ${{ needs.android.outputs.version }}
+        run: |
+          set -euo pipefail
+          : "${ANDROID_KEYSTORE_BASE64:?Missing Android keystore}" "${ANDROID_KEYSTORE_PASSWORD:?Missing Android password}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/clonoth.XXXXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$key"
+          unset ANDROID_KEYSTORE_BASE64
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          unsigned=incoming/app-universal-release-unsigned.apk
+          "$tools/zipalign" -c 4 "$unsigned"
+          apk="Clonoth-Android-$VERSION-arm64.apk"
+          "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --v4-signing-enabled false --out "$apk" "$unsigned"
+          unset ANDROID_KEYSTORE_PASSWORD
+          "$tools/apksigner" verify --print-certs "$apk" | grep -Fx 'Signer #1 certificate SHA-256 digest: e084662e057a7fa88bdb68aa6ef0dd8e6693559b0b7840dd54a0707d3ee03ca6'
+          sha256sum "$apk" > "$apk.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Clonoth-Android-arm64
+          path: |
+            Clonoth-Android-*-arm64.apk
+            Clonoth-Android-*-arm64.apk.sha256
+          if-no-files-found: error
+
+  release:
+    needs: [windows, sign-android]
+    if: ${{ !cancelled() && github.event_name == 'push' && (needs.windows.result == 'success' || needs.sign-android.result == 'success') }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.windows.result == 'success' && 'Clonoth-Windows-x64-Portable' || 'Clonoth-Android-arm64' }}
+          path: packages
+      - name: Publish the tagged client
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF_NAME" == desktop-v* ]]; then
+            file=Clonoth-Windows-x64-Portable.zip
+            sha256sum "$file" > "$file.sha256"
+          else
+            file="Clonoth-Android-${GITHUB_REF_NAME#android-v}-arm64.apk"
+            sha256sum -c "$file.sha256"
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "$file" "$file.sha256"

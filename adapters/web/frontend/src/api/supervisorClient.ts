@@ -1,7 +1,7 @@
 // [2026-05-16] Real Supervisor API client — zero mock.
 import type { NodeDef, SupervisorEvent } from '../types';
 
-import { apiBase as API, remoteOrigin, serverOrigin, tokenKey } from './connection';
+import { apiBase as API, remoteOrigin, serverOrigin, storedToken } from './connection';
 import hostAssets from './hostAssets.json';
 
 export function supervisorSocketUrl(origin: string): string {
@@ -54,7 +54,7 @@ function authHeaders(token: string): Record<string, string> {
  */
 export function getStoredAdminToken(): string {
   try {
-    return localStorage.getItem(tokenKey) || '';
+    return storedToken() || '';
   } catch {
     return '';
   }

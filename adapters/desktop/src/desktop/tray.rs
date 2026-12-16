@@ -6,6 +6,9 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_winrt_notification::Toast;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FlashWindowEx, GetForegroundWindow, FLASHWINFO, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY,
+};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Downloads {
@@ -280,28 +283,90 @@ fn badge(icon: &Image<'_>, rgb: [u8; 3]) -> Image<'static> {
     Image::new_owned(pixels, w, h)
 }
 
+fn flash_taskbar(w: &WebviewWindow, flash: Option<attention::Flash>) {
+    let Ok(hwnd) = w.hwnd() else { return };
+    let (flags, count) = match flash {
+        Some(attention::Flash::Brief(count)) => (FLASHW_TRAY, count),
+        Some(attention::Flash::UntilFocus) => (FLASHW_TRAY | FLASHW_TIMERNOFG, u32::MAX),
+        None => (FLASHW_STOP, 0),
+    };
+    // FlashWindowEx returns the previous active state, not a success flag.
+    unsafe {
+        FlashWindowEx(&FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd: hwnd.0,
+            dwFlags: flags,
+            uCount: count,
+            dwTimeout: 0,
+        });
+    }
+}
+
+pub(super) fn stop_flash(app: &AppHandle, source: &str, id: Option<u32>) {
+    let stop = app
+        .state::<Desktop>()
+        .state
+        .lock()
+        .unwrap()
+        .clients
+        .get_mut(source)
+        .is_some_and(|client| client.attention.clear(id));
+    if stop {
+        if let Some(w) = app.get_webview_window(source) {
+            flash_taskbar(&w, None);
+        }
+    }
+}
+
 pub(super) fn notice(
     app: &AppHandle,
     source: &str,
-    text: &str,
+    kind: &str,
     id: u32,
     event: Option<String>,
+    session: Option<&str>,
 ) -> bool {
+    let Some((text, pattern)) = attention::alert(kind) else {
+        return false;
+    };
     let Some(w) = app.get_webview_window(source) else {
         return false;
     };
-    if w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false) {
+    let visible = w.is_visible().unwrap_or(false);
+    if visible
+        && w.hwnd()
+            .is_ok_and(|h| h.0 == unsafe { GetForegroundWindow() })
+    {
         return false;
     }
     let d = app.state::<Desktop>();
     let mut s = d.state.lock().unwrap();
-    if !s.prefs.notices {
+    let flash = visible && s.prefs.taskbar_flash;
+    let toast = s.prefs.notices;
+    if s.exiting || !(flash || toast) {
         return false;
     }
     let Some(c) = s.clients.get(source) else {
         return false;
     };
     let server = c.server.id.clone();
+    // Each window receives the same stream. A hidden copy must not consume
+    // the event before a window with a taskbar button can handle it.
+    if session.is_some() || !visible {
+        let peers = s
+            .clients
+            .values()
+            .filter(|peer| {
+                peer.ready
+                    && peer.server.id == server
+                    && !peer.saved.hidden
+                    && !matches!(peer.status.service, Service::Locked | Service::Offline)
+            })
+            .map(|peer| (peer.saved.id.as_str(), peer.session.as_deref()));
+        if !attention::should_handle(peers, source, visible, session, s.last.as_deref()) {
+            return false;
+        }
+    }
     if let Some(event) = event.filter(|e| !e.is_empty() && e.len() < 256) {
         let key = (server.clone(), event);
         if s.notices.contains(&key) {
@@ -312,9 +377,16 @@ pub(super) fn notice(
         }
         s.notices.push_back(key);
     }
+    let start = flash
+        && s.clients
+            .get_mut(source)
+            .is_some_and(|client| client.attention.start(id, pattern));
     drop(s);
-    if register_notifications().is_err() {
-        return false;
+    if start {
+        flash_taskbar(&w, Some(pattern));
+    }
+    if !toast || register_notifications().is_err() {
+        return flash;
     }
     let handle = app.clone();
     let target = source.to_owned();
@@ -349,6 +421,7 @@ pub(super) fn notice(
         })
         .show()
         .is_ok()
+        || flash
 }
 
 #[cfg(test)]

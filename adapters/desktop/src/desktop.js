@@ -9,7 +9,7 @@
   const picker = origin => invoke('desktop_connect', { origin: origin ?? null });
   const list = () => invoke('desktop_list');
   const open = (origin, mode, id) => invoke('desktop_open', { origin, mode, id: id ?? null });
-  const setContext = (workspace, dirty) => invoke('desktop_context', { workspace, dirty }).catch(() => {});
+  const setContext = (workspace, dirty, session = null) => invoke('desktop_context', { workspace, dirty, session }).catch(() => {});
   window.addEventListener('keydown', event => {
     if (!event.isTrusted || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey || event.code !== 'KeyN') return;
     event.preventDefault();
@@ -87,7 +87,7 @@
   }
 
   // Reuse the client's unread checks, deduplication and existing click handler.
-  // Only Clonoth's own tagged alerts go to WinRT, and only after explicit opt-in.
+  // Native taskbar alerts do not require permission for system notifications.
   const BrowserNotice = window.Notification;
   const callbacks = new Map();
   let nextId = crypto.getRandomValues(new Uint32Array(1))[0] >>> 1;
@@ -100,18 +100,24 @@
       if (title !== 'Clonoth' || !options?.tag?.startsWith('clonoth:')) return new BrowserNotice(title, options);
       this.id = ++nextId;
       callbacks.set(this.id, this);
-      if (callbacks.size > 64) callbacks.delete(callbacks.keys().next().value);
-      invoke('desktop_notice', { kind: kinds.get(options.body) || 'goal', id: this.id, eventKey: options.data?.clonothEvent ?? null })
-        .then(shown => { if (!shown) this.close(); });
+      if (callbacks.size > 64) callbacks.values().next().value.close();
+      const kind = options.data?.kind ?? kinds.get(options.body) ?? 'goal';
+      invoke('desktop_notice', { kind, id: this.id, eventKey: options.data?.clonothEvent ?? null,
+        session: options.data?.session ?? null })
+        .then(shown => { if (!shown) this.release(); }, () => this.release());
     }
-    close() { if (callbacks.delete(this.id)) this.onclose?.(); }
+    release() { if (callbacks.delete(this.id)) this.onclose?.(); }
+    close() {
+      if (!callbacks.has(this.id)) return;
+      this.release();
+      invoke('desktop_notice', { kind: 'clear', id: this.id }).catch(() => {});
+    }
   }
   function configure(notices) {
     if (notices === enabled) return;
     enabled = notices;
     window.Notification = enabled ? DesktopNotice : BrowserNotice;
     localStorage.setItem('clonoth_desktop_notifications', enabled ? 'on' : 'off');
-    if (!enabled) callbacks.clear();
   }
   function activate(id) { callbacks.get(id)?.onclick?.(); }
 
@@ -121,7 +127,7 @@
     construct(target, args) {
       const socket = new target(...args);
       if (socket.url === events) socket.addEventListener('message', event => {
-        if (!enabled || !document.hidden || typeof event.data !== 'string' || !event.data.includes('task_completed')) return;
+        if ((!document.hidden && document.hasFocus()) || typeof event.data !== 'string' || !event.data.includes('task_completed')) return;
         let message;
         try { message = JSON.parse(event.data); } catch { return; }
         const task = message.payload;
@@ -155,8 +161,11 @@
   function downloads(count, percent, received, total = 0) {
     return invoke('desktop_downloads', { count, percent, received, total }).catch(() => {});
   }
-  window.clonothDesktop = Object.freeze({ poll, stop, activate, configure, connect: picker, picker, list, open, setContext, downloads });
-  window.addEventListener('pagehide', () => downloads(0, null, 0));
+  window.clonothDesktop = Object.freeze({ poll, stop, activate, configure, connect: picker, picker, list, open, setContext, downloads, Notice: DesktopNotice });
+  window.addEventListener('pagehide', () => {
+    for (const notice of callbacks.values()) notice.close();
+    downloads(0, null, 0);
+  });
   window.addEventListener('clonoth:computer-use-changed', () => poll(0));
   window.addEventListener('DOMContentLoaded', () => {
     new MutationObserver(settingsLink).observe(document.body, { childList: true, subtree: true });

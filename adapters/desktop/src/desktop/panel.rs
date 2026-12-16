@@ -40,7 +40,7 @@ fn present(app: &AppHandle, view: View) {
     app.state::<Desktop>().state.lock().unwrap().view = view;
     if let Some(w) = app.get_webview_window("panel") {
         let height = match view {
-            View::Settings => 572.,
+            View::Settings => 612.,
             View::Choice => 400.,
             View::Confirm => 356.,
             _ => 272.,
@@ -270,6 +270,9 @@ pub(super) fn submit(
             save(&d, next)?;
             let ids: Vec<_> = d.state.lock().unwrap().clients.keys().cloned().collect();
             for id in ids {
+                if !next.taskbar_flash {
+                    tray::stop_flash(app, &id, None);
+                }
                 eval(app, &id, &format!("configure({})", next.notices));
             }
             dismiss(app);

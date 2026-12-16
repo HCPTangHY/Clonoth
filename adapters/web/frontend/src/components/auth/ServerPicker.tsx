@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import { connectServer, desktop, desktopHost, forgetServer, needsServer, parseServer, recentServers, remoteOrigin, serverOrigin, standalone } from '../../api/connection';
+import { android } from '../../api/android';
+import { composerDrafts } from '../../store/composerModes';
 import { Button } from '../common';
 
 export function ServerPicker() {
@@ -8,6 +10,15 @@ export function ServerPicker() {
   const [items, setItems] = useState(recentServers);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState('');
+  const [alias, setAlias] = useState('');
+  async function remove(origin: string) {
+    if (android && !window.confirm(`移除 ${origin} 及其登录凭据？`)) return;
+    setBusy(true);
+    try { await forgetServer(origin); setItems(recentServers()); }
+    catch { setError('无法移除服务器，请检查存储空间。'); }
+    finally { setBusy(false); }
+  }
   async function choose(address: string) {
     setBusy(true);
     setError('');
@@ -23,6 +34,8 @@ export function ServerPicker() {
         });
         if (!r.ok || (await r.json())?.status !== 'ok') throw new Error('服务器没有返回有效的 Clonoth 状态。');
       }
+      if (android && [...composerDrafts.values()].some(draft => draft.text.length || draft.attachments.length)
+        && !window.confirm('切换服务器会清除未发送的草稿和附件，是否继续？')) return;
       await connectServer(address);
     } catch (err) {
       setError(err instanceof TypeError || err instanceof DOMException
@@ -60,7 +73,7 @@ export function ServerPicker() {
           placeholder="https://ai.example.com" onChange={e => setValue(e.target.value)} />
       </label>
       <p className="text-xs leading-relaxed text-[var(--duties-secondary)]">
-        远程连接使用 HTTPS。本机可填写 <code className="whitespace-nowrap">http://127.0.0.1</code> 和端口。
+        {android ? '仅支持 HTTPS。' : <>远程连接使用 HTTPS。本机可填写 <code className="whitespace-nowrap">http://127.0.0.1</code> 和端口。</>}
         服务器需允许来源 <code className="inline-block max-w-full break-all align-bottom">{desktop ? 'http://tauri.localhost' : window.location.origin}</code>。
       </p>
       {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
@@ -69,10 +82,19 @@ export function ServerPicker() {
         {remoteOrigin && (desktop || !standalone) && <Button disabled={busy} onClick={() => void choose('')}>{desktop ? '启动本地服务' : '连接本站'}</Button>}
         {!needsServer && <Button disabled={busy} onClick={() => setOpen(false)}>取消</Button>}
       </div>
-      {items.filter(item => item !== remoteOrigin).map(item => (
-        <div key={item} className="flex items-center gap-2">
-          <button type="button" disabled={busy} className="min-w-0 flex-1 break-all p-2 text-left font-mono text-xs transition-colors hover:bg-[var(--duties-accent)] focus-visible:outline-[var(--duties-text)]" onClick={() => void choose(item)}>{item}</button>
-          <Button disabled={busy} aria-label={`移除 ${item} 和登录凭据`} onClick={() => { forgetServer(item); setItems(recentServers()); }}>移除</Button>
+      {items.filter(item => android || item !== remoteOrigin).map(item => (
+        <div key={item} className="flex flex-wrap items-center gap-2">
+          <button type="button" disabled={busy || item === remoteOrigin} className="min-w-0 flex-1 break-all p-2 text-left font-mono text-xs transition-colors hover:bg-[var(--duties-accent)] focus-visible:outline-[var(--duties-text)]" onClick={() => void choose(item)}>
+            {android && localStorage.getItem(`clonoth_name:${item}`) && <strong className="block">{localStorage.getItem(`clonoth_name:${item}`)}</strong>}
+            {item}{item === remoteOrigin && '（当前）'}
+          </button>
+          {android && <Button disabled={busy} onClick={() => { setEditing(item); setAlias(localStorage.getItem(`clonoth_name:${item}`) || ''); }}>改名</Button>}
+          {item !== remoteOrigin && <Button disabled={busy} aria-label={`移除 ${item} 和登录凭据`} onClick={() => void remove(item)}>移除</Button>}
+          {editing === item && <div className="flex w-full gap-2">
+            <input aria-label="服务器备注" className="min-w-0 flex-1 border border-[var(--duties-border)] bg-transparent px-2" maxLength={40}
+              value={alias} onChange={e => setAlias(e.target.value)} placeholder="服务器备注" />
+            <Button onClick={() => { localStorage.setItem(`clonoth_name:${item}`, alias.trim()); setEditing(''); }}>保存</Button>
+          </div>}
         </div>
       ))}
     </form>

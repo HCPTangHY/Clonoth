@@ -1,0 +1,9 @@
+/target/
+/gen/
+/icons/
+/dist/
+/.signing/
+*.jks
+*.keystore
+*.p12
+*.properties.local

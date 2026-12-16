@@ -2,7 +2,7 @@
 const invoke = (name, args) => window.__TAURI_INTERNALS__.invoke(name, args);
 const byId = id => document.getElementById(id);
 const checked = name => document.querySelector(`input[name=${name}]:checked`).value;
-const switches = ['hidden', 'startup', 'protect', 'notices', 'badges'];
+const switches = ['hidden', 'startup', 'protect', 'taskbarFlash', 'notices', 'badges'];
 const titles = { choice: '关闭最后一个窗口', settings: '桌面设置', checking: '正在检查本地服务…', confirm: '确认退出 Clonoth？' };
 const confirmation = {
   exit: ['确认退出 Clonoth？', '仍然退出'],

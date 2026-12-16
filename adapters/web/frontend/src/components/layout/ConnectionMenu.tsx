@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { android } from '../../api/android';
+import { useViewStore } from '../../store/viewStore';
 import { desktopHost, desktopWindowId, remoteOrigin, type DesktopServer } from '../../api/connection';
 
 const action = 'w-full px-3 py-2 text-left transition-colors hover:bg-[var(--duties-muted)] focus-visible:outline focus-visible:-outline-offset-2 disabled:opacity-50';
@@ -41,6 +43,15 @@ export function ConnectionMenu({ connected }: { connected: boolean }) {
 
   const status = connected ? '已连接' : '已断开';
   const dot = <span aria-hidden="true" className={`inline-block size-1.5 shrink-0 ${connected ? 'bg-green-500' : 'bg-red-500'}`} />;
+  if (android) return (
+    <button type="button" className="flex w-full items-center gap-2 px-2 py-2 text-xs text-[var(--duties-secondary)]"
+      aria-label={`管理服务器，${remoteOrigin}，${status}`} onClick={() => {
+        useViewStore.getState().openSettings('general');
+        window.dispatchEvent(new Event('clonoth:close-sidebar'));
+      }}>
+      {dot}<span className="truncate">{localStorage.getItem(`clonoth_name:${remoteOrigin}`) || remoteOrigin}</span>
+    </button>
+  );
   if (!host) return <div className="flex items-center gap-2 text-[0.7rem] text-[var(--duties-tertiary)]">{dot}{status}</div>;
   const current = servers.find(s => s.origin === remoteOrigin)?.name || remoteOrigin || '本地服务';
   async function run(operation: () => Promise<void>) {

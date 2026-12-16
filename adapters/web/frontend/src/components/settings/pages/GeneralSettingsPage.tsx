@@ -5,7 +5,8 @@
 import { useEffect, useState } from 'react';
 
 import { checkAdminAuth, checkHealth, getModelConfig, getNodes } from '../../../api/supervisorClient';
-import { serverOrigin } from '../../../api/connection';
+import { android, androidCall } from '../../../api/android';
+import { remoteOrigin, serverOrigin } from '../../../api/connection';
 import { ServerPicker } from '../../auth/ServerPicker';
 import { useChatStore } from '../../../store/chatStore';
 import { closeDesktopNotifications, DESKTOP_PREF, desktopEnabled } from '../../../store/notifications';
@@ -16,14 +17,15 @@ function DesktopNotifications() {
   const [enabled, setEnabled] = useState(desktopEnabled);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const supported = window.isSecureContext && typeof Notification !== 'undefined';
-  const denied = supported && Notification.permission === 'denied';
+  const supported = android || (window.isSecureContext && typeof Notification !== 'undefined');
+  const denied = !android && supported && Notification.permission === 'denied';
+  const label = android ? '系统通知' : '浏览器通知';
   const toggle = async () => {
     setBusy(true);
     setError('');
     try {
-      if (!enabled && await Notification.requestPermission() !== 'granted') {
-        setError('未获得通知权限，可在浏览器的网站设置中允许通知。');
+      if (!enabled && (android ? await androidCall('permission', remoteOrigin) : await Notification.requestPermission()) !== 'granted') {
+        setError(android ? '请在系统设置中允许 Clonoth 发送通知。' : '未获得通知权限，可在浏览器的网站设置中允许通知。');
         return;
       }
       localStorage.setItem(DESKTOP_PREF, enabled ? 'off' : 'on');
@@ -35,14 +37,14 @@ function DesktopNotifications() {
   return (
     <div className="mb-4 flex items-center justify-between gap-4 border border-[var(--duties-border)] p-4">
       <div>
-        <h3 className="mb-2 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-[var(--duties-tertiary)]">浏览器通知</h3>
+        <h3 className="mb-2 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-[var(--duties-tertiary)]">{label}</h3>
         <p className="text-sm leading-relaxed" role="status">
           {!supported ? '此环境不支持系统通知，请使用支持通知的浏览器和 HTTPS。'
             : denied ? '浏览器已禁止通知，可在网站设置中允许。'
-            : error || '仅在网页处于后台时提醒，不显示消息正文。'}
+            : error || (android ? '仅在后台连接仍然有效时提醒。系统暂停应用后，返回时同步未读消息。' : '仅在网页处于后台时提醒，不显示消息正文。')}
         </p>
       </div>
-      <Button role="switch" aria-label="浏览器通知" aria-checked={enabled} disabled={!supported || denied || busy}
+      <Button role="switch" aria-label={label} aria-checked={enabled} disabled={!supported || denied || busy}
         className="shrink-0" variant={enabled ? 'primary' : 'ghost'} onClick={toggle}>
         {enabled ? '已开启' : '已关闭'}
       </Button>
@@ -112,7 +114,8 @@ export const GeneralSettingsPage = () => {
     const ok = await checkAdminAuth(token);
     setAuthLoading(false);
     if (ok) {
-      setAdminToken(token);
+      try { await setAdminToken(token); }
+      catch { setAuthError('无法保存凭据，请检查设备存储。'); return; }
       setAuthenticated(true);
       await loadAdminData(token);
     } else {
@@ -120,7 +123,7 @@ export const GeneralSettingsPage = () => {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     // [2026-06-01] Logout clears admin-only caches with the token.
     // Why: node and model lists are protected data and should not remain visible
     // after authentication is removed. How: reset token, auth flag, nodes, and model
@@ -136,8 +139,9 @@ export const GeneralSettingsPage = () => {
     // Purpose: 重新登录后 MainApp 的 loadStartup() 会重新拉会话列表并通过
     // startEventPump() 建立一条新的 socket + children 轮询（旧定时器已在
     // resetState 里清掉，不会重复创建）。
+    try { await setAdminToken(null); }
+    catch { window.alert('无法清除登录凭据，请检查设备存储后重试。'); return; }
     useChatStore.getState().resetState();
-    setAdminToken(null);
     setAuthenticated(false);
     setModelConfig(null);
     setTokenInput('');

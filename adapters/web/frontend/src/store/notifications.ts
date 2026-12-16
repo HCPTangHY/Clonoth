@@ -2,7 +2,8 @@ import {
   getSessionNotification, listAllSessions, markSessionRead,
   type SessionNotification,
 } from '../api/supervisorClient';
-import { desktopWindowId } from '../api/connection';
+import { desktopHost, desktopWindowId, remoteOrigin } from '../api/connection';
+import { android, androidSend } from '../api/android';
 import type { SupervisorEvent } from '../types/chat';
 import {
   getActiveConversation, isEntryBranchSessionId, loadTitleCache, normalizeConversationKey,
@@ -44,7 +45,7 @@ export function unreadCount(state: ChatStoreState): number {
 export const DESKTOP_PREF = 'clonoth_desktop_notifications';
 export function desktopEnabled(): boolean {
   try {
-    return typeof Notification !== 'undefined' && Notification.permission === 'granted'
+    return (android || (typeof Notification !== 'undefined' && Notification.permission === 'granted'))
       && localStorage.getItem(DESKTOP_PREF) === 'on';
   } catch { return false; }
 }
@@ -56,16 +57,23 @@ function closeNotice(sid: string): void {
 }
 
 export function closeDesktopNotifications(): void {
+  if (android && remoteOrigin) androidSend('clear', remoteOrigin);
   for (const sid of desktop.keys()) closeNotice(sid);
 }
 
 function alertDesktop(sid: string, kind: string, get: StoreGetter, eventId: string): void {
-  if (!desktopEnabled() || document.visibilityState !== 'hidden') return;
+  // A desktop window can be visible behind another application. The native
+  // host checks the foreground window again and applies each preference.
+  const NativeNotice = desktopHost?.Notice;
+  const background = () => NativeNotice
+    ? document.hidden || !document.hasFocus()
+    : desktopEnabled() && document.visibilityState === 'hidden';
+  if (!background()) return;
   const generation = captureStoreGeneration();
   // Allow the visible tab to acknowledge first. No popups on history recovery.
   const row = get().notifications[sid];
   setTimeout(() => {
-    if (!isCurrentStoreGeneration(generation) || !desktopEnabled() || document.visibilityState !== 'hidden') return;
+    if (!isCurrentStoreGeneration(generation) || !background()) return;
     const state = get();
     const current = state.notifications[sid];
     if (!current || current.last_notification_seq !== row.last_notification_seq || unreadKind(current) !== kind) return;
@@ -73,9 +81,13 @@ function alertDesktop(sid: string, kind: string, get: StoreGetter, eventId: stri
     if (!conv) return;
     try {
       // System notifications can be seen on a lock screen: never include reply or tool text.
+      if (android) return androidSend('notify', remoteOrigin);
       const options: NotificationOptions = { body: noticeLabel(kind), tag: `clonoth:${sid}` };
-      if (desktopWindowId) options.data = { clonothEvent: eventId };
-      const notice = new Notification('Clonoth', options);
+      if (NativeNotice) {
+        options.data = { clonothEvent: eventId, session: sid, kind };
+        closeNotice(sid);
+      } else if (desktopWindowId) options.data = { clonothEvent: eventId };
+      const notice = new (NativeNotice || Notification)('Clonoth', options);
       desktop.set(sid, notice);
       notice.onclose = () => { if (desktop.get(sid) === notice) desktop.delete(sid); };
       notice.onclick = () => {

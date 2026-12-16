@@ -17,6 +17,7 @@ use tauri::{
     webview::NewWindowResponse, App, AppHandle, Manager, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, Window, WindowEvent,
 };
+mod attention;
 mod clients;
 mod geometry;
 mod panel;
@@ -98,6 +99,8 @@ struct Client {
     ready: bool,
     release: bool,
     workspace: String,
+    session: Option<String>,
+    attention: attention::Attention,
     dirty: bool,
     downloads: tray::Downloads,
     status: Status,
@@ -302,6 +305,8 @@ pub fn window_event(window: &Window, event: &WindowEvent) {
             let mut s = d.state.lock().unwrap();
             if s.clients.contains_key(id) {
                 s.last = Some(id.into());
+                drop(s);
+                tray::stop_flash(app, id, None);
             }
         }
         WindowEvent::Destroyed => {
@@ -344,12 +349,18 @@ pub fn desktop_open(
     )
 }
 #[tauri::command]
-pub fn desktop_context(window: WebviewWindow, workspace: String, dirty: bool) {
+pub fn desktop_context(
+    window: WebviewWindow,
+    workspace: String,
+    dirty: bool,
+    session: Option<String>,
+) {
     let d = window.state::<Desktop>();
     let mut s = d.state.lock().unwrap();
     let Some(c) = s.clients.get_mut(window.label()) else {
         return;
     };
+    c.session = session.filter(|sid| !sid.is_empty() && sid.len() <= 256);
     let dirty_changed = dirty != c.dirty;
     c.dirty = dirty;
     let name: String = workspace
@@ -498,9 +509,10 @@ pub fn desktop_status(
         tray::notice(
             app,
             window.label(),
-            "服务连接中断",
+            "disconnect",
             0,
             Some("disconnect".into()),
+            None,
         );
     }
     if stop_failed && local {
@@ -557,17 +569,20 @@ pub fn desktop_notice(
     kind: String,
     id: u32,
     event_key: Option<String>,
+    session: Option<String>,
 ) -> bool {
-    let text = match kind.as_str() {
-        "reply" => "有新的回复",
-        "ask" => "等待你的回复",
-        "failure" => "任务失败",
-        "approval" => "等待审批",
-        "schedule" => "定时任务已完成",
-        "goal" => "目标状态已更新",
-        _ => return false,
-    };
-    tray::notice(window.app_handle(), window.label(), text, id, event_key)
+    if kind == "clear" {
+        tray::stop_flash(window.app_handle(), window.label(), Some(id));
+        return false;
+    }
+    tray::notice(
+        window.app_handle(),
+        window.label(),
+        &kind,
+        id,
+        event_key,
+        session.as_deref(),
+    )
 }
 #[tauri::command]
 pub fn panel_state(app: AppHandle) -> Value {
