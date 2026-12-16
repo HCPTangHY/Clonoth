@@ -81,7 +81,7 @@ jobs:
         working-directory: adapters/mobile
         run: |
           rustup target add aarch64-linux-android
-          sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.3.13750724'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.3.13750724'
           export NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
           export ANDROID_NDK_HOME="$NDK_HOME"
           python -m pip install Pillow==12.2.0
