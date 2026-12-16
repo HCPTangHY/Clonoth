@@ -65,6 +65,43 @@ def test_restart_restores_same_ids_pending_and_running_without_new_inbound(tmp_p
     assert not third.tasks  # A consumed plan is not crash recovery authorization.
 
 
+def test_parallel_shutdown_writes_two_snapshots_and_restores_every_report(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    st = make_state(tmp_path, 'before')
+    sid = st.get_or_create_session(channel='web', conversation_key='web:parallel')
+    rows = [task(st, sid) for _ in range(21)]
+    for row in rows:
+        assert st.assign_next_task(worker_id='worker')['task_id'] == row.task_id
+    recovery = st.restart_recovery
+    phases = []
+    write = recovery._write
+
+    def record(data):
+        phases.append(data['phase'])
+        write(data)
+
+    with patch.object(recovery, '_write', side_effect=record):
+        recovery.begin()
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            completed = list(pool.map(lambda row: complete(st, row, 'cancelled',
+                                  _runtime_state={'id': row.task_id}), rows[:-1]))
+        assert all(row.status == TaskStatus.suspended for row in completed)
+        complete(st, rows[-1])
+        queued = task(st, sid)
+        assert queued.restart_id == recovery.plan['restart_id']
+        assert phases == ['preparing']
+        recovery.finalize()
+        assert phases == ['preparing', 'ready']
+    restored = make_state(tmp_path, 'after')
+    for row in rows[:-1]:
+        current = restored.tasks[row.task_id]
+        assert current.status == TaskStatus.pending and 'checkpoint_error' not in current.result
+        assert current.result['_runtime_state']['id'] == row.task_id
+    assert restored.tasks[queued.task_id].status == TaskStatus.pending
+    assert restored.tasks[rows[-1].task_id].status == TaskStatus.completed
+
+
 def test_original_inbound_reply_index_and_dedup_survive_restart(tmp_path):
     st=make_state(tmp_path,'before');sid=st.get_or_create_session(channel='web',conversation_key='web:a')
     evt=st.eventlog.append(session_id=sid,component='test',type_='inbound_message',payload={'text':'original','use_branch':False})

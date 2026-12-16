@@ -106,12 +106,6 @@ class RestartRecovery:
         if not self.preparing or self.plan is None or self.restoring:
             return
         st = self.state
-        # A completion can dispatch new work while shutdown is being delivered.
-        for task in st.tasks.values():
-            if self.eligible(task) and task.task_id not in self.plan["original_status"]:
-                self.plan["original_status"][task.task_id] = task.status.value
-                task.restart_id = self.plan["restart_id"]
-                task.cancel_reason = "service_restart"
         # Keep terminal siblings/ancestors: batch and output routing read these records.
         self.plan["tasks"] = {tid: task.model_dump(mode="json") for tid, task in st.tasks.items()}
         self.plan["task_order"] = list(st._task_order)
@@ -135,7 +129,13 @@ class RestartRecovery:
         if task.cancel_requested and task.cancel_reason in {"", "service_restart"}:
             # User/session cancellation wins, even after the restart plan was saved.
             task.cancel_reason = "user_cancel"
-        self.save()
+        # Only a sealed handoff can be restored. Track new work in memory until
+        # finalize() snapshots the latest state after every Engine has stopped.
+        if (self.preparing and self.plan and self.plan["phase"] == "preparing"
+                and task.task_id not in self.plan["original_status"] and self.eligible(task)):
+            self.plan["original_status"][task.task_id] = task.status.value
+            task.restart_id = self.plan["restart_id"]
+            task.cancel_reason = "service_restart"
 
     def intercept_completion(
         self,

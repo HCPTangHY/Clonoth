@@ -1021,5 +1021,4 @@ class TaskStoreMixin:
             task.completion_state = "routed"
             task.completed_execution_id = execution_id
             task.input["_completed_worker_id"] = wid
-            self.restart_recovery.save()
             return task
