@@ -330,6 +330,81 @@ check('context usage and running tasks arriving after logout cannot repopulate s
   assert.deepEqual(useChatStore.getState().activeTaskBySession, {});
 });
 
+check('network wait follows live tasks across parallel branches, replay, cancellation and recovery', async () => {
+  resetEnvironment();
+  const { waitingTaskForSession } = await import('../src/store/eventRouting');
+  const { restoreGeneratingStateFromBackend } = await import('../src/store/sessionRecovery');
+  const { getState, setState } = useChatStore;
+  const waiting = (session = 's') => waitingTaskForSession(getState().taskActivities, session);
+  const restore = () => restoreGeneratingStateFromBackend('s', 's', setState, getState, { reloadHistory: false });
+  const live = { task_id: 'a', is_user_entry: true, status: 'running' };
+  handler = (url) => url.startsWith('/v1/sessions?') ? json([sessionRow('s')])
+    : url.endsWith('/running_tasks') ? json({ tasks: [live] }) : defaultHandler(url);
+  getState().loadStartup();
+  await flush();
+  const ws = FakeWebSocket.live[0];
+  const emit = (seq: number, task: string, type: string, waiting?: boolean, execution = 'current') => {
+    FakeWebSocket.live[0].onmessage?.({ data: JSON.stringify({
+      type, seq, event_id: `e${seq}`, session_id: 's', ts: '2026-12-17T00:00:00Z',
+      payload: { task_id: task, execution_id: execution, node_id: 'main', waiting,
+        parent_session_id: 's', branch_session_id: `branch-${task}`, source_inbound_seq: 1 },
+    }) });
+  };
+  emit(1, 'a', 'task_started');
+  emit(2, 'b', 'task_started');
+  // Synthetic approval replays may have advanced lastSeqBySession beyond any real wire seq.
+  setState({ lastSeqBySession: { s: Date.now() } });
+  const messages = getState().messagesById;
+  emit(3, 'a', 'llm_network_wait', true);
+  emit(4, 'b', 'llm_network_wait', true);
+  assert.equal(waiting(), 'a');
+  assert.equal(waiting('other'), undefined);
+  assert.equal(getState().messagesById, messages);
+  emit(5, 'b', 'task_completed');
+  assert.equal(waiting(), 'a');
+  assert.equal(getState().activeTaskBySession.s, 'a');
+  emit(6, 'a', 'llm_network_wait', false, 'old');
+  assert.equal(waiting(), 'a');
+  emit(7, 'a', 'llm_network_wait', false);
+  emit(3, 'a', 'llm_network_wait', true);
+  assert.equal(waiting(), undefined);
+  assert.equal(getState().generatingBySession.s, true);
+
+  const snapshot = () => json({ tasks: [{ ...live, current_phase: 'network_wait' }] });
+  handler = snapshot;
+  await restore();
+  assert.equal(waiting(), 'a');
+  handler = () => json({}, 503);
+  await restore();
+  assert.equal(waiting(), 'a');
+  const gate = deferred();
+  handler = async () => { await gate.promise; return snapshot(); };
+  const stale = restore();
+  emit(8, 'a', 'llm_network_wait', false);
+  gate.resolve();
+  await stale;
+  assert.equal(waiting(), undefined);
+  emit(9, 'a', 'llm_network_wait', true);
+  const { startEventPump } = await import('../src/store/eventPump');
+  ws.close();
+  ws.onclose?.();
+  handler = (url) => url.endsWith('/running_tasks') ? json({ tasks: [live] }) : defaultHandler(url);
+  startEventPump(setState, getState);
+  FakeWebSocket.live[0].onopen?.();
+  await flush();
+  assert.equal(waiting(), undefined);
+  assert.equal(getState().generatingBySession.s, true);
+  emit(10, 'a', 'llm_network_wait', true);
+  assert.equal(waiting(), 'a');
+  emit(11, 'a', 'task_cancelled');
+  assert.equal(waiting(), undefined);
+  emit(12, 'c', 'task_started');
+  emit(13, 'c', 'llm_network_wait', true);
+  assert.equal(waiting(), 'c');
+  await getState().cancelCurrentTask();
+  assert.equal(waiting(), undefined);
+});
+
 check('child history that lands after logout cannot refill childSessionMessages', async () => {
   resetEnvironment();
   const gate = deferred();

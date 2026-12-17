@@ -20,7 +20,7 @@ import {
 
 import { type ApprovalLevel, useChatStore } from '../../store';
 import { useSessionApproval } from '../../store/useSessionApproval';
-import { isConversationGenerating } from '../../store/eventRouting';
+import { isConversationGenerating, waitingTaskForSession } from '../../store/eventRouting';
 import type { Attachment } from '../../types';
 import { Icon } from '../common';
 import { AttachmentList } from './AttachmentList';
@@ -158,6 +158,9 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
       : undefined;
     return state.viewingChildSessionId || activeConversation?.sessionId || '';
   });
+  const waitingForModel = useChatStore((state) => Boolean(waitingTaskForSession(
+    state.taskActivities, contextSessionId, state.viewingChildSessionId ? state.viewingChildTaskId : null,
+  )));
   const conversationKey = useChatStore((state) => state.viewingChildSessionId
     ? state.viewingChildConversationKey || state.viewingChildSessionId
     : state.activeConversationId ? `web:${state.activeConversationId}` : '',
@@ -563,6 +566,11 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
         onDrop={handleDrop}
         onSubmit={handleSubmit}
       >
+        {waitingForModel && (
+          <p role="status" className="m-0 flex items-center gap-1.5 border-b border-[var(--duties-border)] bg-[var(--duties-panel)] px-3 py-1 text-xs leading-relaxed text-[var(--duties-secondary)]">
+            <Icon name="schedule" size={14} /> 正在等待模型连接，恢复后将自动继续。
+          </p>
+        )}
         {submitError && <p role="alert" className="m-0 border-b border-[var(--duties-border)] bg-[var(--duties-panel)] px-3 py-1 text-xs leading-relaxed text-[var(--duties-secondary)]">{submitError}</p>}
         {inputMode && !activeMode && <button type="button" onClick={() => setMode('')}
           className="mx-3 mt-1 border border-[var(--duties-border)] bg-[var(--duties-panel)] px-2 py-1 font-mono text-xs text-[var(--duties-text)] transition-colors hover:border-[var(--duties-text)] focus-visible:outline-2 focus-visible:outline-offset-1">改为普通消息（保留正文）</button>}

@@ -9,6 +9,7 @@
 //   - Context usage WS event handling
 
 import type { SupervisorEvent } from '../types/chat';
+import type { RunningTaskInfo } from '../api/supervisorClient';
 import type { ChatState, WsMessage } from '../types/message';
 import { getEventId } from './eventReducerPayload';
 import { stampEvent } from './eventReducerState';
@@ -425,15 +426,35 @@ export function updateTaskActivitiesByEvent(
   const keys = getTaskActivityKeys(event, payload);
   if (keys.length === 0) return current;
 
-  const isTerminal = event.type === 'task_completed' || event.type === 'task_cancelled' || event.type === 'task_failed';
-  const hasTaskId = Boolean(getStringValue(payload.task_id));
+  const isTerminal = isTerminalTaskEvent(event);
+  const taskId = getStringValue(payload.task_id);
+  const executionId = getStringValue(payload.execution_id);
+  const previous = current[taskId];
+  const started = event.type === 'task_started';
+  const networkEvent = event.type === 'llm_network_wait';
+  if (!started && (networkEvent || previous?.phase === 'network_wait')
+      && executionId && previous?.executionId && previous.executionId !== executionId) return current;
+
+  // A wait belongs to one execution. Node aliases can refer to other tasks in parallel.
+  if (networkEvent || started || event.type === 'task_cancel_requested') {
+    if (!taskId || (networkEvent && typeof payload.waiting !== 'boolean')) return current;
+    const waiting = networkEvent && payload.waiting === true;
+    return {
+      ...current,
+      [taskId]: {
+        phase: waiting ? 'network_wait' : 'idle', detail: '', lastEventAt: getTaskActivityTimestamp(event),
+        sessionId: getEventParentSessionId(payload) || previous?.sessionId || event.session_id,
+        executionId: executionId || (started ? undefined : previous?.executionId),
+      },
+    };
+  }
   const phase = getTaskActivityPhase(event, payload);
   if (!isTerminal && !phase) return current;
 
   const next = { ...current };
   const lastEventAt = getTaskActivityTimestamp(event);
 
-  if (isTerminal && hasTaskId) {
+  if (isTerminal && taskId) {
     for (const key of keys) delete next[key];
     return next;
   }
@@ -441,6 +462,8 @@ export function updateTaskActivitiesByEvent(
   const activity: TaskActivity = {
     phase: isTerminal ? 'idle' : phase || 'idle',
     detail: isTerminal ? '' : getTaskActivityDetail(event, payload),
+    sessionId: getEventParentSessionId(payload) || previous?.sessionId || event.session_id,
+    executionId: executionId || previous?.executionId,
     lastEventAt,
   };
   for (const key of keys) next[key] = activity;
@@ -448,6 +471,37 @@ export function updateTaskActivitiesByEvent(
 }
 
 // ── Generation State ───────────────────────────────────────────────────────
+
+export function waitingTaskForSession(
+  activities: ChatStoreState['taskActivities'], sessionId: string, taskId?: string | null,
+): string | undefined {
+  if (!sessionId) return;
+  if (taskId) return activities[taskId]?.phase === 'network_wait' ? taskId : undefined;
+  return Object.keys(activities).find((id) => {
+    const activity = activities[id];
+    return activity.phase === 'network_wait' && activity.sessionId === sessionId;
+  });
+}
+
+// Reconcile just this conversation. A socket event during the HTTP read wins for its task.
+export function restoreNetworkWaits(
+  current: ChatStoreState['taskActivities'], sessionId: string, tasks: RunningTaskInfo[], before = current,
+): ChatStoreState['taskActivities'] {
+  const next = { ...current };
+  for (const [id, activity] of Object.entries(current)) {
+    if (activity.phase === 'network_wait' && activity.sessionId === sessionId && before[id] === activity) delete next[id];
+  }
+  for (const task of tasks) {
+    const id = task.task_id;
+    if (!id || task.current_phase !== 'network_wait' || (task.status && task.status !== 'running')
+        || current[id] !== before[id]) continue;
+    next[id] = {
+      phase: 'network_wait', sessionId, executionId: task.execution_id,
+      detail: task.current_detail || '', lastEventAt: Date.now(),
+    };
+  }
+  return next;
+}
 
 export function isTerminalTaskEvent(event: SupervisorEvent): boolean {
   return TERMINAL_TASK_EVENTS.has(event.type);
@@ -499,6 +553,12 @@ export function updateGeneratingByEvent(
     if (shouldMarkDone) {
       if (taskId && activeTask && activeTask !== taskId) continue;
       if (isSystemTask && (!activeTask || activeTask !== taskId)) continue;
+      const waitingTask = waitingTaskForSession(state.taskActivities, sessionId);
+      if (waitingTask && waitingTask !== taskId) {
+        nextGen[sessionId] = true;
+        nextTask[sessionId] = waitingTask;
+        continue;
+      }
       nextGen[sessionId] = false;
       delete nextTask[sessionId];
       continue;

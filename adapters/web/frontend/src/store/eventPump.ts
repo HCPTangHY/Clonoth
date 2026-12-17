@@ -215,6 +215,13 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
       maybeUpdateContextUsageFromEvent(event, get);
 
       const update = (state: ChatStoreState): ChatStoreState => {
+        // Waits are transient activity, not conversation updates. Use event identity
+        // for replay protection: synthetic approval records use wall-clock sequence numbers.
+        if (event.type === 'llm_network_wait') {
+          const stamped = reduceChatEvent(state, event) as ChatStoreState;
+          if (stamped === state) return state;
+          return { ...stamped, taskActivities: updateTaskActivitiesByEvent(state.taskActivities, event) };
+        }
         const taskActivities = updateTaskActivitiesByEvent(state.taskActivities, event);
         const stateWithTaskActivity = { ...state, taskActivities };
         const conversationId = resolveEventConversationId(stateWithTaskActivity, event);
@@ -270,7 +277,7 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
         const reducedState = reduceChatEvent(routedState, reducerEvent) as ChatStoreState;
         if (reducedState === routedState) return state;
         const conversations = syncConversationsAfterEvent(state.conversations, reducedState, reducerEvent, conversationId);
-        const { generatingBySession, activeTaskBySession } = updateGeneratingByEvent({ ...state, conversations }, reducerEvent, conversationId);
+        const { generatingBySession, activeTaskBySession } = updateGeneratingByEvent({ ...routedState, conversations }, reducerEvent, conversationId);
         const isGenerating = isConversationGenerating(
           conversations,
           state.activeConversationId,
@@ -331,6 +338,10 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
         useSessionApprovalStore.getState().refresh();
         const state = get();
         const active = state.conversations.find((conversation) => conversation.id === state.activeConversationId);
+        if (state.viewingChildSessionId) {
+          const child = state.viewingChildSessionId;
+          void restoreGeneratingStateFromBackend(getChildConversationId(child), child, set, get, { reloadHistory: false });
+        }
         if (active?.sessionId) {
           void (async () => {
             const pendingApprovalsPromise = prefetchSessionPendingApprovals(active.sessionId);

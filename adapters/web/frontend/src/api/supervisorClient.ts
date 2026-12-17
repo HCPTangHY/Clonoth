@@ -1323,22 +1323,24 @@ export async function getSessionChildren(sessionId: string): Promise<ChildSessio
 
 export interface RunningTaskInfo {
   task_id: string;
-  session_id: string;
+  session_id?: string;
+  parent_session_id?: string;
+  branch_session_id?: string;
   node_id?: string;
   status?: string;
   is_user_entry?: boolean;
   source_inbound_seq?: number | null;
+  current_phase?: string;
+  current_detail?: string;
+  execution_id?: string;
 }
 
 export async function getSessionRunningTasks(sessionId: string): Promise<RunningTaskInfo[]> {
-  try {
-    const resp = await _fetch(`/sessions/${sessionId}/running_tasks`);
-    if (!resp.ok) return [];
-    const data = await resp.json();
-    return data.tasks || [];
-  } catch {
-    return [];
-  }
+  // An unavailable snapshot cannot tell us that a live task has stopped.
+  const resp = await apiFetch(`/sessions/${sessionId}/running_tasks`);
+  const data = await resp.json();
+  if (!Array.isArray(data.tasks)) throw new Error('运行任务列表格式无效');
+  return data.tasks;
 }
 
 // ── Legacy compat exports ──

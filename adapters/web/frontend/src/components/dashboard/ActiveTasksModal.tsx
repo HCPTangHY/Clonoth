@@ -56,6 +56,7 @@ function activityClass(activity: TaskActivity): string {
   if (activity.phase === 'thinking') return 'animate-pulse border-yellow-500/50 bg-yellow-500/10 text-yellow-700';
   if (activity.phase === 'generating') return 'animate-pulse border-green-500/50 bg-green-500/10 text-green-700';
   if (activity.phase === 'tool_call') return 'border-blue-500/50 bg-blue-500/10 text-blue-700';
+  if (activity.phase === 'network_wait') return 'border-amber-500/50 bg-amber-500/10 text-[var(--duties-text)]';
   if (activity.phase === 'awaiting_approval') return 'border-orange-500/50 bg-orange-500/10 text-orange-700';
   return '';
 }
@@ -64,6 +65,7 @@ function activityLabel(activity: TaskActivity): string {
   if (activity.phase === 'thinking') return '思考中';
   if (activity.phase === 'generating') return '生成中';
   if (activity.phase === 'tool_call') return `工具: ${activity.detail || '未知'}`;
+  if (activity.phase === 'network_wait') return '等待模型连接';
   if (activity.phase === 'awaiting_approval') return '等待审批';
   return '';
 }
@@ -78,6 +80,7 @@ function selectTaskActivity(task: ActiveTask, activities: Readonly<Record<string
   }
   const candidates: TaskActivity[] = [];
   const byTask = activities[task.task_id];
+  if (byTask?.phase === 'network_wait') return byTask;
   if (byTask) candidates.push(byTask);
   if (task.node_id) {
     const bySessionNode = activities[`${task.session_id}:${task.node_id}`];

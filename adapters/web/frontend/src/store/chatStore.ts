@@ -69,6 +69,7 @@ import {
 } from './chatTypes';
 import {
   isConversationGenerating,
+  restoreNetworkWaits,
   selectChildNodesFromState,
   selectHasActiveChildNodesFromState,
 } from './eventRouting';
@@ -345,6 +346,9 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     });
     if (target?.sessionId) {
       const isConnected = state.connectionStatus === 'open';
+      if (id !== state.activeConversationId) {
+        void restoreGeneratingStateFromBackend(id, target.sessionId, set, get, { reloadHistory: false });
+      }
       const hasExistingMessages = Boolean(state.messageOrderByConversation[id]?.length);
       const unreadNotLoaded = (state.notifications[target.sessionId]?.last_notification_seq || 0)
         > (state.deliveredSeq[target.sessionId] || 0);
@@ -900,6 +904,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
           [sessionId]: false,
         },
         activeTaskBySession: nextActiveTask,
+        taskActivities: restoreNetworkWaits(state.taskActivities, sessionId, []),
       };
     });
   },

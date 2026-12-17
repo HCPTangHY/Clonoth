@@ -18,7 +18,7 @@ export interface ConversationMeta {
 export type ConnectionStatus = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed';
 
 export type ChildNodeStatus = 'running' | 'awaiting_approval' | 'completed' | 'failed' | 'cancelled';
-export type TaskActivityPhase = 'idle' | 'thinking' | 'generating' | 'tool_call' | 'awaiting_approval';
+export type TaskActivityPhase = 'idle' | 'thinking' | 'generating' | 'tool_call' | 'awaiting_approval' | 'network_wait';
 
 export interface TaskActivity {
   // [AutoC 2026-06-04] Why: ActiveTasksModal needs a small live status snapshot,
@@ -27,6 +27,8 @@ export interface TaskActivity {
   phase: TaskActivityPhase;
   detail: string;
   lastEventAt: number;
+  sessionId?: string;
+  executionId?: string;
 }
 
 export interface ChildNodeState {

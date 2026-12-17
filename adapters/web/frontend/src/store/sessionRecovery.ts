@@ -14,7 +14,7 @@ import {
 import type { SupervisorEvent } from '../types/chat';
 import type { ChatState } from '../types/message';
 import { reduceChatEvent } from './eventReducer';
-import { isConversationGenerating } from './eventRouting';
+import { isConversationGenerating, restoreNetworkWaits } from './eventRouting';
 import { getActiveConversation } from './chatTypes';
 import type { StoreGetter, StoreSetter } from './chatTypes';
 import { captureStoreGeneration, isCurrentStoreGeneration, loadSessionHistoryIntoStore } from './historyLoader';
@@ -127,11 +127,12 @@ export async function restoreGeneratingStateFromBackend(
   // if work is still active. Purpose: active streams continue rendering after network
   // recovery without making eventPump depend on chatStore.
   const generation = captureStoreGeneration();
-  let runningTasks: import('../api/supervisorClient').RunningTaskInfo[] = [];
+  const before = get();
+  let runningTasks: import('../api/supervisorClient').RunningTaskInfo[];
   try {
     runningTasks = await getSessionRunningTasks(sessionId);
   } catch {
-    // Best effort
+    return;
   }
 
   if (!isCurrentStoreGeneration(generation)) return;
@@ -144,8 +145,9 @@ export async function restoreGeneratingStateFromBackend(
   const firstTaskId = hasRunningTask ? userEntryTasks[0].task_id : '';
 
   set((state) => {
-    const wasGenerating = Boolean(state.generatingBySession[sessionId]);
-    if (wasGenerating === hasRunningTask) return state;
+    if (state.generatingBySession[sessionId] !== before.generatingBySession[sessionId]
+        || state.activeTaskBySession[sessionId] !== before.activeTaskBySession[sessionId]) return state;
+    const taskActivities = restoreNetworkWaits(state.taskActivities, sessionId, runningTasks, before.taskActivities);
     const generatingBySession = { ...state.generatingBySession, [sessionId]: hasRunningTask };
     const activeTaskBySession = { ...state.activeTaskBySession };
     if (hasRunningTask && firstTaskId) {
@@ -160,7 +162,7 @@ export async function restoreGeneratingStateFromBackend(
       state.isGenerating,
       state.viewingChildSessionId,
     );
-    return { ...state, generatingBySession, activeTaskBySession, isGenerating };
+    return { taskActivities, generatingBySession, activeTaskBySession, isGenerating };
   });
 
   if (hasRunningTask && options.reloadHistory !== false) {
