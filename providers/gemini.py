@@ -28,7 +28,7 @@ from typing import Any, Awaitable, Callable
 import httpx
 import yaml
 
-from .base import BaseProvider, ProviderResponse, ToolCall, merge_extra_body
+from .base import BaseProvider, ProviderResponse, ToolCall, merge_extra_body, transport_error_kind
 
 log = logging.getLogger(__name__)
 
@@ -600,7 +600,9 @@ class GeminiProvider(BaseProvider):
                         self._endpoint(), headers=self._headers(), json=body, timeout=300,
                     )
             except Exception as exc:
-                return ProviderResponse(ok=False, error=f"Gemini request failed: {exc}")
+                return ProviderResponse(
+                    ok=False, error=f"Gemini request failed: {exc}", error_kind=transport_error_kind(exc),
+                )
             if response.status_code == 200:
                 return response
             if stream:
@@ -673,6 +675,7 @@ class GeminiProvider(BaseProvider):
         raw_parts: list[dict[str, Any]] = []
         part_counts: list[int] = []
         stream_error: str | None = None
+        error_kind: str | None = None
         error_status = response.status_code
 
         async def consume(chunk: Any) -> None:
@@ -749,6 +752,7 @@ class GeminiProvider(BaseProvider):
                 stream_error = "Gemini stream returned no candidate parts"
         except Exception as exc:
             stream_error = f"Gemini stream failed: {exc}"
+            error_kind = transport_error_kind(exc, response_started=True)
             log.warning("%s", stream_error)
         finally:
             await response.aclose()
@@ -757,7 +761,7 @@ class GeminiProvider(BaseProvider):
         # assembly without treating a complete response as a sequence of deltas.
         provider_meta = {"raw_parts": raw_parts, "stream_part_counts": part_counts} if raw_parts else {}
         return ProviderResponse(
-            ok=stream_error is None, error=stream_error,
+            ok=stream_error is None, error=stream_error, error_kind=error_kind,
             status_code=error_status, text="".join(text_parts) or None,
             reasoning="".join(thinking_parts) or None,
             tool_calls=tool_calls if stream_error is None else [],

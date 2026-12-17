@@ -5,7 +5,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from .base import BaseProvider, ProviderResponse, ToolCall, merge_extra_body, sanitize_tool_call_id
+from .base import BaseProvider, ProviderResponse, ToolCall, merge_extra_body, sanitize_tool_call_id, transport_error_kind
 
 
 def _parse_first_json_object(raw: str) -> dict | None:
@@ -319,8 +319,10 @@ class OpenAIProvider(BaseProvider):
             "Content-Type": "application/json",
         }
 
+        response_started = False
         try:
             async with self._http.stream("POST", url, headers=headers, json=payload) as resp:
+                response_started = True
                 status = int(resp.status_code)
 
                 if status >= 400:
@@ -503,7 +505,10 @@ class OpenAIProvider(BaseProvider):
 
         except Exception as e:
             # [fix 2026-04-18] 补齐 inline_data / provider_meta，与成功路径风格一致
-            return ProviderResponse(ok=False, error=str(e) or type(e).__name__, inline_data=[], provider_meta={})
+            return ProviderResponse(
+                ok=False, error=str(e) or type(e).__name__, inline_data=[], provider_meta={},
+                error_kind=transport_error_kind(e, response_started=response_started),
+            )
 
 
     async def chat(
@@ -526,7 +531,10 @@ class OpenAIProvider(BaseProvider):
             r = await self._http.post(url, headers=headers, json=payload)
         except Exception as e:
             # [fix 2026-04-18] 补齐 inline_data / provider_meta，与成功路径风格一致
-            return ProviderResponse(ok=False, error=str(e) or type(e).__name__, inline_data=[], provider_meta={})
+            return ProviderResponse(
+                ok=False, error=str(e) or type(e).__name__, inline_data=[], provider_meta={},
+                error_kind=transport_error_kind(e),
+            )
 
         status = int(r.status_code)
 

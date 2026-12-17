@@ -20,7 +20,7 @@ from typing import Any, Callable, Awaitable
 
 import httpx
 
-from .base import BaseProvider, ProviderResponse, ToolCall, merge_extra_body, sanitize_tool_call_id
+from .base import BaseProvider, ProviderResponse, ToolCall, merge_extra_body, sanitize_tool_call_id, transport_error_kind
 
 log = logging.getLogger(__name__)
 
@@ -624,7 +624,7 @@ class AnthropicProvider(BaseProvider):
                 )
             except Exception as exc:
                 log.error("Anthropic request failed: %s", exc)
-                return ProviderResponse(ok=False, error=str(exc), status_code=0)
+                return ProviderResponse(ok=False, error=str(exc), status_code=0, error_kind=transport_error_kind(exc))
             if resp.status_code == 200:
                 break
             error = self._error_response(resp, payload=payload)
@@ -717,6 +717,7 @@ class AnthropicProvider(BaseProvider):
         active_thinking: dict[int, dict] = {}
         thinking_blocks: list[dict] = []
         completed = False
+        response_started = False
 
         try:
             async with self._http.stream(
@@ -726,6 +727,7 @@ class AnthropicProvider(BaseProvider):
                 json=payload,
                 timeout=300.0,
             ) as resp:
+                response_started = True
                 if resp.status_code != 200:
                     # Read error body
                     body = await resp.aread()
@@ -901,11 +903,15 @@ class AnthropicProvider(BaseProvider):
 
         except Exception as exc:
             log.error("Anthropic stream failed: %s", exc)
-            return ProviderResponse(ok=False, error=str(exc), status_code=0)
+            return ProviderResponse(
+                ok=False, error=str(exc), status_code=0,
+                error_kind=transport_error_kind(exc, response_started=response_started),
+            )
 
         if not completed or active_thinking or active_tools:
             return ProviderResponse(
                 ok=False, error="Anthropic stream ended before completing all content blocks",
+                error_kind="stream_interrupted",
                 status_code=resp.status_code, text="".join(text_parts) or None,
                 reasoning="".join(reasoning_parts) or None,
             )

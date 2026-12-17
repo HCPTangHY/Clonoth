@@ -25,7 +25,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from providers.base import BaseProvider, ProviderResponse, ToolCall, merge_extra_body
+from providers.base import BaseProvider, ProviderResponse, ToolCall, merge_extra_body, transport_error_kind
 # Reuse the base-URL normalizer from the sibling openai provider
 from providers.openai import _normalize_base_url
 
@@ -457,7 +457,7 @@ class OpenAIResponsesProvider(BaseProvider):
                 timeout=600,
             )
         except Exception as exc:
-            return ProviderResponse(ok=False, error=str(exc))
+            return ProviderResponse(ok=False, error=str(exc), error_kind=transport_error_kind(exc))
 
         if resp.status_code >= 400:
             err_code, err_msg = _response_error_details(resp)
@@ -479,7 +479,7 @@ class OpenAIResponsesProvider(BaseProvider):
                         timeout=600,
                     )
                 except Exception as exc:
-                    return ProviderResponse(ok=False, error=str(exc))
+                    return ProviderResponse(ok=False, error=str(exc), error_kind=transport_error_kind(exc))
                 if resp.status_code >= 400:
                     err_msg = _response_error_message(resp)
                     return ProviderResponse(ok=False, error=err_msg, status_code=resp.status_code)
@@ -537,6 +537,7 @@ class OpenAIResponsesProvider(BaseProvider):
             retry_without_encrypted = False
             # ------------------------------------------------------------
 
+            response_started = False
             try:
                 async with self._http.stream(
                     "POST",
@@ -545,6 +546,7 @@ class OpenAIResponsesProvider(BaseProvider):
                     json=payload,
                     timeout=600,
                 ) as stream:
+                    response_started = True
                     if stream.status_code >= 400:
                         body = await stream.aread()
                         fallback_err = body.decode("utf-8", errors="replace")[:500]
@@ -744,6 +746,7 @@ class OpenAIResponsesProvider(BaseProvider):
             except Exception as exc:
                 return ProviderResponse(
                     ok=False, error=str(exc) or type(exc).__name__,
+                    error_kind=transport_error_kind(exc, response_started=response_started),
                     text="".join(text_parts) or None, reasoning="".join(thinking_parts) or None,
                 )
 
@@ -752,7 +755,7 @@ class OpenAIResponsesProvider(BaseProvider):
 
             if not completed:
                 return ProviderResponse(
-                    ok=False, error="Responses stream ended before completion",
+                    ok=False, error="Responses stream ended before completion", error_kind="stream_interrupted",
                     text="".join(text_parts) or None, reasoning="".join(thinking_parts) or None,
                 )
             if not raw_output_items and finished_items:

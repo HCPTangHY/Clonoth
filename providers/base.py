@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import copy
+import errno
 import re
+import socket
+import ssl
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
+
+import httpx
 
 
 def _deep_merge_dict(target: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
@@ -78,6 +83,83 @@ class ProviderResponse:
     inline_data: list[dict] = field(default_factory=list)
     # [refactor 2026-04-18] 新增：provider 私有元数据，engine 只搬运不解读
     provider_meta: dict[str, Any] = field(default_factory=dict)
+    error_kind: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.ok or self.error_kind is not None:
+            return
+        if self.status_code in (401, 407):
+            self.error_kind = "authentication_error"
+        elif self.status_code == 403:
+            self.error_kind = "permission_denied"
+        elif self.status_code == 429:
+            self.error_kind = "rate_limit"
+        elif self.status_code in (400, 404, 405, 413, 415, 422):
+            self.error_kind = "invalid_request"
+
+
+def transport_error_kind(exc: Exception, *, response_started: bool = False) -> str | None:
+    """Only a failed connection setup is eligible for deferred network recovery."""
+    if isinstance(exc, httpx.ReadTimeout):
+        return "read_timeout"
+    if isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError)):
+        return "stream_interrupted"
+    if isinstance(exc, (httpx.InvalidURL, httpx.UnsupportedProtocol, httpx.LocalProtocolError)):
+        return "invalid_request"
+    if isinstance(exc, httpx.ProxyError):
+        return "proxy_error"
+    if isinstance(exc, ssl.SSLError):
+        return "certificate_error"
+    if not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, socket.gaierror)):
+        return None
+    # A stream callback can itself raise a connection error after the model
+    # accepted the request. Never treat that as failure to reach the model.
+    if response_started:
+        return "stream_interrupted"
+
+    # HTTPX wraps both DNS and TLS failures in ConnectError. AnyIO can group
+    # failures for multiple addresses. A permanent cause rules out recovery.
+    kind = "connect_timeout" if isinstance(exc, httpx.ConnectTimeout) else "connect_error"
+    pending = [exc]
+    seen: set[int] = set()
+    while pending:
+        cause = pending.pop()
+        if id(cause) in seen:
+            continue
+        seen.add(id(cause))
+        if isinstance(cause, ssl.SSLError):
+            return "certificate_error"
+        if isinstance(cause, socket.gaierror):
+            if cause.errno != socket.EAI_AGAIN:
+                return "dns_error"
+            kind = "network_unreachable"
+        elif isinstance(cause, (ValueError, PermissionError, httpx.InvalidURL, httpx.UnsupportedProtocol,
+                                httpx.LocalProtocolError)):
+            return "invalid_request"
+        elif isinstance(cause, httpx.ProxyError):
+            return "proxy_error"
+        elif isinstance(cause, OSError):
+            if cause.errno in (errno.EINVAL, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                return "invalid_request"
+            if cause.errno in (errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH):
+                kind = "network_unreachable"
+        if isinstance(cause, ExceptionGroup):
+            pending.extend(cause.exceptions)
+        parent = cause.__cause__ or cause.__context__
+        if parent is not None:
+            pending.append(parent)
+
+    # Some transports retain only the original diagnostic, without a cause.
+    message = str(exc).lower()
+    if any(marker in message for marker in ("certificate", "ssl", "tls")):
+        return "certificate_error"
+    if any(marker in message for marker in ("name or service not known", "nodename nor servname", "[errno 11001]")):
+        return "dns_error"
+    if "proxy authentication" in message:
+        return "proxy_error"
+    if "network is unreachable" in message or "no route to host" in message:
+        return "network_unreachable"
+    return kind
 
 
 class BaseProvider(ABC):
