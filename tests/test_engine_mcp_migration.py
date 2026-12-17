@@ -362,6 +362,10 @@ class ConfigValidationTests(unittest.TestCase):
             ({**base, "env": ["A=1"]}, "must be an object"),
             ({**base, "env": {"A": {"nested": 1}}}, "must be a scalar"),
             ({**base, "enabled": "yes"}, "must be a boolean"),
+            ({**base, "call_timeout_sec": False}, "call_timeout_sec"),
+            ({**base, "call_timeout_sec": -1}, "call_timeout_sec"),
+            ({**base, "call_timeout_sec": float("nan")}, "call_timeout_sec"),
+            ({**base, "call_timeout_sec": float("inf")}, "call_timeout_sec"),
             ({**base, "idle_ttl_sec": -1}, "positive number"),
             ({**base, "idle_ttl_sec": float("nan")}, "finite"),
             ({**base, "idle_ttl_sec": float("inf")}, "finite"),
@@ -823,6 +827,37 @@ class StdioRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result.get("cancelled"))
             self.assertTrue(await wait_until(lambda: server.live_processes == 0, timeout=3.0))
 
+    async def test_nested_transport_errors_and_client_deadline(self) -> None:
+        spec = mcp_runtime.upsert_client(self.root, {
+            "id": "remote", "transport": "streamable_http", "url": "https://example.com/mcp",
+            "call_timeout_sec": 0.05,
+        })
+        self.assertEqual(mcp_runtime.redact_client_spec(spec)["call_timeout_sec"], 0.05)
+        server = _Server()
+
+        @contextlib.asynccontextmanager
+        async def transport(url, **kwargs):
+            try:
+                yield object(), object(), None
+            except Exception as exc:
+                raise ExceptionGroup("transport", [ExceptionGroup("session", [exc])]) from None
+
+        with fake_sdk(server), mock.patch.object(mcp_runtime, "streamable_http_client", transport):
+            for error, reason in [(httpx.ReadTimeout(""), "timeout"),
+                                  (httpx.ConnectError("failed"), "connect_failed"),
+                                  (httpx.ReadError("closed"), "connection_lost")]:
+                server.call_exception = error
+                result = await mcp_runtime.call_tool(self.root, "remote", "echo", {})
+                self.assertEqual(result["data"]["reason"], reason)
+                self.assertIn(type(error).__name__, result["error"])
+            server.call_delay = 0.15
+            result = await mcp_runtime.call_tool(self.root, "remote", "echo", {})
+            self.assertEqual(result["data"]["reason"], "timeout")
+            self.assertIn("0.05s", result["error"])
+            result = await mcp_runtime.call_tool(self.root, "remote", "echo", {}, timeout=1)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(len(server.calls), 5)
+
     async def test_streamable_http_client_is_owned_by_the_session(self) -> None:
         write_config(
             self.root,
@@ -878,6 +913,11 @@ class StdioRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(created[0].closed, "the supplied http client must be closed")
             self.assertIs(transport.kwargs["http_client"], created[0])
             self.assertEqual(transport.kwargs["url"], "https://mcp.example.com/mcp")
+            self.assertEqual(created[0].kwargs["headers"], {"Authorization": "Bearer T"})
+            self.assertEqual(created[0].kwargs["timeout"], httpx.Timeout(30, read=300))
+            async with mcp_runtime.open_session(self.root, "remote", timeout=1200):
+                self.assertEqual(created[-1].kwargs["timeout"].read, 1200)
+            self.assertTrue(created[-1].closed)
 
 
 # ---------------------------------------------------------------------------

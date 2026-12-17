@@ -891,6 +891,7 @@ PLUGIN_META = {
                     "description": {"type": "string", "description": "[upsert] Client description."},
                     "enabled": {"type": "boolean", "description": "[upsert] Whether the client is enabled."},
                     "transport": {"type": "string", "enum": ["stdio", "sse", "streamable_http", "streamable-http", "http"], "description": "[upsert] Transport type."},
+                    "call_timeout_sec": {"type": "number", "exclusiveMinimum": 0, "description": "[upsert] Tool call timeout in seconds for this client (default 120)."},
                     "command": {"type": "string", "description": "[upsert stdio] Executable command."},
                     "args": {"type": "array", "items": {"type": "string"}, "description": "[upsert stdio] Command arguments."},
                     "env": {"type": "object", "description": "[upsert stdio] Environment variables."},

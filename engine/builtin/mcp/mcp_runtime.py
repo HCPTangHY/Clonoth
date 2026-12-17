@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+import httpx
 import yaml
 
 from clonoth_runtime import preserve_file_mode, resolve_env_ref
@@ -22,6 +23,8 @@ from clonoth_runtime import preserve_file_mode, resolve_env_ref
 logger = logging.getLogger(__name__)
 
 _MCP_IMPORT_ERROR: Exception | None = None
+_LEGACY_STREAMABLE_HTTP = False
+MCP_CALL_TIMEOUT = 120.0
 
 try:
     from mcp import ClientSession, StdioServerParameters
@@ -30,8 +33,9 @@ try:
 
     try:
         from mcp.client.streamable_http import streamable_http_client
-    except Exception:
+    except ImportError:
         from mcp.client.streamable_http import streamablehttp_client as streamable_http_client
+        _LEGACY_STREAMABLE_HTTP = True
 except Exception as e:  # pragma: no cover - depends on optional dependency at runtime
     _MCP_IMPORT_ERROR = e
     ClientSession = None  # type: ignore[assignment]
@@ -122,6 +126,15 @@ def _require_scalar_mapping(value: Any, field: str) -> dict[str, str]:
     return cleaned
 
 
+def _call_timeout(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < math.inf:
+        raise ValueError("call_timeout_sec must be a finite positive number of seconds")
+    try:
+        return float(value)
+    except OverflowError as exc:
+        raise ValueError("call_timeout_sec is too large") from exc
+
+
 def validate_client_spec(spec: dict[str, Any]) -> dict[str, Any]:
     """Validate one client spec and return the record to persist.
 
@@ -143,6 +156,8 @@ def validate_client_spec(spec: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("enabled must be a boolean")
 
     record: dict[str, Any] = {"transport": transport, "enabled": enabled}
+    if spec.get("call_timeout_sec") is not None:
+        record["call_timeout_sec"] = _call_timeout(spec["call_timeout_sec"])
     description = spec.get("description")
     if description is not None:
         if not isinstance(description, str):
@@ -284,6 +299,8 @@ def _normalize_public_spec(client_id: str, spec: dict[str, Any]) -> dict[str, An
         "transport": transport,
     }
 
+    if spec.get("call_timeout_sec") is not None:
+        out["call_timeout_sec"] = _call_timeout(spec["call_timeout_sec"])
     description = spec.get("description")
     if isinstance(description, str) and description.strip():
         out["description"] = description.strip()
@@ -367,6 +384,8 @@ def redact_client_spec(spec: dict[str, Any]) -> dict[str, Any]:
         "enabled": bool(spec.get("enabled", True)),
         "transport": transport,
     }
+    if "call_timeout_sec" in spec:
+        out["call_timeout_sec"] = spec["call_timeout_sec"]
     error = spec.get("transport_error")
     if error:
         out["transport_error"] = str(error)
@@ -604,13 +623,15 @@ def _normalize_tool_entry(tool: Any) -> dict[str, Any]:
 
 
 @asynccontextmanager
-async def open_session(workspace_root: Path, client_id: str):
+async def open_session(workspace_root: Path, client_id: str, *, timeout: float = MCP_CALL_TIMEOUT):
     _ensure_sdk()
     spec = get_client_spec(workspace_root, client_id)
     if not bool(spec.get("enabled", True)):
         raise RuntimeError(f"MCP client is disabled: {client_id}")
 
     transport = str(spec.get("transport") or "stdio")
+    # Match MCP's 300s stream idle timeout and allow longer tool deadlines.
+    read_timeout = max(300.0, timeout)
 
     async with AsyncExitStack() as stack:
         if transport == "stdio":
@@ -629,7 +650,11 @@ async def open_session(workspace_root: Path, client_id: str):
             if not url:
                 raise RuntimeError("sse client missing url")
             transport_obj = await stack.enter_async_context(
-                sse_client(url, headers={str(k): resolve_env_ref(v) for k, v in (spec.get("headers") or {}).items()})
+                sse_client(
+                    url,
+                    headers={str(k): resolve_env_ref(v) for k, v in (spec.get("headers") or {}).items()},
+                    sse_read_timeout=read_timeout,
+                )
             )
             if not isinstance(transport_obj, tuple) or len(transport_obj) < 2:
                 raise RuntimeError("invalid SSE transport object")
@@ -640,12 +665,13 @@ async def open_session(workspace_root: Path, client_id: str):
                 raise RuntimeError("streamable_http client missing url")
             _hdrs = {str(k): resolve_env_ref(v) for k, v in (spec.get("headers") or {}).items()}
             _sh_kw: dict[str, Any] = {}
-            if _hdrs:
-                import httpx as _httpx
-                # The SDK closes only clients it creates itself. Own the supplied
-                # client here, after transport/session cleanup, including errors.
+            if _LEGACY_STREAMABLE_HTTP:
+                _sh_kw.update(headers=_hdrs, sse_read_timeout=read_timeout)
+            elif _hdrs or read_timeout > 300.0:
+                # The SDK owns only clients it creates. Keep the same transport
+                # budgets for authenticated requests and close after the session.
                 _sh_kw["http_client"] = await stack.enter_async_context(
-                    _httpx.AsyncClient(headers=_hdrs)
+                    httpx.AsyncClient(headers=_hdrs, timeout=httpx.Timeout(30.0, read=read_timeout))
                 )
             transport_obj = await stack.enter_async_context(
                 streamable_http_client(url, **_sh_kw)
@@ -1253,9 +1279,6 @@ async def list_tools(workspace_root: Path, client_id: str) -> dict[str, Any]:
     return {"ok": True, "client_id": client_id, "tools": items}
 
 
-MCP_CALL_TIMEOUT = 120.0
-
-
 def _tool_failure(client_id: str, tool_name: str, reason: str, message: str) -> dict[str, Any]:
     """Build one explicit tool failure; the caller never retries it."""
     return {
@@ -1272,7 +1295,19 @@ def _tool_failure(client_id: str, tool_name: str, reason: str, message: str) -> 
     }
 
 
-async def call_tool(workspace_root: Path, client_id: str, tool_name: str, arguments: dict[str, Any] | None, *, timeout: float = MCP_CALL_TIMEOUT) -> dict[str, Any]:
+def _failure_cause(exc: Exception) -> Exception:
+    # AnyIO may nest the call error inside both session and transport groups.
+    if not isinstance(exc, ExceptionGroup):
+        return exc
+    causes = [_failure_cause(child) for child in exc.exceptions]
+    for kind in (httpx.TimeoutException, TimeoutError, httpx.TransportError, MCPConnectionError):
+        for cause in causes:
+            if isinstance(cause, kind):
+                return cause
+    return causes[0]
+
+
+async def call_tool(workspace_root: Path, client_id: str, tool_name: str, arguments: dict[str, Any] | None, *, timeout: float | None = None) -> dict[str, Any]:
     """Run one MCP tool call exactly once and report the outcome.
 
     Why: the previous implementation retried any exception, which re-executed
@@ -1282,28 +1317,37 @@ async def call_tool(workspace_root: Path, client_id: str, tool_name: str, argume
     tool error and from a timeout. Purpose: one call, one result.
     """
     try:
-        actor = await _get_stdio_actor(workspace_root, client_id)
-        if actor is not None:
+        spec = get_client_spec(workspace_root, client_id)
+        if timeout is None:
+            timeout = spec.get("call_timeout_sec", MCP_CALL_TIMEOUT)
+        if spec["transport"] == "stdio":
+            actor = await _get_stdio_actor(workspace_root, client_id)
+            if actor is None:
+                raise MCPConnectError("MCP transport changed before dispatch")
             res = await actor.request("call", tool_name, arguments or {}, timeout=timeout)
         else:
-            async with open_session(workspace_root, client_id) as session:
+            async with open_session(workspace_root, client_id, timeout=timeout) as session:
                 res = await asyncio.wait_for(
                     session.call_tool(tool_name, arguments=arguments or {}),
                     timeout=timeout,
                 )
-    except asyncio.TimeoutError:
-        return _tool_failure(
-            client_id, tool_name, "timeout",
-            f"MCP tool '{tool_name}' on client '{client_id}' timed out after {timeout}s; "
-            "the call was not retried",
-        )
-    except MCPConnectError as exc:
-        return _tool_failure(client_id, tool_name, "connect_failed", str(exc))
-    except MCPConnectionError as exc:
-        return _tool_failure(client_id, tool_name, "connection_lost", str(exc))
     except Exception as exc:
-        # A business/tool error: reported once, and the session stays usable.
-        return _tool_failure(client_id, tool_name, "tool_error", str(exc))
+        cause = _failure_cause(exc)
+        if isinstance(cause, MCPConnectionError):
+            return _tool_failure(client_id, tool_name, cause.reason, str(cause))
+        if isinstance(cause, httpx.TimeoutException):
+            reason, detail = "timeout", f"HTTP {type(cause).__name__}"
+        elif isinstance(cause, TimeoutError):
+            reason, detail = "timeout", f"timed out after {timeout}s"
+        elif isinstance(cause, httpx.TransportError):
+            reason = "connect_failed" if isinstance(cause, httpx.ConnectError) else "connection_lost"
+            detail = f"HTTP {type(cause).__name__}"
+        else:
+            return _tool_failure(client_id, tool_name, "tool_error", str(cause))
+        return _tool_failure(
+            client_id, tool_name, reason,
+            f"MCP tool '{tool_name}' on client '{client_id}': {detail}; the call was not retried",
+        )
 
     result, attachments = _to_plain_mcp_result(workspace_root, client_id, res)
     result_text_parts: list[str] = []
