@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import os
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import uvicorn
@@ -25,7 +26,7 @@ from .policy import PolicyEngine
 from .process_manager import ProcessManager
 from .scheduler import SchedulerThread
 from .state import SupervisorState
-from .types import TaskStatus
+from .types import ApprovalStatus, TaskStatus
 from .web_access import serve_frontend
 
 
@@ -108,6 +109,56 @@ def _preflight_check_nodes(workspace_root: Path, log_func) -> None:
             load_node(workspace_root, nid)
         except Exception as exc:
             log_func(f"[preflight] ERROR 节点配置无效 ({path.relative_to(workspace_root)}): {exc}")
+
+
+_REAP_INTERVAL = 60.0
+
+
+class _LeaseWatch:
+    """Confirm a missed lease only across uninterrupted supervisor sweeps."""
+
+    def __init__(self) -> None:
+        self.last_check: datetime | None = None
+        self.missing: dict[tuple, datetime] = {}
+
+    def sweep_locked(self, state: SupervisorState, now: datetime) -> None:
+        # A paused process cannot observe heartbeats. Discard earlier suspicions
+        # if even the monitor missed a sweep, including on a clock adjustment.
+        previous, self.missing = self.missing, {}
+        if self.last_check is None or not 0 <= (now - self.last_check).total_seconds() <= 1.5 * _REAP_INTERVAL:
+            previous = {}
+        self.last_check = now
+        approvals = {a.session_id for a in state.approvals.values() if a.status == ApprovalStatus.pending}
+        for task in list(state.tasks.values()):
+            if task.status != TaskStatus.running:
+                continue
+            if task.lease_expires_at and task.lease_expires_at < now:
+                reason = 'lease expired'
+            elif (task.updated_at + timedelta(minutes=5) < now
+                  and (not task.lease_expires_at or task.created_at + timedelta(minutes=30) < now)):
+                reason = 'heartbeat stale'
+            else:
+                continue
+            if task.session_id in approvals or state._route_session_id_for_task_locked(task) in approvals:
+                continue
+            cancelled = task.cancel_requested
+            if not cancelled:
+                key = (task.task_id, task.worker_id, task.execution_id, task.lease_expires_at)
+                since = previous.get(key, now)
+                if (now - since).total_seconds() < 2 * _REAP_INTERVAL:
+                    self.missing[key] = since
+                    continue
+            task.cancel_requested = True
+            task.status = TaskStatus.cancelled if cancelled else TaskStatus.failed
+            task.updated_at = now
+            task.lease_expires_at = None
+            task.result = (
+                {'action': 'cancelled', 'error': f'cancelled task reaped ({reason})'}
+                if cancelled else {'action': 'fail', 'error': f'zombie reaped by background ({reason})'}
+            )
+            state._event_task_snapshot('task_cancelled' if cancelled else 'task_completed', task)
+            state._route_completed_task_locked(task)
+            logging.getLogger(__name__).warning('Reaped task %s (%s)', task.task_id[:12], reason)
 
 
 def main() -> None:
@@ -290,71 +341,14 @@ def main() -> None:
         跳过 session 中存在 pending approval 的 task，因为
         等审批期间 agent 是合法阻塞状态，不应被当作僵尸回收。
         """
-        from datetime import datetime, timedelta, timezone
-        from .types import ApprovalStatus
-        _REAP_INTERVAL = 60.0
-        _GRACE = timedelta(seconds=60)
+        from ._helpers import _now
+        watch = _LeaseWatch()
         next_memory_sweep = 0.0
         while True:
             time.sleep(_REAP_INTERVAL)
             try:
-                now = datetime.now(timezone.utc)
                 with state._lock:
-                    # 预先收集有 pending approval 的 session 集合
-                    _sessions_with_pending_approval: set[str] = set()
-                    for a in state.approvals.values():
-                        if a.status == ApprovalStatus.pending:
-                            _sessions_with_pending_approval.add(a.session_id)
-
-                    _MAX_TASK_AGE = timedelta(minutes=30)  # [AutoC 2026-06-24] absolute cap
-                    for task in state.tasks.values():
-                        if task.status != TaskStatus.running:
-                            continue
-                        should_reap = False
-                        reason = ""
-                        if not task.lease_expires_at:
-                            # [AutoC 2026-05-31] 兜底：running 且无 lease 超过 5 分钟视为僵尸
-                            if task.updated_at + timedelta(minutes=5) < now:
-                                should_reap = True
-                                reason = "no lease, stale >5min"
-                        elif task.cancel_requested and task.lease_expires_at < now:
-                            should_reap = True
-                            reason = "cancel requested, lease expired"
-                        elif task.lease_expires_at + _GRACE < now:
-                            should_reap = True
-                            reason = "lease expired"
-                        # [AutoC 2026-06-24 / 2026-07-10 fix] absolute cap: 仅在 worker
-                        # heartbeat 已停止时才基于 created_at 硬上限回收。
-                        # Why: worker 活着会每 60s 续 lease 并刷新 updated_at，说明 task
-                        # 仍在正常工作。之前无条件 30 分钟回收会误杀合法长任务。
-                        # How: 同时检查 created_at 超龄 AND updated_at 超过 5 分钟未刷新
-                        # （即 heartbeat 已停止）。Purpose: 只回收真正的幽灵 task。
-                        if (not should_reap
-                                and task.created_at + _MAX_TASK_AGE < now
-                                and task.updated_at + timedelta(minutes=5) < now):
-                            should_reap = True
-                            reason = f"exceeded max age {_MAX_TASK_AGE} (heartbeat stale)"
-                        if not should_reap:
-                            continue
-                        # [Fork/Merge 2026-05-17] skip tasks with pending approval
-                        route_session_id = state._route_session_id_for_task_locked(task)
-                        if task.session_id in _sessions_with_pending_approval or route_session_id in _sessions_with_pending_approval:
-                            continue
-                        was_cancel_requested = bool(task.cancel_requested)
-                        task.cancel_requested = True
-                        task.status = TaskStatus.cancelled if was_cancel_requested else TaskStatus.failed
-                        task.updated_at = now
-                        task.lease_expires_at = None
-                        task.result = (
-                            {"action": "cancelled", "error": f"cancelled task reaped ({reason})"}
-                            if was_cancel_requested
-                            else {"action": "fail", "error": f"zombie reaped by background ({reason})"}
-                        )
-                        state._event_task_snapshot("task_cancelled" if was_cancel_requested else "task_completed", task)
-                        # [Fork/Merge 2026-05-17] background zombie reaping
-                        # follows the same terminal path as API reaping.
-                        state._route_completed_task_locked(task)
-                        _log(f"[zombie-reaper] reaped task {task.task_id[:12]} node={task.node_id} reason={reason}")
+                    watch.sweep_locked(state, _now())
                     # [AutoC 2026-05-30] Why: branch 和 fresh/fork child session
                     # 历史上只标记 reset，不物理删除，sessions.json 会持续膨胀。
                     # How: 复用后台 zombie reaper 的定时锁内循环，每分钟执行一次
