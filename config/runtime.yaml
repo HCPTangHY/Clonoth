@@ -44,6 +44,13 @@ engine:
     backoff_multiplier: 2.0    # 指数退避倍数
     # 可重试的 HTTP 状态码：429(限流) 500 502 503 504(服务端错误)
 
+  network_recovery:
+    enabled: true               # 所有模型均未能建立连接时，等待后重试当前步骤
+    max_wait_sec: 1800          # 累计退避等待秒数，0 表示无限期等待
+    initial_delay_sec: 5
+    max_delay_sec: 60
+    max_waiting_tasks: 16       # 每个 Engine 同时等待连接的任务上限
+
   approval_poll_interval_sec: 0.5
 
   http:

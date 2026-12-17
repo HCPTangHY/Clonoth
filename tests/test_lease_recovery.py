@@ -59,6 +59,26 @@ def test_repeated_pause_and_replaced_claim(expired):
     expired.state._route_completed_task_locked.assert_called_once_with(expired.task)
 
 
+def test_network_phase_is_scoped_to_claim_and_does_not_count_as_progress(expired):
+    task = expired.task
+    payload = {'task_id': 'work', 'execution_id': 'run', 'waiting': True}
+
+    def phase():
+        response = expired.client.post(expired.api + '/events', json={'type': 'llm_network_wait', 'payload': payload})
+        assert response.is_success
+        return expired.client.get(expired.api + '/running_tasks').json()['tasks'][0]['current_phase']
+
+    assert phase() == 'network_wait'
+    assert task.last_activity_at is None
+    runtime = expired.state.execution_runtime
+    assert 'network_wait' in runtime.execution_activity(['work'])['wait_reasons']
+    payload.update(execution_id='old', waiting=False)
+    assert phase() == 'network_wait'
+    payload['execution_id'] = 'run'
+    assert phase() == ''
+    assert task.status == TaskStatus.running
+
+
 def test_approval_then_cancellation(expired):
     expired.state.approvals['a'] = SimpleNamespace(status=ApprovalStatus.pending, session_id=expired.sid)
     for second in (0, 60, 120):

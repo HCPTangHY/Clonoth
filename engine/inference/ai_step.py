@@ -18,7 +18,10 @@ from .pseudo_tools import (
 )
 from .resume_builder import apply_resume_messages, collect_resume_attachments
 from .loop_state import _LoopState, _build_loop_state, _persist_ctx as _persist_ctx_base, _short
-from .llm_call import _call_llm_with_retry, _build_failure_action, _is_retryable_error, _RETRYABLE_STATUS_CODES, call_provider_once
+from .llm_call import (
+    _call_llm_with_retry, _build_failure_action, _has_injectable_preempt,
+    _is_retryable_error, _RETRYABLE_STATUS_CODES, call_provider_once,
+)
 from .pseudo_handlers import _handle_pseudo_tool
 # [AutoC 2026-08-19] 执行策略（async_mode 分流、execute_command 自适应升级）已迁入
 # engine/builtin/async_scheduler.py；循环仅保留默认同步执行入口与 execute_tool 触发。
@@ -49,7 +52,7 @@ from ..tool_step import (
     result_to_raw,
     truncate_tool_result,
 )
-from clonoth_runtime import get_bool, get_int, load_runtime_config
+from clonoth_runtime import get_bool, get_float, get_int, load_runtime_config
 from toolbox.context import ToolContext
 from providers.tool_format import ParsedToolCall, create_tool_formatter
 from .message_model import MessageMeta, set_message_meta
@@ -58,7 +61,9 @@ from providers.base import BaseProvider, ToolCall, ProviderResponse
 # 原因：before_tool_call 的业务检查要从 ai_step.py 的硬编码分支迁出。
 # 做法：ai_step 只负责构造 HookContext 并触发 registry；具体规则由 handler 实现。
 # 目的：后续内核逻辑可以插件化注册，同时保持当前推理循环行为不变。
+from ..context import renew_task_lease
 from ..hooks import HookContext, hook_registry
+from ..hooks.types import HookResult
 from ..builtin.loader import auto_discover_and_register
 from ..hooks.loader import load_external_plugins
 
@@ -1353,6 +1358,81 @@ async def _refresh_remote_tools(ls: _LoopState, base_tools: list[dict], base_pro
     ls.remote_scope = {name: current[name] for name in visible}
 
 
+_CONNECTION_FAILURES = {'connect_error', 'connect_timeout', 'network_unreachable'}
+
+
+async def _request_model_step(ls: _LoopState, step: int) -> tuple[HookContext, HookResult] | TaskAction | None:
+    """Keep one inference step alive while all attempted endpoints are unreachable."""
+    async def call_provider(candidate, *, messages=None):
+        return await call_provider_once(ls, step, candidate, messages=messages)
+
+    rctx = ls.rctx
+    response = await _call_llm_with_retry(ls, step)
+    waiting = False
+    waited = 0.0
+    try:
+        while response is not None and not isinstance(response, TaskAction):
+            ctx = HookContext(
+                messages=ls.messages, tools=ls.openai_tools, node=ls.node, provider=ls.provider,
+                rctx=rctx, step=step, response=response,
+                extra={'loop_state': ls, 'call_provider': call_provider, 'network_retry': waiting},
+            )
+            hooks = await hook_registry.afire('after_llm_call', ctx)
+            if hooks.action is not None:
+                return hooks.action
+            if hooks.skip_step:
+                return None
+            # Fallback may replace the response, or append a different failure to
+            # the primary error. Only connection setup failures permit a replay.
+            resp = ctx.response
+            if (resp.ok or getattr(resp, 'error_kind', None) not in _CONNECTION_FAILURES
+                    or any(k not in _CONNECTION_FAILURES for k in ctx.extra.get('fallback_error_kinds', ()))):
+                return ctx, hooks
+            if not waiting:
+                cfg = ls.runtime_cfg
+                slot = getattr(rctx, 'execution_slot', None)
+                if (slot is None or not ls.retry_max or not rctx.execution_id
+                        or not get_bool(cfg, 'engine.network_recovery.enabled', True)):
+                    return ctx, hooks
+                limit = get_int(cfg, 'engine.network_recovery.max_wait_sec', 1800, min_value=0)
+                maximum = get_float(cfg, 'engine.network_recovery.max_delay_sec', 60, min_value=1, max_value=600)
+                delay = get_float(cfg, 'engine.network_recovery.initial_delay_sec', 5, min_value=0.1, max_value=maximum)
+                waiting = True
+                await rctx.emit_event('llm_network_wait', {'node_id': ls.node.id, 'step': step, 'waiting': True})
+            while True:
+                if limit and waited >= limit:
+                    resp.error = f'等待模型连接超时（{limit} 秒）。{resp.error or ""}'
+                    return ctx, hooks
+                pause = min(delay, limit - waited) if limit else delay
+                if not await slot.park(pause):
+                    resp.error = f'等待模型连接的任务已达上限。{resp.error or ""}'
+                    return ctx, hooks
+                waited += pause
+                delay = min(maximum, delay * 2)
+                # Lost RPCs do not prove ownership. Never replay on a stale claim.
+                accepted = await renew_task_lease(rctx.http, rctx.supervisor_url, rctx.task_id,
+                                                  rctx.worker_id, rctx.execution_id)
+                if accepted is False:
+                    return TaskAction(action=ACTION_CANCELLED, node_id=ls.node.id)
+                if accepted is True:
+                    break
+            if await rctx.check_cancelled():
+                return TaskAction(action=ACTION_CANCELLED, node_id=ls.node.id)
+            preempt = ls.preempt_inject_info or await rctx.check_preempted()
+            if _has_injectable_preempt(preempt):
+                ls.preempt_inject_info = preempt
+                return None  # The normal before_step hook owns input admission.
+            if ls.preempt_after_step or preempt.get('preempted'):
+                return TaskAction(action=ACTION_PREEMPTED, node_id=ls.node.id, context_ref=_persist_ctx(ls, step))
+            # Exactly one attempt per endpoint. Do not re-run tools, consume an
+            # inference step, or restart the short 2/4/8-second retry sequence.
+            response = await call_provider(ls.provider)
+        return response
+    finally:
+        if waiting:
+            await rctx.emit_event('llm_network_wait', {'node_id': ls.node.id, 'step': step, 'waiting': False})
+
+
 async def run_ai_node(
     *,
     rctx: "RunContext",
@@ -1661,7 +1741,7 @@ async def run_ai_node(
             continue
 
         _persist_dynamic_messages(ls)
-        result = await _call_llm_with_retry(ls, step)
+        result = await _request_model_step(ls, step)
         if isinstance(result, TaskAction):
             return result
         # ---------------------------------------------------------------
@@ -1673,41 +1753,9 @@ async def run_ai_node(
         # ---------------------------------------------------------------
         if result is None:
             continue
-        resp = result
-
-        # P0 Task 内核化：记录实际完成的步数
+        _usage_ctx, _usage_result = result
+        resp = _usage_ctx.response
         ls.rctx.completed_steps = step + 1
-
-        # Phase 3 Hook System：LLM 调用后的 usage 统计交给 UsageTracker。
-        # 原因：token 累加是 after_llm_call 的典型横切逻辑。做法：传入响应和
-        # loop state，由 handler 更新 rctx.total_usage。目的：保持 TaskRecord
-        # 用量统计不变，同时从 ai_step.py 中抽出 bookkeeping。
-        # The hook can request one alternate call without knowing LoopState or
-        # duplicating formatting, request IDs, cancellation and preempt handling.
-        async def _call_provider(candidate, *, messages=None):
-            return await call_provider_once(ls, step, candidate, messages=messages)
-
-        _usage_ctx = HookContext(
-            messages=ls.messages,
-            tools=ls.openai_tools,
-            node=ls.node,
-            provider=ls.provider,
-            rctx=ls.rctx,
-            step=step,
-            response=resp,
-            extra={"loop_state": ls, "call_provider": _call_provider},
-        )
-        _usage_result = await hook_registry.afire("after_llm_call", _usage_ctx)
-        if _usage_result.action is not None:
-            return _usage_result.action
-        if _usage_result.skip_step:
-            continue
-        # [2026-05-24] Allow after_llm_call hooks (e.g. fallback_provider) to
-        # replace the response. Without this, a hook that sets ctx.response to
-        # a successful fallback result would be ignored because the local `resp`
-        # variable still points to the original failed response.
-        if _usage_ctx.response is not resp:
-            resp = _usage_ctx.response
 
         if not resp.ok:
             return _build_failure_action(ls, resp, step, getattr(ls, "_last_retry_count", 0))

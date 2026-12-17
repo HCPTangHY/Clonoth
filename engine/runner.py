@@ -32,7 +32,8 @@ from toolbox.registry import ToolRegistry
 
 from .inference import run_ai_node
 from .attachments import build_multimodal_content
-from .context import RunContext
+from .context import RunContext, renew_task_lease
+from .worker_capacity import ExecutionSlot
 from .restart_recovery import current_context, cancelled_task_result, runtime_state, restore_runtime_state
 from .model import _current_sticky_sid_var, resolve_provider, wrap_http_with_sticky_session
 from .context_store import load_context_snapshot
@@ -675,6 +676,9 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
     drain_timeout, shutdown_scale = _shutdown_budgets(runtime_cfg)
     poll_sec = get_float(runtime_cfg, "engine.poll_interval_sec", 1.0, min_value=0.1, max_value=60.0)
     max_workers = get_int(runtime_cfg, "engine.max_workers", 4, min_value=1, max_value=32)
+    max_waiting = get_int(runtime_cfg, 'engine.network_recovery.max_waiting_tasks', 16, min_value=1, max_value=256)
+    running_slots = asyncio.BoundedSemaphore(max_workers)
+    waiting_slots = asyncio.BoundedSemaphore(max_waiting)
 
     # Resolve admin token: env var > shared file (re-checked after /v1/health is up)
     _env_admin_token = os.environ.get("CLONOTH_ADMIN_TOKEN", "").strip()
@@ -976,7 +980,8 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
                 return False
 
             # 3) Poll for new task (only if below capacity, short timeout)
-            if len(_active) < max_workers:
+            # Keep parked claims visible to cancellation, shutdown and heartbeats.
+            if not running_slots.locked() and len(_active) < max_workers + max_waiting:
                 nr = await http.get(
                     f"{supervisor_url}/v1/tasks/next",
                     params={"worker_id": wid},
@@ -1001,6 +1006,7 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
                                 http, llm_http, supervisor_url, workspace_root, registry, item, wid,
                                 is_manual_cancel=lambda k: k in _manual_cancelled_tasks,
                                 shutdown_scale=shutdown_scale,
+                                slot=ExecutionSlot(running_slots, waiting_slots),
                             )
                         )
                         _active.add(_t)
@@ -1080,21 +1086,16 @@ async def _heartbeat(
     interval: float = 60.0,
     lease_sec: float = 120.0,
     execution_id: str = "",
+    on_rejected: Any = None,
 ) -> None:
-    """Periodically renew task lease to prevent zombie reaping."""
-    try:
-        while True:
-            await asyncio.sleep(interval)
-            try:
-                await http.post(
-                    f"{sup_url}/v1/tasks/{task_id}/renew_lease",
-                    json={"worker_id": worker_id, "lease_sec": lease_sec,
-                          **({"execution_id": execution_id} if execution_id else {})},
-                )
-            except Exception:
-                pass
-    except asyncio.CancelledError:
-        pass
+    """Stop the owning execution only on an explicit rejection, never on a lost reply."""
+    while True:
+        await asyncio.sleep(interval)
+        accepted = await renew_task_lease(http, sup_url, task_id, worker_id, execution_id, lease_sec)
+        if accepted is False:
+            if on_rejected is not None:
+                on_rejected(task_id)
+            return
 
 
 async def _handle_task(
@@ -1108,6 +1109,7 @@ async def _handle_task(
     *,
     is_manual_cancel: Any = None,
     shutdown_scale: float = 1.0,
+    slot: ExecutionSlot | None = None,
 ) -> None:
     task_id = str(item.get("task_id") or "").strip()
     execution_id = str(item.get("execution_id") or "")
@@ -1115,11 +1117,24 @@ async def _handle_task(
     session_id = str(item.get("session_id") or "").strip()
     _hb: asyncio.Task | None = None
     report_scale = 1.0
+    owner = asyncio.current_task()
+    rejected = False
+
+    def reject_lease(_task_id: str) -> None:
+        # Only stop this claim. A later claim can reuse the same task_id.
+        nonlocal rejected
+        rejected = True
+        if owner is not None:
+            owner.cancel()
+
     sticky_token = _current_sticky_sid_var.set("")
     restart_token = current_context.set(None)
     try:
         session_generation = int(item.get("session_generation") or 0)
-        _hb = asyncio.create_task(_heartbeat(http, sup_url, task_id, worker_id, execution_id=execution_id))
+        _hb = asyncio.create_task(_heartbeat(http, sup_url, task_id, worker_id,
+                                             execution_id=execution_id, on_rejected=reject_lease))
+        if slot is not None:
+            await slot.acquire()
         cfg_raw = await fetch_llm_secret(http, sup_url)
         api_key, base_url, default_model = normalize_llm_secret(cfg_raw)
         if kind == "tool" and (item.get("input") or {}).get("_restart_cancelled_tool"):
@@ -1131,7 +1146,7 @@ async def _handle_task(
                 registry=registry, task=item, worker_id=worker_id,
                 session_id=session_id, session_generation=session_generation,
                 api_key=api_key, base_url=base_url,
-                default_model=default_model,
+                default_model=default_model, slot=slot,
             )
         elif kind == "tool":
             result = await _run_tool_task(
@@ -1143,7 +1158,7 @@ async def _handle_task(
         else:
             result = {"action": "fail", "node_id": "", "error": f"未知 task kind: {kind}"}
     except asyncio.CancelledError:
-        if callable(is_manual_cancel) and is_manual_cancel(task_id):
+        if rejected or (callable(is_manual_cancel) and is_manual_cancel(task_id)):
             print(f"[engine] task {task_id} cancelled (manual cancel)", flush=True)
             rctx_cur = current_context.get()
             node_or_tool = str(item.get("node_id") or item.get("tool_name") or "")
@@ -1175,6 +1190,8 @@ async def _handle_task(
         _tb.print_exc()
         result = {"action": "fail", "node_id": str(item.get("node_id") or ""), "error": f"引擎内部错误: {exc}"}
     finally:
+        if slot is not None:
+            slot.release()
         if _hb is not None:
             _hb.cancel()
         _current_sticky_sid_var.reset(sticky_token)
@@ -1289,6 +1306,7 @@ async def _run_node_task(
     api_key: str,
     base_url: str,
     default_model: str,
+    slot: ExecutionSlot | None = None,
 ) -> dict[str, Any]:
     task_id = str(task.get("task_id") or "").strip()
     node_id = str(task.get("node_id") or "").strip()
@@ -1337,7 +1355,7 @@ async def _run_node_task(
         execution_id=str(task.get("execution_id") or ""),
         parent_session_id=parent_session_id,
         source_inbound_seq=int(source_inbound_seq) if source_inbound_seq is not None else None,
-        task_context=_build_task_context(input_data),
+        task_context=_build_task_context(input_data), execution_slot=slot,
     )
     current_context.set(rctx)
     rctx._resume_execution_id = str(task.get("completed_execution_id") or "")

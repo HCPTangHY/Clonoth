@@ -681,7 +681,7 @@ class ExecutionRuntime:
     def record_activity(self, event):
         """Accept production activity for the exact live claim, never lease/usage heartbeats."""
         kind = event.get("type")
-        if kind not in {"stream_delta", "stream_end", "tool_call_delta", "tool_call_start", "tool_call_end",
+        if kind not in {"llm_network_wait", "stream_delta", "stream_end", "tool_call_delta", "tool_call_start", "tool_call_end",
                         "assistant_text", "intermediate_reply", "stream_text_final"}:
             return False
         with self.transaction():
@@ -692,6 +692,14 @@ class ExecutionRuntime:
                     or self.state._route_session_id_for_task_locked(task)
                     != self.state._route_session_id_for_session_locked(str(event.get("session_id") or ""))):
                 return False
+            if kind == 'llm_network_wait':
+                # Waiting is a live phase, not evidence of progress. A late
+                # recovery event must not clear a newer stream or tool phase.
+                if payload.get('waiting') is True:
+                    task.current_phase, task.current_detail = 'network_wait', '等待模型服务连接恢复'
+                elif payload.get('waiting') is False and task.current_phase == 'network_wait':
+                    task.current_phase, task.current_detail = '', ''
+                return True
             from datetime import datetime, timezone
             now = time.time()
             task.last_activity_at = datetime.fromtimestamp(now, timezone.utc)
@@ -781,6 +789,7 @@ class ExecutionRuntime:
             busy_async = any(w.get("task_id") in selected and w.get("status") == "running"
                              for w in self.state._async_tools.values())
             reasons = [name for name, value in (("tool", busy_tool), ("child", busy_child),
+                       ("network_wait", any(t.current_phase == 'network_wait' for t in live)),
                        ("approval", approval), ("async_work", busy_async),
                        ("pending", target is not None and target.status == TaskStatus.pending),
                        ("preempt", target is not None and target.preempt_requested)) if value]

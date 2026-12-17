@@ -203,6 +203,8 @@ class FallbackProviderHandler:
         if resp is None or getattr(resp, "ok", True):
             return None  # success or no response, don't intervene
 
+        if getattr(resp, 'error_kind', None) == 'stream_interrupted':
+            return None  # A partial response must not be replayed on another endpoint.
         status_code = getattr(resp, "status_code", None)
         original_error = getattr(resp, "error", None) or ""
         if not _is_retryable(status_code, original_error):
@@ -247,6 +249,10 @@ class FallbackProviderHandler:
         # fallbacks fail, the user sees what was attempted and why each failed,
         # instead of only seeing the original provider's error message.
         fallback_errors: list[str] = []
+        # The primary response survives an exhausted chain. Keep the causes of
+        # the other attempts too, without parsing the user-facing summary.
+        error_kinds: list[str | None] = []
+        ctx.extra["fallback_error_kinds"] = error_kinds
 
         # Try each fallback in chain order
         for i, fb_raw in enumerate(fallbacks_raw):
@@ -354,6 +360,7 @@ class FallbackProviderHandler:
                         "attempts": attempts,
                     }]})
                 else:
+                    error_kinds.append(getattr(new_resp, 'error_kind', None))
                     _fb_err = getattr(new_resp, 'error', 'unknown')
                     _fb_st = getattr(new_resp, 'status_code', '?')
                     logger.warning(
@@ -368,6 +375,7 @@ class FallbackProviderHandler:
                     )
 
             except Exception as exc:
+                error_kinds.append(None)
                 await rctx.emit_event("llm_fallback", {
                     "node_id": ctx.node.id, "task_id": rctx.task_id, "requested": requested,
                     "original_status": status_code, "attempt": {

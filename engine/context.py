@@ -24,6 +24,26 @@ import httpx
 
 from engine.signals import Signal, get_bus
 from .registry_core import DisposalLedger
+from .worker_capacity import ExecutionSlot
+
+
+async def renew_task_lease(http: httpx.AsyncClient, supervisor_url: str, task_id: str,
+                           worker_id: str, execution_id: str, lease_sec: float = 120.0) -> bool | None:
+    """False means the claim was rejected. An unreachable supervisor is inconclusive."""
+    try:
+        response = await http.post(
+            f"{supervisor_url}/v1/tasks/{task_id}/renew_lease",
+            json={"worker_id": worker_id, "lease_sec": lease_sec,
+                  **({"execution_id": execution_id} if execution_id else {})},
+            timeout=5.0,
+        )
+        if response.status_code == 200:
+            body = response.json()
+            if isinstance(body, dict) and isinstance(body.get('ok'), bool):
+                return body['ok']
+    except (httpx.HTTPError, ValueError):
+        pass
+    return None
 
 
 @dataclass
@@ -62,6 +82,7 @@ class RunContext:
     # Presentation metadata is separate from model-visible messages.
     response_info: dict[str, Any] = field(default_factory=dict)
     step_notices: list[dict[str, Any]] = field(default_factory=list)
+    execution_slot: ExecutionSlot | None = None
 
     def __post_init__(self) -> None:
         if not self.sticky_session_id:

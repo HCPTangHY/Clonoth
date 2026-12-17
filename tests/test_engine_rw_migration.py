@@ -187,7 +187,8 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 handled = []
                 metrics = SimpleNamespace(claimed=0, reaped=0, sample=Mock(), close=Mock())
 
-                async def handle(*args):
+                async def handle(*args, slot, is_manual_cancel, shutdown_scale):
+                    self.assertIsInstance(slot, runner.ExecutionSlot)
                     handled.append(asyncio.current_task())
                     if not completes:
                         await asyncio.Event().wait()
@@ -223,7 +224,8 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         contextlib.redirect_stdout(io.StringIO()):
                     await runner.worker_loop(supervisor_url='https://supervisor.invalid', workspace_root=root)
                 self.assertEqual(metrics.claimed, 1)
-                self.assertEqual(metrics.reaped, 1 if completes else 0)
+                # Shutdown drains cancelled tasks through the same reaper as successful tasks.
+                self.assertEqual(metrics.reaped, 1)
                 metrics.close.assert_called_once_with()
                 self.assertEqual(len(handled), 1)
                 self.assertTrue(handled[0].done())

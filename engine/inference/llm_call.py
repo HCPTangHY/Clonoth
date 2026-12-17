@@ -97,9 +97,13 @@ def _has_stream_server_error(error: str | None) -> bool:
 
 def _is_retryable_error(resp) -> bool:
     """判定 ProviderResponse 是否属于可重试的临时性错误。"""
-    if resp.ok:
+    if resp.ok or getattr(resp, 'error_kind', None) in {
+        'certificate_error', 'dns_error', 'proxy_error', 'stream_interrupted',
+    }:
         return False
     status_code = resp.status_code
+    if getattr(resp, 'error_kind', None) == 'invalid_request' and not status_code:
+        return False
     if status_code is not None:
         if status_code <= 0:
             return True

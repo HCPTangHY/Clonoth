@@ -926,6 +926,7 @@ class TaskStoreMixin:
 
                 task.status = TaskStatus.running
                 task.execution_id = str(uuid.uuid4())
+                task.current_phase = task.current_detail = ''
                 task.completion_state = ""
                 task.worker_id = wid
                 task.updated_at = now

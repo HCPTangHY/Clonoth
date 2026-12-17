@@ -95,7 +95,9 @@ class ErrorSnapshotHandler:
 
     async def handle(self, ctx: Any) -> Any | None:
         resp = ctx.response
-        if resp is None or getattr(resp, "ok", True):
+        # The initial failure already captured this step's prompt. Avoid
+        # repeating a full snapshot for every connection recovery attempt.
+        if resp is None or getattr(resp, "ok", True) or getattr(ctx, "extra", {}).get("network_retry"):
             return None
 
         # Build snapshot
