@@ -13,7 +13,7 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
   const server = 'https://phone.example';
   const credentials = new Map();
   const calls = [], sockets = [], errors = [];
-  let currentSocket;
+  let currentSocket, historyRequests = 0;
   const ticket = 'a'.repeat(43);
   page.on('pageerror', e => errors.push(e.message));
   await page.exposeFunction('nativeCall', request => {
@@ -63,11 +63,11 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
     if (url.origin === origin) return route.fulfill({ path: path.join(__dirname, '../dist-standalone', url.pathname === '/' ? 'index.html' : url.pathname) });
     assert.equal(url.origin, server);
     const name = url.pathname.slice(4);
+    if (name === 'sessions/s/history') historyRequests++;
     const auth = route.request().headers().authorization;
     if (name === 'health' && !credentials.size) assert.equal(auth, undefined);
     if (name === 'sessions/s/file') return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin },
       contentType: 'image/png', path: path.join(__dirname, '../dist-standalone/favicon-192.png') });
-    if (name.endsWith('/download-ticket')) assert.equal(auth, 'Bearer test-mobile');
     if (name === 'admin/remote-workers') {
       assert.equal(auth, 'Bearer test-mobile');
       const action = route.request().postDataJSON();
@@ -76,6 +76,7 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
       return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin },
         json: { ok: true, token: action.action === 'rotate' ? 'test-only-join' : undefined } });
     }
+    if (name.endsWith('/download-ticket')) assert.equal(auth, 'Bearer test-mobile');
     return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin }, json: fixtures[name] || [] });
   });
   await page.goto(origin);
@@ -119,7 +120,18 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
   assert.equal(download.token, undefined);
   await page.reload();
   await page.getByText('Android test', { exact: true }).waitFor();
-  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  assert.equal(sockets.length, 2);
+  const beforeResume = historyRequests;
+  await page.evaluate(() => {
+    for (let i = 0; i < 3; ++i) {
+      Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('focus'));
+      window.dispatchEvent(new Event('online'));
+    }
+  });
   await page.waitForFunction(() => !!document.querySelector('[data-message-id]'));
   async function openSettings() {
     await page.getByTitle('收起侧栏').click();
@@ -154,7 +166,19 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
   assert.equal(calls.filter(c => c.action === 'workerSettings').length, 2);
   await page.getByRole('switch', { name: '系统通知' }).click();
   await page.getByRole('switch', { name: '系统通知', checked: true }).waitFor();
-  assert.equal(sockets.length, 3);
+  assert.equal(sockets.length, 2, 'brief switches preserve the existing socket');
+  assert.equal(historyRequests, beforeResume, 'healthy resumes do not reload history');
+  const recovered = page.waitForResponse(r => new URL(r.url()).pathname === '/v1/sessions/s/history');
+  await page.evaluate(() => {
+    const now = Date.now() + 66000;
+    Date.now = () => now;
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+    window.dispatchEvent(new Event('focus'));
+  });
+  await recovered;
+  assert.equal(sockets.length, 3, 'a stale connection is replaced once');
+  assert.equal(historyRequests, beforeResume + 1);
   await page.evaluate(() => Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true }));
   currentSocket.send(JSON.stringify({ type: 'session_notification', event_id: 'note', session_id: 's', ts: now,
     payload: { cause: 'approval', pending_approvals: 1 } }));

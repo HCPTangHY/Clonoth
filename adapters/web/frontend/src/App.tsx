@@ -116,7 +116,12 @@ const MainApp = () => {
     let failures = 0;
     let active = true;
     let checking = false;
-    let lastRecovery = -Infinity;
+    const recoverSocket = () => {
+      if (document.hidden || !useSettingsStore.getState().isAuthenticated || !needsSocketRecovery()) return;
+      disconnectGlobalWS();
+      useChatStore.setState({ connectionStatus: 'reconnecting' });
+      startEventPump(useChatStore.setState, useChatStore.getState);
+    };
     const check = async () => {
       if (checking) return;
       checking = true;
@@ -130,21 +135,20 @@ const MainApp = () => {
         checking = false;
       }
     };
-    const resume = (event: Event) => {
+    const resume = () => {
       if (document.hidden || !useSettingsStore.getState().isAuthenticated) return;
       void check();
-      // Android may resume with an apparently live socket. Coalesce the online
-      // and visibility events for that wake-up, even if the new socket is open.
-      const now = performance.now();
-      const wokeUp = android && event.type !== 'focus' && now - lastRecovery > 1000;
-      if (!wokeUp && !needsSocketRecovery()) return;
-      lastRecovery = now;
-      disconnectGlobalWS();
-      useChatStore.setState({ connectionStatus: 'reconnecting' });
-      startEventPump(useChatStore.setState, useChatStore.getState);
+      // Android also resumes after a dialog or a brief app switch. Only a
+      // missing, closed or stale stream needs history reconciliation.
+      recoverSocket();
     };
     void check();
-    const iv = setInterval(check, 10000);
+    const iv = setInterval(() => {
+      if (android && document.hidden) return;
+      void check();
+      // A suspended WebView can report OPEN even after the network changed.
+      if (android && useChatStore.getState().connectionStatus === 'open') recoverSocket();
+    }, 10000);
     document.addEventListener('visibilitychange', resume);
     window.addEventListener('online', resume);
     window.addEventListener('focus', resume);
