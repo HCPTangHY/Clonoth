@@ -42,7 +42,7 @@ export function ServerDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
-export function ServerPicker() {
+export function ServerPicker({ inSettings = false }: { inSettings?: boolean }) {
   const [open, setOpen] = useState(false);
   const [error, setError] = useState('');
   const workerSettings = android && <Button onClick={() => androidSend('workerSettings', '')}>本机 Worker 设置</Button>;
@@ -53,10 +53,10 @@ export function ServerPicker() {
     else setOpen(true);
   }
   return (
-    <div className="my-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-      <span className="min-w-0 flex-1 break-all font-mono text-[var(--duties-secondary)]">{desktopHost ? remoteOrigin || '本地服务' : serverOrigin}</span>
+    <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 text-xs">
+      <span className="w-full min-w-0 break-all font-mono leading-relaxed text-[var(--duties-secondary)] sm:flex-1">{desktopHost ? remoteOrigin || '本地服务' : serverOrigin}</span>
       <Button onClick={manage}>管理服务器</Button>
-      {workerSettings}
+      {!inSettings && workerSettings}
       {open && <ServerDialog onClose={() => setOpen(false)} />}
       {error && <span role="alert" className="w-full text-red-500">{error}</span>}
     </div>

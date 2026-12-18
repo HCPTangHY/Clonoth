@@ -5,7 +5,7 @@
 import { useEffect, useState } from 'react';
 
 import { checkAdminAuth, getModelConfig, getNodes } from '../../../api/supervisorClient';
-import { android } from '../../../api/android';
+import { android, androidCall, androidSend } from '../../../api/android';
 import { remoteOrigin, serverOrigin, standalone } from '../../../api/connection';
 import { InstanceAccessCard } from './InstanceAccessCard';
 import { RemoteWorkersCard } from './RemoteWorkersCard';
@@ -14,6 +14,29 @@ import { useChatStore } from '../../../store/chatStore';
 import { desktopEnabled, nativeNotices, setNotificationsEnabled } from '../../../store/notifications';
 import { useSettingsStore } from '../../../store/settingsStore';
 import { Button } from '../../common';
+
+function PhoneWorkerSettings() {
+  const [status, setStatus] = useState('正在读取…');
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: number;
+    async function read() {
+      try { setStatus(await androidCall('workerStatus', '', {}, controller.signal)); }
+      catch { if (!controller.signal.aborted) setStatus('无法读取状态'); }
+      if (!controller.signal.aborted) timer = window.setTimeout(read, 4000);
+    }
+    void read();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, []);
+  return <section aria-label="本机 Worker" className="mb-4 space-y-2 border border-[var(--duties-border)] p-4 text-sm">
+    <h3 className="font-mono text-xs tracking-widest text-[var(--duties-tertiary)]">本机 Worker</h3>
+    <p className="leading-relaxed text-[var(--duties-secondary)]">将这部手机作为远程设备接入 Clonoth。</p>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <span role="status">{status}</span>
+      <Button onClick={() => androidSend('workerSettings', '')}>配置 Worker</Button>
+    </div>
+  </section>;
+}
 
 function NotificationSettings() {
   const [enabled, setEnabled] = useState(desktopEnabled);
@@ -156,11 +179,12 @@ export const GeneralSettingsPage = () => {
           <span className={`inline-block h-2 w-2 rounded-full ${isConnected ? 'bg-green-500' : 'bg-red-500'}`} />
           <span>{isConnected ? '调度器已连接' : '已断开'}</span>
         </div>
-        <ServerPicker />
+        <ServerPicker inSettings />
       </div>
 
       {!standalone && !remoteOrigin && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname) && <InstanceAccessCard />}
       {isAuthenticated && <RemoteWorkersCard />}
+      {android && <PhoneWorkerSettings />}
       <NotificationSettings />
       <div className="border border-[var(--duties-border)] p-4">
         <p className="mb-3 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-[var(--duties-tertiary)]">管理员令牌</p>

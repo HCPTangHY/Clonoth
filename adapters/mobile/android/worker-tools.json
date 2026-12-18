@@ -1,7 +1,7 @@
 [
   {
     "name": "files",
-    "description": "List a directory (empty path for root; offset/limit for pages), create one, or copy/move a file to 'to' without overwriting. Requires a time-limited session grant and an unlocked foreground phone.",
+    "description": "List a directory (empty path for root, offset/limit for pages; newest_files=true sorts regular files by modification time descending and excludes directories), create one, or copy/move a file to 'to' without overwriting. File sharing must be enabled when connecting the phone. Works in the background and while locked.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -24,6 +24,10 @@
           "maxLength": 1024,
           "description": "Path relative to shared storage on the phone, e.g. Pictures/Clonoth."
         },
+        "newest_files": {
+          "type": "boolean",
+          "description": "For list only. Set true with limit=1 for the most recently modified file in this directory, without recursion."
+        },
         "offset": {
           "type": "integer",
           "minimum": 0
@@ -45,7 +49,7 @@
   },
   {
     "name": "read",
-    "description": "Read phone file metadata, UTF-8 text up to 64 KiB, or a thumbnail. Text and previews are sent to the server. Requires a time-limited session grant and an unlocked foreground phone.",
+    "description": "Read phone file metadata, UTF-8 text up to 64 KiB, or a thumbnail. Text and previews are sent to the server. Requires file sharing enabled at connection; works in the background and while locked.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -107,7 +111,7 @@
   },
   {
     "name": "transfer",
-    "description": "Upload one phone file up to 1 MiB as a server attachment, or save_text to create a new UTF-8 file on the phone (requires text up to 64 KiB, no overwrite). Requires a time-limited session grant and an unlocked foreground phone.",
+    "description": "Upload one phone file up to 1 MiB as a server attachment, or save_text to create a new UTF-8 file on the phone (requires text up to 64 KiB, no overwrite). Requires file sharing enabled at connection; works in the background and while locked.",
     "input_schema": {
       "type": "object",
       "properties": {

@@ -9,8 +9,11 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
+import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -29,7 +32,13 @@ internal fun Context.workerPrefs() = getSharedPreferences("worker-profile", Cont
 /** Only native input can start the Worker. The chat document cannot read the form. */
 internal class WorkerSettings(private val activity: MainActivity) {
     private var dialog: AlertDialog? = null
-    fun dismiss() { dialog?.dismiss(); dialog = null }
+    private var diagnostics: AlertDialog? = null
+    fun dismiss() {
+        diagnostics?.dismiss()
+        diagnostics = null
+        dialog?.dismiss()
+        dialog = null
+    }
 
     fun open() {
         if (dialog?.isShowing == true) return
@@ -49,13 +58,48 @@ internal class WorkerSettings(private val activity: MainActivity) {
             importantForAutofill = EditText.IMPORTANT_FOR_AUTOFILL_NO
             form.addView(this)
         }
+        fun screenOption() {
+            form.addView(CheckBox(activity).apply {
+                text = "连接期间，应用在前台时保持屏幕常亮"
+                isChecked = prefs.getBoolean("keepScreenOn", true)
+                setOnCheckedChangeListener { _, enabled ->
+                    prefs.edit().putBoolean("keepScreenOn", enabled).apply()
+                    WorkerService.current?.refreshScreen()
+                }
+            })
+            label("切换应用或锁屏可能导致连接中断。使用手机工具时，建议将 Clonoth 留在前台，并开启屏幕常亮。")
+        }
+        fun backgroundSettings() {
+            val exempt = activity.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(activity.packageName)
+            val limit = if (exempt) "已忽略电池优化" else "电池优化已启用"
+            form.addView(Button(activity).apply {
+                text = "后台运行与连接记录"
+                setOnClickListener {
+                    val records = prefs.getString("linkLog", "").orEmpty().ifBlank { "暂无记录" }
+                    val count = active?.diagnostics()?.plus("\n").orEmpty()
+                    diagnostics = AlertDialog.Builder(activity).setTitle("后台运行")
+                        .setMessage("$limit。部分手机需要在系统的应用启动管理或电池设置中允许后台活动。即使已允许，切换应用或锁屏仍可能导致连接中断。放宽限制会增加耗电。\n\n${count}最近记录（手机时间）\n$records")
+                        .setNegativeButton("关闭", null)
+                        .setPositiveButton("电池设置") { _, _ ->
+                            val battery = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                            val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${activity.packageName}"))
+                            runCatching { activity.startActivity(battery) }.recoverCatching { activity.startActivity(details) }
+                                .onFailure { Toast.makeText(activity, "请在系统设置中打开应用详情", Toast.LENGTH_SHORT).show() }
+                        }.show()
+                }
+            })
+        }
         val box = AlertDialog.Builder(activity).setTitle("本机 Worker 设置")
             .setView(ScrollView(activity).apply { addView(form) }).setNegativeButton("关闭", null)
         if (active != null) {
-            label("${active.status}\n${active.origin}\n${active.sessionStatus()}")
-            label("断开或重连后需要重新确认会话。系统文件权限请在 Android 设置中管理。")
+            label("${active.status}\n${active.origin}")
+            screenOption()
+            if (active.sharing()) {
+                label("已启用此手机的会话可在后台和锁屏时访问共享文件。撤销后需手动重新连接才能恢复。")
+                box.setNeutralButton("撤销文件共享") { _, _ -> active.revoke() }
+            } else label("文件共享已撤销。要恢复共享，请断开后重新连接。")
+            backgroundSettings()
             box.setPositiveButton("断开连接") { _, _ -> active.shutdown() }
-                .setNeutralButton("撤销会话授权") { _, _ -> active.revoke() }
             dialog = box.show()
             return
         }
@@ -68,9 +112,11 @@ internal class WorkerSettings(private val activity: MainActivity) {
         val secret = if (enrolled) null else field("接入密钥或完整连接配置").apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
-        label("首次连接请允许通知和共享存储访问。一次连接最长 1 小时；文件共享限手机解锁且应用在前台时使用，按会话确认，有效期 15 分钟。")
+        screenOption()
+        label("连接后，此服务器上启用了本机的会话可列出、读取、上传、新建、复制和移动共享文件，后台和锁屏时也不再询问。文件可发送给服务器和模型。仅连接可信服务器，可从通知栏撤销或断开。")
         val error = label("")
-        box.setPositiveButton("连接", null)
+        backgroundSettings()
+        box.setPositiveButton("连接并共享文件", null)
         if (enrolled) box.setNeutralButton("忘记设备") { _, _ ->
             dialog = AlertDialog.Builder(activity).setTitle("清除本机设备凭据？")
                 .setMessage("仅清除手机保存的凭据。请另在目标实例撤销旧设备。")
@@ -83,6 +129,7 @@ internal class WorkerSettings(private val activity: MainActivity) {
         }
         val view = box.show()
         dialog = view
+        view.getButton(AlertDialog.BUTTON_POSITIVE).filterTouchesWhenObscured = true
         view.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val raw = secret?.text?.toString()?.trim().orEmpty()
             val config = if (raw.startsWith("{")) runCatching { JSONObject(raw) }.getOrNull() else null
@@ -99,7 +146,12 @@ internal class WorkerSettings(private val activity: MainActivity) {
                 error.text = "请核对 HTTPS 或 cln3 实例地址，不含路径、账号和参数。"
                 return@setOnClickListener
             }
+            val showTarget = address.text.isBlank()
             address.setText(target)
+            if (showTarget) {
+                error.text = "已从配置填入服务器地址。请核对地址后连接。"
+                return@setOnClickListener
+            }
             if (display.length !in 1..64 || display.any { it.isISOControl() }) {
                 error.text = "设备名称需要 1 到 64 个字符。"; return@setOnClickListener
             }
@@ -122,7 +174,7 @@ internal class WorkerSettings(private val activity: MainActivity) {
             }
             val id = prefs.getString("id", null) ?: "android-${UUID.randomUUID()}"
             runCatching {
-                activity.startForegroundService(Intent(activity, WorkerService::class.java)
+                activity.startForegroundService(Intent(activity, WorkerService::class.java).setAction("share")
                     .putExtra("origin", target).putExtra("id", id).putExtra("name", display).putExtra("join", token))
             }.onSuccess { secret?.text?.clear(); view.dismiss() }.onFailure { error.text = "无法开始共享，请检查系统通知和后台限制。" }
         }

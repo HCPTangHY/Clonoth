@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -67,6 +68,10 @@ class MainActivity : TauriActivity() {
             }
             // The chat bridge can open local settings, never supply credentials,
             // accept a grant or invoke a phone tool.
+            if (request.optString("action") == "workerStatus") {
+                respond(WorkerService.current?.status ?: "未连接")
+                return@addWebMessageListener
+            }
             if (request.optString("action") == "workerSettings") {
                 if (hasWindowFocus()) workerSettings.open()
                 return@addWebMessageListener
@@ -153,6 +158,10 @@ class MainActivity : TauriActivity() {
                 else -> respond()
             }
         }
+    }
+
+    fun keepWorkerScreenOn(enabled: Boolean) {
+        if (enabled) window.addFlags(FLAG_KEEP_SCREEN_ON) else window.clearFlags(FLAG_KEEP_SCREEN_ON)
     }
 
     override fun onResume() {

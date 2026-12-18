@@ -21,8 +21,40 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.PriorityQueue
 
-/** Foreground, user-approved operations. All paths are relative to primary shared storage. */
+/** Keep only the requested prefix. For the latest file this holds just one entry. */
+internal class NewestFiles(offset: Int, limit: Int) {
+    companion object {
+        const val MAX_RESULTS = 10_000
+    }
+
+    init {
+        require(offset in 0 until MAX_RESULTS && limit in 1..100) { "最新文件查询超出范围" }
+    }
+
+    private val capacity = minOf(offset + limit, MAX_RESULTS)
+    private val order = compareByDescending<Pair<String, BasicFileAttributes>> { it.second.lastModifiedTime() }
+        .thenBy { it.first }
+    private val files = PriorityQueue(order.reversed())
+    var hasMore = false
+        private set
+
+    fun add(name: String, attr: BasicFileAttributes) {
+        if (!attr.isRegularFile) return
+        val entry = name to attr
+        if (files.size == capacity) {
+            hasMore = true
+            if (order.compare(entry, files.peek()) >= 0) return
+            files.remove()
+        }
+        files.add(entry)
+    }
+
+    fun sorted() = files.sortedWith(order)
+}
+
+/** File sharing is authorized for the selected server when the user starts the Worker. */
 internal object DeviceFiles {
     private const val MIB = 1024 * 1024
     private const val TEXT_BYTES = 64 * 1024
@@ -98,6 +130,7 @@ internal object DeviceFiles {
         require(attributes(dir).isDirectory) { "需要一个目录" }
         val entries = JSONArray()
         val page = JSONObject().put("entries", entries)
+        val newest = if (args.optBoolean("newest_files")) NewestFiles(offset, limit) else null
         var count = 0
         Files.newDirectoryStream(dir).use { stream ->
             for (item in stream) {
@@ -105,6 +138,10 @@ internal object DeviceFiles {
                 val name = item.fileName.toString()
                 if (!validName(name)) continue
                 val attr = try { attributes(item) } catch (_: NoSuchFileException) { continue }
+                if (newest != null) {
+                    newest.add(name, attr)
+                    continue
+                }
                 if (!attr.isDirectory && !attr.isRegularFile) continue
                 if (count++ < offset) continue
                 if (entries.length() == limit) {
@@ -112,6 +149,14 @@ internal object DeviceFiles {
                     break
                 }
                 entries.put(info(name, attr))
+            }
+        }
+        if (newest != null) {
+            checkActive(active)
+            for ((name, attr) in newest.sorted().drop(offset)) entries.put(info(name, attr))
+            if (newest.hasMore) {
+                if (offset + limit < NewestFiles.MAX_RESULTS) page.put("next_offset", offset + limit)
+                else page.put("truncated", true)
             }
         }
         return result(page.toString())

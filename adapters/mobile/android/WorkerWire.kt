@@ -28,6 +28,10 @@ internal class WorkerWire(private val context: Context, private val event: (Stri
         main.post { if (!closed) event(kind, frame) }
     }
 
+    // Only return a status code or exception class. WebSocket reasons and
+    // exception messages may contain URLs or other untrusted server data.
+    private fun lost(reason: String) = emit("close", JSONObject().put("reason", reason))
+
     fun open(origin: String, token: String) {
         if (origin.startsWith("https://cln3-")) return relay(origin, token)
         val request = Request.Builder().url("$origin/v1/ws/worker").header("Authorization", "Bearer $token").build()
@@ -35,10 +39,11 @@ internal class WorkerWire(private val context: Context, private val event: (Stri
             override fun onOpen(webSocket: WebSocket, response: Response) = emit("open")
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val value = if (text.length <= 262144) runCatching { JSONObject(text) }.getOrNull() else null
-                if (value == null) emit("close") else emit("frame", value)
+                if (value == null) lost("消息格式或长度异常") else emit("frame", value)
             }
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = emit("close")
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = emit("close")
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = lost("WebSocket $code")
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+                lost(response?.let { "HTTP ${it.code}" } ?: t.javaClass.simpleName)
         })
     }
 
@@ -70,7 +75,12 @@ internal class WorkerWire(private val context: Context, private val event: (Stri
             if (top && !closed) {
                 val raw = msg.data.orEmpty()
                 val value = if (raw.length <= 262144) runCatching { JSONObject(raw) }.getOrNull() else null
-                emit(value?.optString("event") ?: "close", value?.optJSONObject("data"))
+                when (value?.optString("event")) {
+                    "open" -> emit("open")
+                    "frame" -> emit("frame", value.optJSONObject("data"))
+                    "denied" -> emit("denied")
+                    else -> lost("中继连接关闭")
+                }
             }
         }
         val page = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src https: wss:"><script src="/worker-relay.js"></script>"""
@@ -81,7 +91,7 @@ internal class WorkerWire(private val context: Context, private val event: (Stri
         if (closed) return
         val socket = direct
         if (socket != null) {
-            if (!socket.send(value.toString())) emit("close")
+            if (!socket.send(value.toString())) lost("发送失败")
         } else web?.evaluateJavascript("WorkerRelay.send(JSON.parse(${JSONObject.quote(value.toString())}))", null)
     }
 
@@ -94,7 +104,9 @@ internal class WorkerWire(private val context: Context, private val event: (Stri
     }
 
     companion object {
+        // The protocol already has acknowledged heartbeats. A second OkHttp
+        // ping timer can tear down a live connection after a short suspension.
         private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-            .retryOnConnectionFailure(false).pingInterval(15, TimeUnit.SECONDS).build()
+            .retryOnConnectionFailure(false).connectTimeout(12, TimeUnit.SECONDS).build()
     }
 }

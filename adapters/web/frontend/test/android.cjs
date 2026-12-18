@@ -18,6 +18,10 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
   page.on('pageerror', e => errors.push(e.message));
   await page.exposeFunction('nativeCall', request => {
     calls.push(request);
+    if (request.action === 'workerStatus') {
+      assert.equal(request.origin, '');
+      return '未连接';
+    }
     if (request.action === 'workerSettings') {
       assert.deepEqual(request, { action: 'workerSettings', origin: '' });
       return 'ok';
@@ -44,6 +48,7 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
     'sessions/s/history': { messages: [{ role: 'user', content: 'Android test', created_at: now, id: 'm',
       attachments: [{ path: 'data/attachments/s/sample.bin', name: 'sample.bin', type: 'file' },
         { path: 'data/attachments/s/preview.png', name: 'preview.png', type: 'image' }] }], total: 1, has_more: false },
+    'remote/devices': { workers: [], enabled: false, has_key: false, default_mode: 'session' },
     'sessions/s/download-ticket': { ticket },
   };
   await page.routeWebSocket(/.*/, socket => {
@@ -63,6 +68,14 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
     if (name === 'sessions/s/file') return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin },
       contentType: 'image/png', path: path.join(__dirname, '../dist-standalone/favicon-192.png') });
     if (name.endsWith('/download-ticket')) assert.equal(auth, 'Bearer test-mobile');
+    if (name === 'admin/remote-workers') {
+      assert.equal(auth, 'Bearer test-mobile');
+      const action = route.request().postDataJSON();
+      if (action.action === 'settings') fixtures['remote/devices'].enabled = action.enabled;
+      else assert.equal(action.action, 'rotate');
+      return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin },
+        json: { ok: true, token: action.action === 'rotate' ? 'test-only-join' : undefined } });
+    }
     return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin }, json: fixtures[name] || [] });
   });
   await page.goto(origin);
@@ -115,7 +128,30 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
   }
   await openSettings();
   assert.equal(calls.filter(c => c.action === 'workerSettings').length, 1);
-  assert.ok(await button('本机 Worker 设置').isVisible());
+  const phone = page.getByRole('region', { name: '本机 Worker' });
+  const devices = page.getByRole('region', { name: '远程设备' });
+  await phone.getByText('未连接', { exact: true }).waitFor();
+  await devices.getByRole('switch').waitFor();
+  assert.equal(await button('本机 Worker 设置').count(), 0);
+  const address = page.getByText(server, { exact: true });
+  for (const width of [320, 360, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    const box = await address.boundingBox();
+    const manage = await button('管理服务器').boundingBox();
+    assert.ok(box.width > width * 0.7 && box.height < 25 && box.y + box.height <= manage.y, `address layout at ${width}`);
+    assert.ok(await devices.evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.ok(await phone.evaluate(el => el.scrollWidth <= el.clientWidth));
+    if (process.env.WORKER_UI_SHOTS) await page.screenshot({ animations: 'disabled', path: `${process.env.WORKER_UI_SHOTS}/settings-${width}.png` });
+  }
+  await phone.getByRole('button', { name: '配置 Worker' }).click();
+  await devices.getByRole('switch').click();
+  await devices.getByRole('switch', { checked: true }).waitFor();
+  await button('生成接入密钥').click();
+  await devices.getByLabel('Worker 接入密钥').waitFor();
+  assert.equal(await devices.getByLabel('Worker 连接地址').inputValue(), server);
+  assert.equal(await devices.getByLabel('Worker 接入密钥').inputValue(), 'test-only-join');
+  await button('关闭密钥').click();
+  assert.equal(calls.filter(c => c.action === 'workerSettings').length, 2);
   await page.getByRole('switch', { name: '系统通知' }).click();
   await page.getByRole('switch', { name: '系统通知', checked: true }).waitFor();
   assert.equal(sockets.length, 3);

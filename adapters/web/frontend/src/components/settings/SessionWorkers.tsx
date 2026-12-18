@@ -70,7 +70,7 @@ export function SessionWorkers({ sessionId }: { sessionId: string }) {
         计算机操作仍需单独授权。
       </p>
       {visible.some(w => w.namespace === 'android') && (
-        <p className="text-xs text-[var(--duties-secondary)]">首次访问文件时，请在手机上核对本会话 ID 并授权：<span className="break-all font-mono">{sessionId}</span></p>
+        <p className="text-xs text-[var(--duties-secondary)]">Android 0.2.6 起，手机连接时授权文件共享，启用该手机的会话在锁屏时也可访问文件。旧版请在手机上核对会话 ID：<span className="break-all font-mono">{sessionId}</span></p>
       )}
       {mode !== 'disabled' && !visible.length && <p className="text-xs">暂无可用设备。</p>}
       {visible.map(w => <label key={w.worker_id} className="flex min-w-0 items-center gap-3 bg-[var(--duties-muted)] p-3">

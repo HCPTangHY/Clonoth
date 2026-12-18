@@ -23,7 +23,7 @@ export function androidSend(action: string, origin: string, fields: Record<strin
   bridge.postMessage(JSON.stringify({ action, origin, ...fields }));
 }
 
-export function androidCall(action: 'read' | 'write' | 'download' | 'instanceChunk' | 'permission', origin: string,
+export function androidCall(action: 'read' | 'write' | 'download' | 'instanceChunk' | 'permission' | 'workerStatus', origin: string,
                             fields: Record<string, string> = {}, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
