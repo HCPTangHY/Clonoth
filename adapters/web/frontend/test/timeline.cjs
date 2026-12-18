@@ -457,7 +457,7 @@ for (const desktop of [false, true]) {
     send('intermediate_reply', { text: 'photo', attachments: [
       { path: 'data/attachments/a/photo.jpg', name: 'photo.jpg', type: 'image' },
     ] });
-    const thumbnail = page.getByAltText('photo.jpg', { exact: true });
+    const thumbnail = page.getByRole('button', { name: '预览图片 photo.jpg', exact: true });
     const dialog = page.getByRole('dialog', { name: '图片预览' });
     await thumbnail.click();
     await dialog.getByRole('button', { name: '复制图片' }).click();

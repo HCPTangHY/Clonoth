@@ -10,6 +10,22 @@ from supervisor import desktop
 from supervisor.process_manager import ManagedProcess, ProcessManager
 
 
+def test_portable_runtime_is_seeded_only_once(tmp_path):
+    from supervisor.main import _ensure_default_data_configs
+
+    config = tmp_path / 'config'
+    config.mkdir()
+    template = config / 'runtime.example.yaml'
+    runtime = config / 'runtime.yaml'
+    template.write_text('engine:\n  max_steps: 64\n')
+    _ensure_default_data_configs(tmp_path, tmp_path / 'data', Mock())
+    assert runtime.read_text() == template.read_text()
+    runtime.write_text('engine:\n  max_steps: 123\n')
+    template.write_text('engine:\n  max_steps: 80\n')
+    _ensure_default_data_configs(tmp_path, tmp_path / 'data', Mock())
+    assert runtime.read_text() == 'engine:\n  max_steps: 123\n'
+
+
 def test_listener_owns_its_port_and_never_replaces_an_existing_service(tmp_path):
     with desktop.bind_local(tmp_path, 0) as first:
         host, port = first.getsockname()

@@ -29,12 +29,14 @@ jobs:
           npm ci
           npm run build
           npm run build:standalone
+          npm run build:chooser
           export CLONOTH_OFFLINE_OUT="$RUNNER_TEMP/offline.mjs"
           node test/build.mjs
           node "$CLONOTH_OFFLINE_OUT"
           npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-save playwright-core@1.66.0
           export NODE_PATH="$RUNNER_TEMP/browser/node_modules"
           export CHROMIUM_PATH="$(command -v google-chrome)"
+          node ../../desktop/test_chooser.cjs
           node --test test/android.cjs test/standalone.cjs test/timeline.cjs
 
   core-tests:

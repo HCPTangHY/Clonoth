@@ -17,10 +17,12 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 PYTHON = '3.13.17'
 EMBED_SHA256 = '9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38'
+SDK_FILES = tuple('remote_worker_sdk/clonoth_remote_worker/' + name for name in
+                  ('__init__.py', '_credentials.py', '_transport.py', '_relay.py'))
 FILES = ('LICENSE', 'main.py', 'clonoth_runtime.py', 'config.example.yaml', 'policy.example.yaml',
          'config', 'clonoth_sdk', 'engine', 'providers', 'supervisor', 'toolbox',
          'plugins/__init__.py', 'plugins/ide', 'plugins/plugin_manager', 'plugins/message_retry',
-         'plugins/computer_use', 'remote_worker_sdk/clonoth_remote_worker/__init__.py',
+         'plugins/computer_use', *SDK_FILES,
          'plugins/reroll_button', 'tools/__init__.py', 'tools/clonoth_debug.py', 'tools/read_image.py',
          'tools/clear_context.py', 'tools/discord_manage.py')
 
@@ -74,6 +76,8 @@ def install_python(runtime: Path, archive: Path) -> None:
         # Test importability using the embedded interpreter, which has no Tk or pip.
         subprocess.run([str(runtime / 'python.exe'), '-B', '-X', 'utf8', '-c',
                         'import pyautogui, mss, pyperclip, PIL.Image, websockets; '
+                        'from cryptography.hazmat.primitives.asymmetric import mldsa, mlkem; '
+                        'mldsa.MLDSA65PrivateKey.generate(); mlkem.MLKEM768PrivateKey.generate(); '
                         'import win32api, win32con, win32event, win32gui; '
                         'from plugins.computer_use.worker.__main__ import create_worker; '
                         'from plugins.computer_use.worker.consent import DeviceConsent; '
@@ -100,13 +104,18 @@ def install_dependencies(site: Path, wheel_lock: Path) -> None:
 
 
 def copy_app(app: Path) -> None:
+    configs = ('config', 'config.example.yaml', 'policy.example.yaml')
+    if subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--', *configs], cwd=ROOT).returncode:
+        raise ValueError('Cannot verify clean release configuration. Build from a clean checkout.')
     paths = subprocess.check_output(['git', 'ls-files', '-z', '--', *FILES], cwd=ROOT)
     # A preview can precede the first commit of these required modules.
     # Do not include any other untracked files from the working tree.
     entries = set(paths.decode('utf-8').split('\0'))
     entries.update(('supervisor/desktop.py', 'supervisor/notifications.py', 'toolbox/shells.py'))
-    if (ROOT / 'supervisor/web_access.py').is_file():
-        entries.add('supervisor/web_access.py')
+    entries.update(SDK_FILES)
+    for module in ('web_access', 'instance_host', 'instance_api', 'worker_directory', 'worker_api'):
+        if (ROOT / f'supervisor/{module}.py').is_file():
+            entries.add(f'supervisor/{module}.py')
     cu = 'plugins/computer_use/'
     entries.update(cu + name for name in CU_FILES)
     dist = Path('adapters/web/frontend/dist')
@@ -136,18 +145,19 @@ def copy_app(app: Path) -> None:
                 or src.name.lower().endswith(('.local.yaml', '.env', '.pem', '.key', '.secret', '.admin_token'))
                 or (entry.startswith(cu) and entry[len(cu):] not in CU_FILES)):
             raise ValueError(f'Unexpected release input: {entry}')
-        target = app / entry
+        # Extracting a portable update must not replace the user's live settings.
+        target = app / ('config/runtime.example.yaml' if entry == 'config/runtime.yaml' else entry)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, target)
-    for required in ('main.py', 'engine/__main__.py', 'config/runtime.yaml', 'plugins/ide/web/index.html',
-                     'remote_worker_sdk/clonoth_remote_worker/__init__.py'):
+    for required in ('main.py', 'engine/__main__.py', 'config/runtime.example.yaml', 'plugins/ide/web/index.html',
+                     *SDK_FILES):
         if not (app / required).is_file():
             raise ValueError(f'Missing application file: {required}')
 
 
 def package_worker(dest: Path) -> None:
     """Export the standalone device code without server modules or runtime data."""
-    paths = ['plugins/__init__.py', 'remote_worker_sdk/clonoth_remote_worker/__init__.py']
+    paths = ['plugins/__init__.py', *SDK_FILES]
     paths.extend('plugins/computer_use/' + p for p in CU_FILES
                  if p.startswith('worker/') or p in ('__init__.py', 'requirements.txt'))
     with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED) as out:

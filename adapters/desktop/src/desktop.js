@@ -39,7 +39,10 @@
   async function api(path, method = 'GET', timeout = 2200) {
     const auth = token();
     if (!auth) throw 401;
-    const response = await fetch(server + '/v1' + path, {
+    const virtual = server && (/^https:\/\/cln\d+-/i.test(server) || new URL(server).hostname.endsWith('.invalid'));
+    const transport = virtual ? window.__CLONOTH_INSTANCE_FETCH__ : fetch;
+    if (!transport) throw Error('等待 Clonoth 连接初始化');
+    const response = await transport(server + '/v1' + path, {
       method, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(timeout),
       headers: { Authorization: `Bearer ${auth}` },
     });

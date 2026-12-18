@@ -1,6 +1,7 @@
 """Offline checks for Windows GUI locks and the desktop release allowlist."""
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -18,7 +19,8 @@ class DesktopPackagingTests(unittest.TestCase):
                 self.assertIsNone(dist.testzip())
                 names = dist.namelist()
                 self.assertIn('Clonoth-Computer-Use/plugins/computer_use/worker/__main__.py', names)
-                self.assertIn('Clonoth-Computer-Use/remote_worker_sdk/clonoth_remote_worker/__init__.py', names)
+                for sdk_file in package.SDK_FILES:
+                    self.assertIn('Clonoth-Computer-Use/' + sdk_file, names)
                 self.assertFalse(any('/data/' in n or n.endswith(('.env', 'manager.py', 'api.py')) for n in names))
 
     def test_worker_and_desktop_pins_match(self):
@@ -63,7 +65,8 @@ class DesktopPackagingTests(unittest.TestCase):
             dist = Path('adapters/web/frontend/dist')
             sdk = 'remote_worker_sdk/clonoth_remote_worker/__init__.py'
             tracked = ['main.py', 'engine/__main__.py', 'config/runtime.yaml', 'plugins/ide/web/index.html', sdk]
-            preview = ['supervisor/desktop.py', 'supervisor/notifications.py', 'toolbox/shells.py']
+            preview = ['supervisor/desktop.py', 'supervisor/notifications.py', 'toolbox/shells.py',
+                       'supervisor/worker_directory.py', 'supervisor/worker_api.py', *package.SDK_FILES[1:]]
             preview += ['plugins/computer_use/' + p for p in package.CU_FILES]
             excluded = ['plugins/computer_use/.env', 'plugins/computer_use/data/settings.yaml',
                         'plugins/computer_use/worker/local.py', 'remote_worker_sdk/.env',
@@ -75,14 +78,37 @@ class DesktopPackagingTests(unittest.TestCase):
             (root / dist / 'index.html').write_text('<script src="/web/assets/index-new.js"></script>')
             for name in ['index-old.js', 'index-new.js', 'chunk.js']:
                 (root / dist / 'assets' / name).touch()
-            with patch.object(package.subprocess, 'check_output', return_value='\0'.join(tracked).encode()):
+
+            def git(*args):
+                subprocess.run(['git', *args], cwd=root, check=True, capture_output=True)
+
+            git('init', '-q')
+            git('add', '--', *tracked)
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture')
+            with self.subTest('clean preview'):
                 package.copy_app(app)
-                self.assertTrue(all((app / p).is_file() for p in tracked + preview))
+                template = app / 'config/runtime.example.yaml'
+                runtime = app / 'config/runtime.yaml'
+                self.assertFalse(runtime.exists())
+                self.assertTrue(template.is_file())
+                self.assertTrue(all((app / p).is_file() for p in tracked + preview if p != 'config/runtime.yaml'))
+                runtime.write_text('engine:\n  max_steps: 123\n')
+                package.copy_app(app)
+                self.assertEqual(runtime.read_text(), 'engine:\n  max_steps: 123\n')
                 self.assertFalse(any((app / p).exists() for p in excluded))
                 self.assertEqual({p.name for p in (app / dist / 'assets').iterdir()}, {'index-new.js', 'chunk.js'})
                 (root / dist / '.env').touch()
                 with self.assertRaisesRegex(ValueError, 'Unexpected release input'):
                     package.copy_app(app)
+                (root / dist / '.env').unlink()
+            config = root / 'config/runtime.yaml'
+            config.write_text('private: true\n')
+            for staged in (False, True):
+                if staged:
+                    git('add', 'config/runtime.yaml')
+                with self.assertRaisesRegex(ValueError, 'clean release configuration'):
+                    package.copy_app(app)
+                self.assertEqual(template.read_bytes(), b'')
 
 
 if __name__ == '__main__':

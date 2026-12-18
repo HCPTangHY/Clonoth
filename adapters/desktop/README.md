@@ -1,4 +1,6 @@
-# Clonoth Desktop 0.4.0-r4 · Windows x64 多窗口预览版
+# Clonoth Desktop 0.5.2 · Windows x64 预览版
+
+在本地窗口打开「设置 → 通用 → 远程访问」。首次使用已填入 `wss://relay.clonoth.workers.dev`，展开「中继地址」即可改用[自建中继](../../relay/cloudflare/DEPLOY.zh-CN.md)。远程访问默认关闭。点击「启用远程访问」，等待「已连接中继」，再复制完整的 `https://cln3-…` 地址。在另一台设备的「服务器地址」中粘贴该地址，使用此实例的 Clonoth 账号登录。已保存的中继地址会保留，旧版 `cln1-` 地址需要在本机重新启用后再复制。
 
 面向 Windows 10/11 x64。需要 Microsoft Edge WebView2 Runtime。若系统缺少该组件，请先从 https://developer.microsoft.com/microsoft-edge/webview2/ 安装 Evergreen Runtime。无需安装 Python、Node.js 或 Rust。
 
@@ -11,7 +13,10 @@
 - 每个窗口独立保存大小、位置、最大化状态和最后查看的会话。正常退出后再次启动会恢复窗口。更换显示器或调整缩放后，程序会重新检查窗口是否在可用范围内。
 - 已有窗口时，再次双击 `Clonoth.exe` 会打开连接选择页。窗口都已收起到托盘时，双击会恢复已有窗口。同一目录共用一个桌面主进程和一个本地服务。请勿让不同目录中的副本共用数据。
 - 用户数据在 `app/data/`，日志在 `app/data/logs/`。备份时请同时保存 `app/config/`、自定义插件、工具和工作区。不要把使用后的整个目录再分发给其他人。
-- 预览版尚未签名。从 0.4.0-r1 至 r3 升级时，请从托盘完全退出，备份数据，将 r4 补丁内的 `Clonoth` 目录与原目录合并并覆盖同名文件。补丁已包含系统代理、附件路径和模型流式响应结束处理的修复。从 0.3.0-r6 升级时请先安装 0.4.0-r1 补丁，或将完整便携包解压到独立目录。
+- 「设置 → 系统 → 常用运行参数」保存在 `app/config/runtime.yaml`。从 0.5.1 起，便携包只附带 `app/config/runtime.example.yaml` 模板，本地服务在首次启动时创建缺少的配置文件，保留原有设置。请先将 ZIP 解压到固定目录，以后从该目录启动 `Clonoth.exe`。
+- 升级前请从托盘完全退出，备份 `app/data/` 和 `app/config/`。使用完整便携包升级。若改用新目录，请在首次启动前从备份中迁移数据和 `app/config/runtime.yaml`。
+
+点击聊天中的图片或待发送的图片可在当前窗口预览。点击图片放大或还原，放大后可以拖动查看。选择「复制」可复制图片，选择「保存原图」可保留原文件。按 `Esc` 或点击右上角关闭按钮返回聊天。
 
 ## 新建窗口和管理连接
 
@@ -49,7 +54,9 @@
 
 ## 从源码构建
 
-在干净的 Windows x64 检出中使用 Node.js 22、Python 3.13（含 pip）、Rust stable MSVC、Visual Studio C++ 构建工具和 WebView2。在 `adapters/web/frontend` 依次运行 `npm ci`、`npm run build`、`npm run build:standalone`。本地模式从 Supervisor 加载 `dist/`，远程模式从 EXE 内部加载 `dist-standalone/`。每次更新前端后都需重新构建这两份资源及 EXE。
+打包前请确认 `config/`、`config.example.yaml` 和 `policy.example.yaml` 中没有未提交的配置改动。打包脚本会检查这些文件，避免将本机设置带入便携包。
+
+在干净的 Windows x64 检出中使用 Node.js 22、Python 3.13（含 pip）、Rust stable MSVC、Visual Studio C++ 构建工具和 WebView2。在 `adapters/web/frontend` 依次运行 `npm ci`、`npm run build`、`npm run build:standalone`、`npm run build:chooser`。连接管理窗口单独加载 `dist-chooser/`，与 Android 和网页共用服务器表单。本地模式从 Supervisor 加载 `dist/`，远程模式从 EXE 内部加载 `dist-standalone/`。每次更新前端后都需重新构建这三份资源及 EXE。
 
 在 `adapters/desktop` 依次运行 `cargo test --locked --release`、`cargo build --locked --release` 和 `python package_windows.py`。原生测试会核对内置主页面和设置面板引用的资源。产物在 `dist/`。打包脚本使用指定的源码文件、官方 Python 嵌入包、已锁定的 Windows 依赖和前端构建目录。
 

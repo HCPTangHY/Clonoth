@@ -33,6 +33,7 @@ jobs:
           npm ci
           npm run build
           npm run build:standalone
+          npm run build:chooser
           $env:CLONOTH_OFFLINE_OUT = Join-Path $env:RUNNER_TEMP 'offline.mjs'
           node test/build.mjs
           node $env:CLONOTH_OFFLINE_OUT
