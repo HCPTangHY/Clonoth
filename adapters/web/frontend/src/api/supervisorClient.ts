@@ -600,14 +600,14 @@ export interface RemoteDevice {
 
 export interface DeviceList {
   workers: RemoteDevice[];
-  local: boolean;
   enabled?: boolean;
   has_key?: boolean;
   default_mode?: 'global' | 'session';
 }
 
 export type WorkerAction =
-  | { action: 'settings'; enabled: boolean; default_mode: 'global' | 'session' }
+  | { action: 'settings'; enabled: boolean }
+  | { action: 'settings'; default_mode: 'global' | 'session' }
   | { action: 'rotate' }
   | { action: 'update'; worker_id: string; revision: string; mode: WorkerPolicy; disabled_tools: string[]; max_concurrency: number }
   | { action: 'disconnect' | 'revoke'; worker_id: string };

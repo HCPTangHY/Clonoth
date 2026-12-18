@@ -79,14 +79,30 @@ async def register(case, wid, token, **changes):
 
 
 @pytest.mark.asyncio
+async def test_partial_enrollment_settings_preserve_other_clients_changes(app_case):
+    async with client(app_case) as desktop, client(app_case, '192.0.2.1') as phone:
+        await enable(desktop)
+        assert (await desktop.post(ADMIN, json={'action': 'settings', 'enabled': False})).is_success
+        assert (await phone.post(ADMIN, json={'action': 'settings', 'default_mode': 'global'})).is_success
+        settings = (await desktop.get(DEVICES)).json()
+        assert not settings['enabled'] and settings['default_mode'] == 'global'
+        assert (await desktop.post(ADMIN, json={'action': 'settings', 'enabled': True})).is_success
+        assert (await phone.get(DEVICES)).json()['default_mode'] == 'global'
+        for invalid in ({}, {'enabled': None}, {'default_mode': None, 'enabled': False}):
+            assert (await phone.post(ADMIN, json={'action': 'settings', **invalid})).status_code == 400
+        assert (await desktop.get(DEVICES)).json()['enabled']
+
+
+@pytest.mark.asyncio
 async def test_identity_lifecycle_and_review(app_case):
     c = app_case
     b = c.broker
     async with client(c) as http, client(c, '192.0.2.1') as remote:
         assert (await http.post(ADMIN, json={'action': 'rotate'}, headers={'Authorization': ''})).status_code == 401
-        assert (await remote.post(ADMIN, json={'action': 'rotate'})).status_code == 403
-        assert (await http.post(ADMIN, json={'action': 'rotate'}, headers={'X-Forwarded-For': 'a'})).status_code == 403
-        key = await enable(http)
+        remote.headers.update({'X-Forwarded-For': '192.0.2.12', 'Host': 'clonoth.example'})
+        assert (await remote.get(DEVICES, headers={'Authorization': ''})).status_code == 401
+        assert (await remote.post(ADMIN, json={'action': 'rotate'}, headers={'Authorization': 'Bearer wrong'})).status_code == 401
+        key = await enable(remote)
         assert not (await register(c, 'one', 'worker-test-admin'))['accepted']
         for ns in ('computer', 'device', 'computer_hidden', 'device_hidden'):
             assert not (await register(c, 'bad', key, namespace=ns))['accepted']
@@ -103,10 +119,14 @@ async def test_identity_lifecycle_and_review(app_case):
         assert not b.scope_for(c.ctx)
         local = (await http.get(DEVICES)).json()
         old = local['workers'][0]
-        assert local['local'] and old['mode'] == 'session' and old['online']
+        assert old['mode'] == 'session' and old['online']
         public = (await remote.get(DEVICES)).json()
-        assert not public['local'] and 'definitions' not in public['workers'][0]
-        assert not {'has_key', 'enabled', 'default_mode'}.intersection(public)
+        assert public == local and public['enabled'] and public['has_key']
+        assert public['workers'][0]['definitions']['echo'] and old['revision']
+        for credential in (key, secret):
+            headers = {'Authorization': f'Bearer {credential}'}
+            assert (await remote.post(ADMIN, json={'action': 'rotate'}, headers=headers)).status_code == 401
+            assert (await remote.get(DEVICES, headers=headers)).status_code == 401
         for text in (json.dumps(local), json.dumps(public), b.directory.path.read_text(),
                      json.dumps(b.eventlog.list_all_events(), default=str)):
             assert key not in text and secret not in text
@@ -125,9 +145,9 @@ async def test_identity_lifecycle_and_review(app_case):
         assert edited['disabled_tools'] == ['echo'] and edited['changes'] != old['changes']
         update = dict(action='update', worker_id='one', mode='global', max_concurrency=2, disabled_tools=[])
         assert (await http.post(ADMIN, json={**update, 'revision': old['revision']})).status_code == 409
-        assert (await http.post(ADMIN, json={**update, 'revision': edited['revision']})).is_success
+        assert (await remote.post(ADMIN, json={**update, 'revision': edited['revision']})).is_success
         assert TOOL in b.scope_for(c.ctx)
-        assert (await http.post(ADMIN, json={'action': 'revoke', 'worker_id': 'one'})).is_success
+        assert (await remote.post(ADMIN, json={'action': 'revoke', 'worker_id': 'one'})).is_success
         assert not b.scope_for(c.ctx) and not b.can_admit_worker(secret)
         assert not (await register(c, 'one', secret))['accepted']
         assert not WorkerDirectory(b.directory.path.parent).device_for(secret)

@@ -38,7 +38,7 @@
 
 ## Remote Worker 接入
 
-[普通 Remote Worker](../../docs/remote_workers.md) 也可以使用同一个实例地址。SDK 在加密握手后使用 Worker 接入密钥或独立设备凭据申请一次性票据，连接只接收 Worker 协议帧，不能发送浏览器 HTTP 请求或订阅会话。每台通过中继接入的 Worker 占用一个客户端名额。管理新设备接入和凭据只能在 Supervisor 本机进行。
+[普通 Remote Worker](../../docs/remote_workers.md) 也可以使用同一个实例地址。SDK 在加密握手后使用 Worker 接入密钥或独立设备凭据申请一次性票据，连接只接收 Worker 协议帧，不能发送浏览器 HTTP 请求或订阅会话。每台通过中继接入的 Worker 占用一个客户端名额。登录实例后，可在「设置 → 通用 → 远程设备」管理设备接入和凭据。
 
 ## Android 服务器管理
 

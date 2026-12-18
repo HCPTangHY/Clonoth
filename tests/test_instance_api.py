@@ -69,13 +69,32 @@ class InstanceAPITests(unittest.IsolatedAsyncioTestCase):
         jwt = {'Authorization': f'Bearer {token}'}
         self.assertEqual((await self.call('/v1/sessions?channel=web', **jwt))['status'], 200)
         for path in ('/v1/admin/auth/setup', '/v1/admin/instance-access', '/v1/admin/instance-access/rotate',
-                     '/v1/admin/remote-workers', '/v1/admin/remote-workers/rotate', '/v1/admin%2fremote-workers',
                      '/v1/admin%2finstance-access?x=1', '/v1/admin/auth/%73etup'):
             self.assertEqual((await self.call(path, 'POST', **jwt))['status'], 403)
         for path in ('https://example.com/v1/health', '//example.com', '/web/', '/v1/../admin',
                      '/v1/%2e%2e/web', '/v1/%5Cfoo', '/v1/health#bad'):
             self.assertEqual((await self.call(path, **jwt))['status'], 400)
         self.assertEqual((await self.call('/v1/health', 'CONNECT', **jwt))['status'], 405)
+
+    async def test_worker_management_with_authenticated_relay(self):
+        path = '/v1/admin/remote-workers'
+        headers = {'Content-Type': 'application/json'}
+        for auth in ('', 'Bearer machine-only', 'Bearer invalid'):
+            denied = await self.call(path, 'POST', body=b'{"action":"rotate"}', Authorization=auth, **headers)
+            self.assertEqual(denied['status'], 401)
+        headers['Authorization'] = f'Bearer {self.token}'
+        reply = await self.call(path, 'POST', body=b'{"action":"rotate"}', **headers)
+        self.assertEqual(reply['status'], 200)
+        self.assertEqual(reply['headers']['cache-control'], 'no-store')
+        key = json.loads(base64.b64decode(reply['body']))['token']
+        self.assertTrue(key.startswith('cln_join_'))
+        update = await self.call(path, 'POST', body=b'{"action":"settings","enabled":true,"default_mode":"session"}', **headers)
+        self.assertEqual(update['status'], 200)
+        inventory = await self.call('/v1/remote/devices', **headers)
+        devices = json.loads(base64.b64decode(inventory['body']))
+        self.assertTrue(devices['enabled'] and devices['has_key'])
+        self.assertNotIn(key, str(devices))
+        self.assertNotIn('join_hash', devices)
 
     async def test_short_auth_grants_only_for_valid_login_and_web_jwt(self):
         jwt = {'Authorization': f'Bearer {self.token}'}
@@ -85,7 +104,7 @@ class InstanceAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(allowed)
             if path == '/v1/health':
                 self.assertEqual(json.loads(base64.b64decode(reply['body'])), {'status': 'ok'})
-        for path in ('/v1/sessions', '/v1/admin/instance-access', '/v1/admin/auth/setup',
+        for path in ('/v1/sessions', '/v1/admin/instance-access', '/v1/admin/auth/setup', '/v1/admin/remote-workers',
                      '/v1/admin/auth/check?arg=x', '/v1/admin/auth/%63heck'):
             reply, allowed = await self.api.authenticate(self.request(path, **jwt))
             self.assertEqual((reply['status'], allowed), (403, False))

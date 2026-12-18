@@ -45,8 +45,13 @@ class WorkerDirectory:
             pending.unlink(missing_ok=True)
         self.settings, self.records = settings, records
 
-    def configure(self, enabled: bool, default_mode: str) -> None:
-        self._save({**self.settings, 'enabled': enabled, 'default_mode': default_mode}, self.records)
+    def configure(self, enabled: bool | None = None, default_mode: str | None = None) -> None:
+        settings = self.settings.copy()
+        if enabled is not None:
+            settings['enabled'] = enabled
+        if default_mode is not None:
+            settings['default_mode'] = default_mode
+        self._save(settings, self.records)
 
     def rotate(self) -> str:
         token = JOIN + secrets.token_urlsafe(32)
@@ -112,22 +117,17 @@ class WorkerDirectory:
                    'definitions': definitions, 'disabled_tools': sorted(disabled)})
         return issued
 
-    def describe(self, online: dict, local: bool) -> dict:
+    def describe(self, online: dict) -> dict:
         workers = []
         for wid, row in self.records.items():
             live = online.get(wid)
             item = {key: row[key] for key in ('worker_id', 'worker_name', 'namespace', 'transport', 'legacy',
-                    'mode', 'revoked', 'max_concurrency', 'disabled_tools', 'platform', 'version', 'last_seen_at')}
+                    'mode', 'revoked', 'max_concurrency', 'disabled_tools', 'platform', 'version', 'last_seen_at',
+                    'changes', 'definitions', 'revision')}
             item.update(tools=list(row['definitions']), online=live is not None,
-                        running_calls=len(live.running_calls) if live else 0, changes=row['changes'] if local else [])
-            if local:
-                item['definitions'] = row['definitions']
-                item['revision'] = row['revision']
+                        running_calls=len(live.running_calls) if live else 0)
             if live:
                 item['last_seen_at'] = live.last_seen_at.isoformat()
             workers.append(item)
-        result = {'local': local, 'workers': workers}
-        if local:
-            result.update(enabled=self.settings['enabled'], has_key=bool(self.settings['join_hash']),
-                          default_mode=self.settings['default_mode'])
-        return result
+        return {'workers': workers, 'enabled': self.settings['enabled'],
+                'has_key': bool(self.settings['join_hash']), 'default_mode': self.settings['default_mode']}

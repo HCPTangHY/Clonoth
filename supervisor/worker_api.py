@@ -1,13 +1,12 @@
-"""Remote device inventory, local enrollment controls and ordinary Session policy."""
+"""Authenticated device inventory, enrollment controls and ordinary Session policy."""
 from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .admin_api import require_admin_token
-from .instance_host import require_local_settings
 
 
 class _Command(BaseModel):
@@ -16,8 +15,8 @@ class _Command(BaseModel):
 
 class _Settings(_Command):
     action: Literal['settings']
-    enabled: bool
-    default_mode: Literal['session', 'global']
+    enabled: bool | None = None
+    default_mode: Literal['session', 'global'] | None = None
 
 
 class _Rotate(_Command):
@@ -50,15 +49,11 @@ def install_worker_settings(app: FastAPI) -> None:
     auth = [Depends(require_admin_token)]
 
     @app.get('/v1/remote/devices', dependencies=auth)
-    async def devices(request: Request, response: Response):
+    async def devices(response: Response):
         response.headers['Cache-Control'] = 'no-store'
-        try:
-            require_local_settings(request)
-        except HTTPException:
-            return directory.describe(broker.workers_by_id, local=False)
-        return directory.describe(broker.workers_by_id, local=True)
+        return directory.describe(broker.workers_by_id)
 
-    @app.post('/v1/admin/remote-workers', dependencies=[*auth, Depends(require_local_settings)])
+    @app.post('/v1/admin/remote-workers', dependencies=auth)
     async def manage(response: Response, body: Annotated[_Settings | _Rotate | _Disconnect | _Update,
                                                        Body(discriminator='action')]):
         response.headers['Cache-Control'] = 'no-store'
@@ -66,7 +61,11 @@ def install_worker_settings(app: FastAPI) -> None:
             if isinstance(body, _Rotate):
                 return {'ok': True, 'token': directory.rotate()}
             if isinstance(body, _Settings):
-                directory.configure(body.enabled, body.default_mode)
+                # Older clients send both fields. New clients only update the field they edited.
+                changes = body.model_dump(exclude={'action'}, exclude_unset=True)
+                if not changes or None in changes.values():
+                    raise HTTPException(400, '请指定有效的设备接入设置。')
+                directory.configure(**changes)
             else:
                 await broker.manage_device(**body.model_dump())
         except OSError:

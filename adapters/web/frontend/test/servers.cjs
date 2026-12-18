@@ -253,12 +253,12 @@ test('Local runtime waits for unfinished saves, verifies the file and never repl
   assert.equal(writes, 2);
 });
 
-test('Remote Worker enrollment stays local and tool changes require review', async t => {
+test('Remote Worker enrollment uses authenticated controls and tool changes require review', async t => {
   const key = 'fixture-worker-only';
   const worker = { worker_id: 'w', worker_name: 'Image Server', namespace: 'images', online: true, mode: 'session', transport: 'direct',
     tools: ['resize'], disabled_tools: ['resize'], max_concurrency: 2, running_calls: 0, last_seen_at: '', legacy: false, revoked: false,
     revision: 'rev-1', changes: ['resize 已变更'], definitions: { resize: { description: '调整尺寸', input_schema: { type: 'object' } } } };
-  const state = { local: true, workers: [worker], default_mode: 'session', has_key: false, enabled: false };
+  const state = { workers: [worker], default_mode: 'session', has_key: false, enabled: false };
   const actions = [];
   const page = await localSettings(t, (name, route) => {
     if (name === 'admin/instance-access') return route.fulfill({ json: { enabled: true, address: instance, state: 'online' } });
@@ -268,11 +268,15 @@ test('Remote Worker enrollment stays local and tool changes require review', asy
     const action = route.request().postDataJSON();
     actions.push(action);
     if (action.action === 'rotate') state.has_key = true;
-    if (action.action === 'settings') state.enabled = action.enabled;
+    if (action.action === 'settings') {
+      if ('enabled' in action) state.enabled = action.enabled;
+      if ('default_mode' in action) state.default_mode = action.default_mode;
+    }
     if (action.action === 'update') worker.disabled_tools = action.disabled_tools;
     return route.fulfill({ json: { ok: true, token: action.action === 'rotate' ? key : undefined } });
   });
-  const card = page.getByRole('region', { name: 'Remote Worker' });
+  const card = page.getByRole('region', { name: '远程设备' });
+  assert.equal(await page.getByRole('region', { name: '本机 Worker' }).count(), 0);
   await button(card, '生成接入密钥').click();
   assert.equal(await card.getByLabel('Worker 接入密钥').inputValue(), key);
   await page.waitForFunction(value => document.querySelector('[aria-label="Worker 连接地址"]')?.value === value, instance);
@@ -284,6 +288,23 @@ test('Remote Worker enrollment stays local and tool changes require review', asy
   assert.equal(await card.getByLabel('Worker 接入密钥').count(), 0);
   await card.getByRole('switch').click();
   await card.getByRole('switch', { checked: true }).waitFor();
+  assert.deepEqual(actions.at(-1), { action: 'settings', enabled: true });
+  const policy = card.getByRole('combobox', { name: '新设备默认策略' });
+  const confirmations = [];
+  let allowGlobal = false;
+  page.on('dialog', async dialog => {
+    confirmations.push(dialog.message());
+    if (allowGlobal) await dialog.accept();
+    else await dialog.dismiss();
+  });
+  await policy.selectOption('global');
+  assert.equal(confirmations.length, 1);
+  assert.equal(await policy.inputValue(), 'session');
+  assert.deepEqual(actions.at(-1), { action: 'settings', enabled: true });
+  allowGlobal = true;
+  await Promise.all([page.waitForResponse('**/admin/remote-workers'), policy.selectOption('global')]);
+  allowGlobal = false;
+  assert.deepEqual(actions.at(-1), { action: 'settings', default_mode: 'global' });
   await card.locator('summary').filter({ hasText: 'Image Server' }).click();
   const resize = card.getByRole('checkbox', { name: 'resize' });
   assert.equal(await resize.isChecked(), false);
@@ -292,9 +313,14 @@ test('Remote Worker enrollment stays local and tool changes require review', asy
   await resize.check();
   await Promise.all([page.waitForResponse('**/admin/remote-workers'), button(card, '保存设备').click()]);
   assert.deepEqual(actions.at(-1), { action: 'update', worker_id: 'w', revision: 'rev-1', mode: 'session', max_concurrency: 2, disabled_tools: [] });
-  state.local = false;
+  const saved = actions.length;
+  await card.getByRole('combobox', { name: '使用策略', exact: true }).selectOption('global');
+  await button(card, '保存设备').click();
+  assert.equal(confirmations.length, 3);
+  assert.equal(actions.length, saved);
+  delete state.enabled;
   await button(card, '刷新设备').click();
-  await card.getByText(/仅可在调度器本机/).waitFor();
+  await card.getByText(/请更新服务器以管理远程设备/).waitFor();
   assert.equal(await card.getByRole('switch').count(), 0);
   assert.equal(await resize.isDisabled(), true);
   assert.equal(await button(card, '撤销凭据').count(), 0);

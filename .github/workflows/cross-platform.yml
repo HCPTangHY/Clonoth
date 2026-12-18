@@ -37,7 +37,7 @@ jobs:
           export NODE_PATH="$RUNNER_TEMP/browser/node_modules"
           export CHROMIUM_PATH="$(command -v google-chrome)"
           node ../../desktop/test_chooser.cjs
-          node --test test/android.cjs test/standalone.cjs test/timeline.cjs
+          node --test test/android.cjs test/servers.cjs test/standalone.cjs test/timeline.cjs
 
   core-tests:
     strategy:

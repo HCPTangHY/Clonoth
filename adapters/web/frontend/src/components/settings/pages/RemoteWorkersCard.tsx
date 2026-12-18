@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { serverAddress } from '../../../api/serverAddress';
-import { remoteOrigin, standalone } from '../../../api/connection';
+import { remoteOrigin, serverOrigin, standalone } from '../../../api/connection';
 import { instanceAccess, manageWorker, remoteDevices, type DeviceList, type RemoteDevice, type WorkerAction, type WorkerPolicy } from '../../../api/supervisorClient';
 import { Button } from '../../common';
 
@@ -9,9 +9,11 @@ const policies = { session: '按会话启用', global: '全局启用', disabled:
 const localPage = typeof location !== 'undefined' && !standalone && !remoteOrigin && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
 
 function EnrollmentKey({ token, close }: { token: string; close: () => void }) {
-  const [address, setAddress] = useState('');
+  const [address, setAddress] = useState(serverOrigin.startsWith('https://') ? serverOrigin : '');
   const [message, setMessage] = useState('');
   useEffect(() => {
+    // Only the local instance settings endpoint can suggest an alternate relay address.
+    if (!localPage) return;
     let live = true;
     void instanceAccess().then(info => {
       if (live && info.enabled) setAddress(current => current || info.address);
@@ -53,6 +55,7 @@ function DeviceSettings({ worker, manage, busy }: {
   const editable = manage && !worker.revoked;
   const worker_id = worker.worker_id;
   const save = () => {
+    if (mode === 'global' && worker.mode !== mode && !window.confirm('全局启用后，所有继承默认设置的会话都可使用此设备已启用的工具，包括已授权的文件访问。确认启用吗？')) return;
     if (mode === 'disabled' && worker.mode !== mode && !window.confirm('禁用后会断开此设备，并拒绝它重新连接。继续吗？')) return;
     manage?.({ action: 'update', worker_id, revision: worker.revision ?? '', mode, disabled_tools: disabled, max_concurrency: Number(limit) });
   };
@@ -109,7 +112,8 @@ export function RemoteWorkersCard() {
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [refresh, setRefresh] = useState(0);
-  const local = localPage && list?.local === true;
+  // Older servers may only return the device list, without management settings.
+  const canManage = typeof list?.enabled === 'boolean';
   useEffect(() => {
     if (busy) return;
     let live = true;
@@ -128,7 +132,11 @@ export function RemoteWorkersCard() {
   }, [busy, refresh]);
 
   async function change(action: WorkerAction) {
-    if (busy || !local) return;
+    if (busy || !canManage || !list) return;
+    if (action.action === 'settings') {
+      const global = 'default_mode' in action ? action.default_mode === 'global' : action.enabled && list.default_mode === 'global';
+      if (global && !window.confirm('新接入的设备将默认对所有继承默认设置的会话开放。确认使用全局策略吗？')) return;
+    }
     if (action.action === 'rotate') {
       if (list.has_key && !window.confirm('重新生成后，旧接入密钥立即失效。已注册的设备不受影响。继续吗？')) return;
       setToken('');
@@ -143,25 +151,28 @@ export function RemoteWorkersCard() {
     finally { setBusy(false); }
   }
 
-  return <section aria-label="Remote Worker" className="mb-4 min-w-0 space-y-3 border border-[var(--duties-border)] p-4 text-sm leading-relaxed">
+  return <section aria-label="远程设备" className="mb-4 min-w-0 space-y-3 border border-[var(--duties-border)] p-4 text-sm leading-relaxed">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="font-mono text-xs uppercase tracking-widest text-[var(--duties-tertiary)]">Remote Worker</h3>
+      <div>
+        <h3 className="font-mono text-xs tracking-widest text-[var(--duties-tertiary)]">远程设备</h3>
+        {list && <p className="mt-1">已注册 {list.workers.length} 台 · {list.workers.filter(w => w.online).length} 台在线</p>}
+      </div>
       <Button disabled={busy} onClick={() => setRefresh(n => n + 1)}>刷新设备</Button>
     </div>
     {error && <p role="alert" className="text-red-500">{error}</p>}
     {!list && !error && <div className="h-10 animate-pulse bg-[var(--duties-muted)]" aria-label="正在读取远程设备" />}
-    {local && <>
+    {list && canManage && <>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span>允许新设备接入</span>
         <Button role="switch" aria-label="允许新设备接入" aria-checked={!!list.enabled} disabled={busy}
-          variant={list.enabled ? 'primary' : 'ghost'} onClick={() => change({ action: 'settings', enabled: !list.enabled, default_mode: list.default_mode || 'session' })}>
+          variant={list.enabled ? 'primary' : 'ghost'} onClick={() => change({ action: 'settings', enabled: !list.enabled })}>
           {list.enabled ? '已开启' : '已关闭'}
         </Button>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <label className="flex flex-wrap items-center gap-2">新设备默认策略
+        <label className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto">新设备默认策略
           <select className={field} value={list.default_mode || 'session'} disabled={busy}
-            onChange={event => change({ action: 'settings', enabled: !!list.enabled, default_mode: event.target.value === 'global' ? 'global' : 'session' })}>
+            onChange={event => change({ action: 'settings', default_mode: event.target.value === 'global' ? 'global' : 'session' })}>
             <option value="session">按会话启用</option><option value="global">全局启用</option>
           </select>
         </label>
@@ -172,15 +183,14 @@ export function RemoteWorkersCard() {
     </>}
     {message && <p role="status">{message}</p>}
     {list && <>
-      {!local && <p className="text-xs text-[var(--duties-secondary)]">仅可在调度器本机管理设备和密钥。</p>}
-      <p>已注册 {list.workers.length} 台 · {list.workers.filter(w => w.online).length} 台在线</p>
+      {!canManage && <p className="text-xs text-[var(--duties-secondary)]">请更新服务器以管理远程设备。</p>}
       {list.workers.map(w => <details key={w.worker_id} className="min-w-0 border-t border-[var(--duties-border)]">
         <summary className="cursor-pointer break-all py-3 hover:text-[var(--duties-secondary)]">
           <strong>{w.worker_name}</strong> · {w.revoked ? '已撤销' : w.online ? '在线' : '离线'}
           <span className="mt-1 block pl-4 text-xs text-[var(--duties-secondary)]">{w.namespace} · {w.tools.length} 个工具 · {policies[w.mode]}</span>
         </summary>
         <DeviceSettings key={w.revision ?? w.worker_id}
-          worker={w} manage={local ? change : undefined} busy={busy} />
+          worker={w} manage={canManage ? change : undefined} busy={busy} />
       </details>)}
     </>}
   </section>;

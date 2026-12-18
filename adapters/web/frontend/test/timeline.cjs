@@ -112,7 +112,7 @@ test('Session remote devices preserve offline choices, replace namespace peers a
     } else if (url.pathname === '/v1/sessions/a/workspace') {
       await route.fulfill({ json: { name: 'clonoth' } });
     } else if (url.pathname === '/v1/remote/devices') {
-      await route.fulfill({ json: { workers, local: false } });
+      await route.fulfill({ json: { workers, enabled: false, has_key: false, default_mode: 'session' } });
     } else if (url.pathname === '/v1/sessions/a/remote_worker_override') {
       const request = route.request();
       if (request.method() === 'PUT') selection = request.postDataJSON();

@@ -13,7 +13,7 @@ from .admin_api import get_web_auth
 _MAX_MESSAGE = 32 * 1024 * 1024
 _MAX_REQUESTS = 16
 _PUBLIC = {('GET', '/v1/health'), ('GET', '/v1/admin/auth/status'), ('POST', '/v1/admin/auth/login')}
-_LOCAL = ('/v1/admin/auth/setup', '/v1/admin/instance-access', '/v1/admin/remote-workers')
+_LOCAL = ('/v1/admin/auth/setup', '/v1/admin/instance-access')
 _REQUEST_HEADERS = {'authorization', 'content-type', 'accept', 'range'}
 _RESPONSE_HEADERS = {'content-type', 'content-disposition', 'content-length', 'content-range', 'accept-ranges', 'cache-control'}
 # Keep all relay logins in one rate-limit bucket, separate from local operators.
