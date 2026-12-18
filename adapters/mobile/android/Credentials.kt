@@ -12,11 +12,11 @@ import javax.crypto.spec.GCMParameterSpec
 
 // The WebView receives the current credential only in memory. Bind each
 // ciphertext to its server so moving a preference cannot move a login.
-class Credentials(context: Context) {
-    private val prefs = context.getSharedPreferences("credentials", Context.MODE_PRIVATE)
+class Credentials(context: Context, private val worker: Boolean = false) {
+    private val prefs = context.getSharedPreferences(if (worker) "worker-credentials" else "credentials", Context.MODE_PRIVATE)
     private val key by lazy {
         val provider = "AndroidKeyStore"
-        val alias = "clonoth-login"
+        val alias = if (worker) "clonoth-worker" else "clonoth-login"
         val store = KeyStore.getInstance(provider).apply { load(null) }
         store.getKey(alias, null) as? SecretKey ?: KeyGenerator.getInstance("AES", provider).run {
             init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)

@@ -191,6 +191,7 @@ export function serializeNodeConfig(raw: string, form: NodeConfigFormState): str
 // ==================== Runtime Config ====================
 
 function normalizeRuntimeToolMode(value: string, fallback: RuntimeToolMode = 'json'): RuntimeToolMode {
+  if (value === 'fake_native') return 'fake-native';
   return value === 'native' || value === 'fake-native' || value === 'json' ? value : fallback;
 }
 
@@ -198,11 +199,25 @@ function normalizeOutputMode(value: string): OutputMode {
   return value === 'tool_only' ? 'tool_only' : 'hybrid';
 }
 
+// A broken file must never become an editable form full of defaults.
+function runtimeSections(raw: string) {
+  const mapping = (value: unknown, path: string): Record<string, any> => {
+    if (value === undefined) return {};
+    if (!value || typeof value !== 'object' || Array.isArray(value) || value instanceof Date) {
+      throw new Error(`${path} 格式错误，请在「高级配置」中检查 runtime.yaml。`);
+    }
+    return value;
+  };
+  let parsed: unknown;
+  try { parsed = yaml.load(raw); }
+  catch { throw new Error('无法解析 runtime.yaml，请在「高级配置」中检查 YAML 格式。'); }
+  const doc = mapping(parsed, 'runtime.yaml');
+  const engine = mapping(doc.engine, 'engine');
+  return { doc, engine, retry: mapping(engine.retry, 'engine.retry'), compact: mapping(engine.compact, 'engine.compact') };
+}
+
 export function parseRuntimeConfig(raw: string): RuntimeConfigFormState {
-  const doc = safeLoad(raw);
-  const engine = doc.engine && typeof doc.engine === 'object' && !Array.isArray(doc.engine) ? doc.engine as Record<string, any> : {};
-  const retry = engine.retry && typeof engine.retry === 'object' && !Array.isArray(engine.retry) ? engine.retry as Record<string, any> : {};
-  const compact = engine.compact && typeof engine.compact === 'object' && !Array.isArray(engine.compact) ? engine.compact as Record<string, any> : {};
+  const { engine, retry, compact } = runtimeSections(raw);
   return {
     max_steps: engine.max_steps === undefined ? '' : String(engine.max_steps),
     streaming: engine.streaming !== false,
@@ -222,10 +237,7 @@ function applyNumberField(target: Record<string, any>, key: string, value: strin
 }
 
 export function serializeRuntimeConfig(raw: string, form: RuntimeConfigFormState): string {
-  const doc = safeLoad(raw);
-  const engine = doc.engine && typeof doc.engine === 'object' && !Array.isArray(doc.engine) ? doc.engine as Record<string, any> : {};
-  const retry = engine.retry && typeof engine.retry === 'object' && !Array.isArray(engine.retry) ? engine.retry as Record<string, any> : {};
-  const compact = engine.compact && typeof engine.compact === 'object' && !Array.isArray(engine.compact) ? engine.compact as Record<string, any> : {};
+  const { doc, engine, retry, compact } = runtimeSections(raw);
   applyNumberField(engine, 'max_steps', form.max_steps);
   engine.streaming = form.streaming;
   applyNumberField(retry, 'max_retries', form.retry_max_retries);
@@ -236,9 +248,6 @@ export function serializeRuntimeConfig(raw: string, form: RuntimeConfigFormState
   engine.tool_mode = normalizeRuntimeToolMode(form.tool_mode);
   engine.output_mode = normalizeOutputMode(form.output_mode);
   doc.engine = engine;
-  delete doc.entry_node_id;
-  delete doc.tool_mode;
-  delete doc.max_concurrent_tasks;
   return safeDump(doc);
 }
 

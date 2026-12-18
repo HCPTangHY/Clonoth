@@ -66,7 +66,7 @@ Engine 包含记忆提取、记忆存储、上下文压缩和轮次摘要相关�
 | `skills/` | 技能定义，用于向模型注入领域能力和行为规则。 |
 | `plugins/` | 外部 Hook 插件目录。 |
 | `adapters/` | 平台适配器（Discord、QQ/OneBot、Web 前端）。 |
-| `remote_worker_sdk/` | 远程 Worker SDK，用于将工具执行卸载到远程机器。 |
+| `remote_worker_sdk/` | [远程 Worker 配置与接入](docs/remote_workers.md)，可直连或复用现有 `cln3` 中继。 |
 | `config/` | 运行时、节点、工作流和模型路由配置。 |
 | `docs/` | 架构设计、集成说明和演进文档。 |
 

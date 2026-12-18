@@ -219,6 +219,23 @@ class AdminConfigRouteTests(unittest.TestCase):
             200,
         )
 
+    def test_runtime_rejects_a_stale_window_without_resetting_saved_parameters(self) -> None:
+        from clonoth_runtime import load_runtime_config
+        path = self.ws / 'config/runtime.yaml'
+        original = 'engine:\n  max_steps: 64\n'
+        changed = 'engine:\n  max_steps: 123\n  streaming: false\n'
+        path.write_text(original, encoding='utf-8')
+        url = '/v1/admin/config/runtime/raw'
+        saved = self.client.put(url, headers=self.jwt_hdr, json={'previous': original, 'content': changed})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        stale = self.client.put(url, headers=self.jwt_hdr, json={'previous': original, 'content': original})
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(self.client.get(url, headers=self.jwt_hdr).json()['content'], changed)
+        self.assertEqual(path.read_text(encoding='utf-8'), changed)
+        engine = load_runtime_config(self.ws)['engine']
+        self.assertEqual(engine['max_steps'], 123)
+        self.assertFalse(engine['streaming'])
+
     def test_web_session_manages_config_runtime_policy_and_tools(self) -> None:
         self.assertEqual(
             self.client.put("/v1/admin/config/config/raw", headers=self.jwt_hdr, json={"content": "version: 1\n"}).status_code,

@@ -6,8 +6,8 @@ import {
   checkAdminAuth, getAppConfig, getAuthStatus, getNodes, getProviders,
   loginWithCredentials, setupAuth,
 } from '../../api/supervisorClient';
-import { android } from '../../api/android';
-import { desktopWindowId, tokenKey } from '../../api/connection';
+import { clientLabel, remoteOrigin, desktopWindowId, tokenKey } from '../../api/connection';
+import { isInstance } from '../../api/instance';
 import { useSettingsStore } from '../../store/settingsStore';
 import { Button } from '../common';
 import { ServerPicker } from './ServerPicker';
@@ -156,7 +156,7 @@ export const LoginPage = () => {
             <img src={`${import.meta.env.BASE_URL}logo-sm.jpg`} alt="Clonoth" className="h-11 w-11 rounded-lg" />
             <div>
               <h1 className="font-mono text-xl font-semibold tracking-[-0.04em]">Clonoth</h1>
-              <p className="text-[0.6rem] text-[var(--duties-tertiary)]">{android ? 'Android 远程客户端' : '调度器网页界面'}</p>
+              <p className="text-[0.6rem] text-[var(--duties-tertiary)]">{clientLabel}</p>
             </div>
           </div>
 
@@ -228,13 +228,13 @@ export const LoginPage = () => {
               <Button className="w-full" disabled={loading} onClick={handleJwtLogin} variant="primary">
                 {loading ? '正在验证…' : '登录'}
               </Button>
-              <button
+              {!isInstance(remoteOrigin) && <button
                 className="w-full text-center text-[0.65rem] text-[var(--duties-tertiary)] hover:text-[var(--duties-text)] transition-colors mt-1"
                 onClick={() => { setMode('token'); setError(''); }}
                 type="button"
               >
                 Token 登录 →
-              </button>
+              </button>}
             </div>
           )}
 

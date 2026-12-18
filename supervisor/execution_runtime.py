@@ -232,16 +232,18 @@ class ExecutionRuntime:
             return {**info, "task_id": task_id, "is_system_task": bool(task.input.get("_system_task")),
                     "node_id": task.node_id, "execution_id": task.execution_id}
 
-    def remote_task_session(self, context: dict, allowed_nodes: frozenset[str]) -> tuple[str, int] | None:
-        """Resolve a live claim to its user session using only Supervisor routing facts."""
+    def remote_task_session(self, context: dict, allowed_nodes: frozenset[str] | None) -> tuple[str, int] | None:
+        """Resolve a live claim. Only managed device plugins require an extra node allow-list."""
         with self.transaction():
             tid = context.get("task_id")
             task = self.state.tasks.get(tid) if isinstance(tid, str) else None
             if (not task or not task.execution_id or task.execution_id != context.get("execution_id")
                     or not task.worker_id or task.worker_id != context.get("worker_id")
-                    or task.session_generation != context.get("session_generation")
+                    or type(context.get("session_generation")) is not int
+                    or task.session_generation != context["session_generation"]
                     or task.status != TaskStatus.running or task.cancel_requested
-                    or task.input.get("_system_task") or task.node_id not in allowed_nodes):
+                    or task.input.get("_system_task")
+                    or (allowed_nodes is not None and task.node_id not in allowed_nodes)):
                 return None
             sid = self.state._route_session_id_for_session_locked(task.session_id)
             if sid != context.get("session_id") or self.state.is_task_cancelled(tid):

@@ -23,10 +23,13 @@ import { useChatStore } from '../../store/chatStore';
 import { useSettingsStore } from '../../store/settingsStore';
 import { useViewStore } from '../../store/viewStore';
 import { Button } from '../common';
+import { SessionWorkers } from './SessionWorkers';
 
 interface SessionConfigPanelProps {
   sessionId: string;
-  focus?: 'default' | 'node' | 'model' | 'workspace';
+  inModal?: boolean;
+  keepWorkersMounted?: boolean;
+  focus?: 'default' | 'node' | 'model' | 'workspace' | 'workers';
 }
 
 interface SessionModelEdit {
@@ -114,7 +117,7 @@ function inheritedSourceLabel(source: 'session' | 'node' | 'global' | 'default',
   return '（默认）';
 }
 
-export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConfigPanelProps) => {
+export const SessionConfigPanel = ({ sessionId, focus = 'default', inModal = false, keepWorkersMounted = false }: SessionConfigPanelProps) => {
   const sid = safeSessionId(sessionId);
   const {
     adminToken,
@@ -169,6 +172,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
     // previous conversation would be misleading. How: reload active node, public
     // config, available nodes, global secret summary, and provider override when
     // possible. Purpose: the panel always describes the selected session.
+    // Switching sections in the modal must not reload and erase an unsaved draft.
     let cancelled = false;
     if (sid) {
       setSessionProviderOverride(null);
@@ -410,10 +414,10 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
   };
 
   return (
-    <section aria-label="会话配置面板" className="flex h-full min-h-0 flex-col overflow-y-auto p-3">
-      <div className="mb-3 flex items-center justify-between">
+    <section aria-label="会话配置面板" className={inModal ? 'px-3 pb-3' : 'flex h-full min-h-0 flex-col overflow-y-auto p-3'}>
+      {!inModal && <div className="mb-3 flex items-center justify-between">
         <h2 className="font-mono text-[0.65rem] font-semibold uppercase tracking-[0.16em] text-[var(--duties-tertiary)]">会话配置</h2>
-        {focus !== 'default' && (
+        {focus !== 'default' && focus !== 'workers' && (
           <button
             className="text-[0.65rem] text-[var(--duties-tertiary)] hover:text-[var(--duties-text)]"
             onClick={() => {
@@ -429,10 +433,10 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
             返回
           </button>
         )}
-      </div>
+      </div>}
 
       {(focus === 'default' || focus === 'node') && (
-        <details className="mb-3 group">
+        <details className="my-3 group">
           <summary className="flex cursor-pointer list-none items-center justify-between gap-2 border border-[var(--duties-border)] px-2.5 py-1.5 text-[0.68rem] text-[var(--duties-secondary)] hover:border-[var(--duties-text)] [&::-webkit-details-marker]:hidden">
             <span className="min-w-0 truncate font-mono">
               会话：{shortSessionId(sid)}
@@ -459,7 +463,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
       )}
 
       {(focus === 'default' || focus === 'node') && (
-        <div className={`mb-3 border p-2.5 ${focus === 'node' ? 'border-[var(--duties-text)]' : 'border-[var(--duties-border)]'}`}>
+        <div className={`mb-3 ${inModal ? '' : 'border border-[var(--duties-border)] p-2.5'}`}>
           <div className="mb-2 flex items-start justify-between gap-2">
             <div className="min-w-0">
               <p className="font-mono text-[0.58rem] uppercase tracking-[0.18em] text-[var(--duties-tertiary)]">活动节点</p>
@@ -486,7 +490,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
       )}
 
       {(focus === 'default' || focus === 'model') && (
-        <div className={`border p-2.5 ${focus === 'model' ? 'border-[var(--duties-text)]' : 'border-[var(--duties-border)]'}`}>
+        <div className={inModal ? 'pt-3' : `border p-2.5 ${focus === 'model' ? 'border-[var(--duties-text)]' : 'border-[var(--duties-border)]'}`}>
           <div className="mb-2 flex items-start justify-between gap-2">
             <div className="min-w-0">
               <p className="font-mono text-[0.58rem] uppercase tracking-[0.18em] text-[var(--duties-tertiary)]">会话模型</p>
@@ -559,8 +563,14 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
         </div>
       )}
 
+      {sid && (focus === 'default' || keepWorkersMounted) && (
+        <div hidden={focus !== 'default' && focus !== 'workers'}>
+          <SessionWorkers key={sid} sessionId={sid} />
+        </div>
+      )}
+
       {(focus === 'default' || focus === 'workspace') && (
-        <div className={`mt-3 border p-2.5 ${focus === 'workspace' ? 'border-[var(--duties-text)]' : 'border-[var(--duties-border)]'}`}>
+        <div className={inModal ? 'pt-3' : 'mt-3 border border-[var(--duties-border)] p-2.5'}>
           <div className="mb-2 flex items-start justify-between gap-2">
             <div className="min-w-0">
               <p className="font-mono text-[0.58rem] uppercase tracking-[0.18em] text-[var(--duties-tertiary)]">工作区</p>

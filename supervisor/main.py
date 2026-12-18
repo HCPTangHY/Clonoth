@@ -76,12 +76,17 @@ def _ensure_web_frontend(workspace_root: Path, log_func) -> None:
 
 
 def _ensure_default_data_configs(workspace_root: Path, data_dir: Path, log_func) -> None:
-    """Copy config.example.yaml into data/config.yaml on a fresh install when absent.
+    """Seed missing application settings. Never replace a portable installation's runtime file.
 
     Note: data/policy.yaml is intentionally NOT copied from policy.example.yaml because
     PolicyEngine.__init__ self-seeds the authoritative hardened _default_policy_dict().
     """
     data_dir.mkdir(parents=True, exist_ok=True)
+    template = workspace_root / 'config/runtime.example.yaml'
+    if template.is_file() and not (workspace_root / 'config/runtime.yaml').exists():
+        from .runtime_config import write_raw
+        write_raw(workspace_root, template.read_text(encoding='utf-8'))
+
     src = workspace_root / "config.example.yaml"
     dst = data_dir / "config.yaml"
     if not dst.exists() and src.is_file():

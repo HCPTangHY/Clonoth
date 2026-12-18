@@ -16,7 +16,7 @@ const sessions = ['a', 'b', 'c'].map((id, i) => ({
 const user = id => ({ role: 'user', content: `message #${id}`, created_at: now, id: `user${id}` });
 const sample = { index: 0, name: 'sample_tool', id: 'xyz' };
 
-async function open(t, rows, intercept, { site = 'http://127.0.0.1:59600', server = '', desktop = false, windowId = '' } = {}) {
+async function open(t, rows, intercept, { site = 'http://127.0.0.1:59600', server = '', desktop = false, windowId = '', viewport = { width: 1500, height: 850 } } = {}) {
   const assets = server ? path.resolve(__dirname, '../dist-standalone') : root;
   const base = server ? '/' : '/web/';
   // Use a fresh, dedicated Chromium instance for visibility testing. Playwright's
@@ -26,7 +26,7 @@ async function open(t, rows, intercept, { site = 'http://127.0.0.1:59600', serve
     : await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium' });
   t.after(() => browser.close());
   const context = endpoint ? browser.contexts()[0]
-    : await browser.newContext({ viewport: { width: 1500, height: 850 }, acceptDownloads: true });
+    : await browser.newContext({ viewport, acceptDownloads: true });
   const page = await context.newPage();
   if (endpoint) t.after(() => page.close().catch(() => {}));
   const errors = [];
@@ -102,6 +102,84 @@ async function open(t, rows, intercept, { site = 'http://127.0.0.1:59600', serve
   return { page, send, browser };
 }
 
+test('Session remote devices preserve offline choices, replace namespace peers and restore defaults', async t => {
+  const worker = (worker_id, namespace, mode = 'session') => ({ worker_id, worker_name: worker_id, namespace, mode, online: worker_id !== 'offline' });
+  const workers = [worker('offline', 'images'), worker('new-pc', 'images'), worker('nas', 'files'), worker('blocked', 'test', 'disabled')];
+  let selection = { mode: 'custom', workers: ['offline'] };
+  const { page } = await open(t, [user(1)], async (route, url) => {
+    if (url.pathname === '/v1/sessions/a/active_node') {
+      await route.fulfill({ json: { node_id: 'bootstrap.coder', effective_model: 'gpt-6.3-astra-high' } });
+    } else if (url.pathname === '/v1/sessions/a/workspace') {
+      await route.fulfill({ json: { name: 'clonoth' } });
+    } else if (url.pathname === '/v1/remote/devices') {
+      await route.fulfill({ json: { workers, local: false } });
+    } else if (url.pathname === '/v1/sessions/a/remote_worker_override') {
+      const request = route.request();
+      if (request.method() === 'PUT') selection = request.postDataJSON();
+      if (request.method() === 'DELETE') selection = { mode: 'inherit', workers: [] };
+      await route.fulfill({ json: selection });
+    } else return false;
+    return true;
+  }, { viewport: { width: 390, height: 844 } });
+  const summary = page.getByRole('group', { name: '会话配置' });
+  await summary.getByText('gpt-6.3-astra-high').waitFor();
+  assert.ok(await summary.evaluate(el => [el, ...el.querySelectorAll('button')].every(node => {
+    const style = getComputedStyle(node);
+    return style.borderRadius === '0px' && style.borderWidth === '0px'
+      && style.backgroundColor === 'rgba(0, 0, 0, 0)' && style.boxShadow === 'none';
+  })));
+  const badge = page.locator('header').getByTitle('左键打开文件树 · 右键编辑工作区');
+  assert.equal(await badge.evaluate(el => getComputedStyle(el).borderRadius), '0px');
+  let headerHeight;
+  for (const width of [320, 360, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    const metrics = await summary.evaluate(el => ({
+      height: el.closest('header').clientHeight,
+      singleLine: el.scrollWidth <= el.clientWidth && el.clientHeight < 25,
+      readable: [...el.querySelectorAll('button span')].every(s => s.scrollWidth <= s.clientWidth),
+    }));
+    headerHeight ??= metrics.height;
+    assert.equal(metrics.height, headerHeight);
+    assert.ok(metrics.singleLine);
+    if (width >= 360) assert.ok(metrics.readable);
+  }
+  await summary.getByRole('button', { name: '会话配置 · 模型' }).click();
+  const panel = page.getByRole('dialog', { name: '会话配置' });
+  const tab = name => panel.getByRole('button', { name, exact: true });
+  assert.equal(await tab('模型').getAttribute('aria-pressed'), 'true');
+  await tab('工作区').click();
+  const workspace = panel.getByPlaceholder('clonoth', { exact: true });
+  await workspace.fill('unsaved-workspace');
+  await tab('节点').click();
+  await tab('工作区').click();
+  assert.equal(await workspace.inputValue(), 'unsaved-workspace');
+  await panel.getByRole('button', { name: '关闭会话配置' }).click();
+  await summary.getByRole('button', { name: '会话配置 · 节点' }).click();
+  assert.equal(await tab('节点').getAttribute('aria-pressed'), 'true');
+  await tab('设备').click();
+  const choose = id => panel.getByRole('checkbox', { name: new RegExp(id) });
+  assert.equal(await choose('offline').isChecked(), true);
+  assert.equal(await choose('blocked').count(), 0);
+  await choose('new-pc').check();
+  await tab('模型').click();
+  await tab('设备').click();
+  assert.ok(await choose('new-pc').isChecked());
+  assert.equal(await choose('offline').isChecked(), false);
+  await choose('nas').check();
+  const save = async name => {
+    await Promise.all([page.waitForResponse('**/sessions/a/remote_worker_override'), panel.getByRole('button', { name }).click()]);
+    await panel.getByText(/已保存。请在新任务中/).waitFor();
+  };
+  await save('保存设备设置');
+  assert.deepEqual(selection, { mode: 'custom', workers: ['new-pc', 'nas'] });
+  await panel.getByLabel('会话设备策略').selectOption('disabled');
+  await save('保存设备设置');
+  assert.deepEqual(selection, { mode: 'disabled', workers: [] });
+  await save('恢复默认');
+  assert.deepEqual(selection, { mode: 'inherit', workers: [] });
+  assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
+});
+
 test('desktop alerts on blur and minimize with browser notifications off', async t => {
   const { page, send } = await open(t, [user(1)], null, { desktop: true, windowId: 'flash' });
   await page.waitForFunction(() => window.calls.some(([key,,, sid]) => key === 'context' && sid === 'a'));
@@ -141,8 +219,12 @@ test('desktop connection menu stays above chat outside the sidebar', async t => 
   const { page } = await open(t, [user(1)], null, { desktop: true, windowId: 'one' });
   await page.getByRole('button', { name: /^服务器连接，/ }).click();
   const menu = page.getByRole('group', { name: '服务器连接' });
-  const button = menu.getByRole('region', { name: '远程服务' }).getByRole('button', { name: '当前窗口打开' });
+  const remote = menu.getByRole('region', { name: '远程服务' });
+  const button = remote.getByRole('button', { name: '当前窗口打开' });
   await button.waitFor();
+  assert.ok(await remote.getByRole('button', { name: '新窗口打开' }).isVisible());
+  assert.ok(await menu.evaluate(el => [el, ...el.querySelectorAll('button')]
+    .every(node => getComputedStyle(node).borderRadius === '0px')));
   const covered = await menu.evaluate(el => {
     const { right, top, bottom } = el.getBoundingClientRect();
     const x = right - 8;
@@ -319,6 +401,92 @@ test('offscreen previews wait, failed live images can retry, downloads require a
   await page.locator('figure').filter({ hasText: 'old.jpg' }).scrollIntoViewIfNeeded();
   await page.waitForFunction(() => document.querySelector('img[alt="old.jpg"]')?.naturalWidth > 0);
 });
+
+test('draft and linked Markdown images open in place on narrow screens', async t => {
+  const { page, send } = await open(t, [user(1)], null, { viewport: { width: 360, height: 720 } });
+  const original = await readFile(path.join(root, 'logo-sm.jpg'));
+  await page.locator('input[type=file]').first().setInputFiles({ name: 'draft.jpg', mimeType: 'image/jpeg', buffer: original });
+  await page.getByAltText('draft.jpg').click();
+  const dialog = page.getByRole('dialog', { name: '图片预览' });
+  const image = dialog.locator('img');
+  await dialog.getByRole('button', { name: '保存原图' }).waitFor();
+  const width = (await image.boundingBox()).width;
+  await image.click();
+  await page.waitForFunction(w => document.querySelector('dialog img').width >= w * 1.9, width);
+  const [download] = await Promise.all([page.waitForEvent('download'), dialog.getByRole('button', { name: '保存原图' }).click()]);
+  assert.deepEqual(await readFile(await download.path()), original);
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '移除附件 draft.jpg' }).click();
+  const before = page.url();
+  send('intermediate_reply', { text: '[![正文图片](/web/logo-sm.jpg)](https://example.org/)' });
+  await page.getByAltText('正文图片').click();
+  await dialog.waitFor();
+  assert.equal(page.url(), before);
+  await dialog.getByRole('button', { name: '关闭预览' }).click();
+});
+
+for (const desktop of [false, true]) {
+  test(`image preview copies PNG and saves the original JPEG in chat (${desktop ? 'desktop' : 'web'})`, async t => {
+    const original = await readFile(path.join(root, 'logo-sm.jpg'));
+    const ticket = 'p'.repeat(43);
+    const { page, send } = await open(t, [user(1)], async (route, url) => {
+      if (url.pathname.endsWith('/file')) {
+        await route.fulfill({ contentType: 'image/jpeg', body: original });
+      } else if (url.pathname.endsWith('/download-ticket')) {
+        assert.deepEqual(route.request().postDataJSON(), { name: 'photo.jpg' });
+        await route.fulfill({ json: { ticket } });
+      } else if (url.pathname === '/v1/attachments/download') {
+        assert.equal(route.request().postData(), `ticket=${ticket}`);
+        await route.fulfill({ headers: { 'Content-Disposition': 'attachment; filename="photo.jpg"' }, body: original });
+      } else return;
+      return true;
+    }, { desktop });
+    const chat = page.url();
+    let popups = 0;
+    page.on('popup', () => popups++);
+    await page.evaluate(desktop => {
+      navigator.clipboard.write = async ([item]) => {
+        const png = await item.getType('image/png');
+        window.pngHeader = [...new Uint8Array(await png.slice(0, 8).arrayBuffer())];
+      };
+      if (desktop) window.showSaveFilePicker = async ({ suggestedName }) => {
+        const dir = await navigator.storage.getDirectory();
+        return dir.getFileHandle(suggestedName, { create: true });
+      };
+    }, desktop);
+    send('intermediate_reply', { text: 'photo', attachments: [
+      { path: 'data/attachments/a/photo.jpg', name: 'photo.jpg', type: 'image' },
+    ] });
+    const thumbnail = page.getByAltText('photo.jpg', { exact: true });
+    const dialog = page.getByRole('dialog', { name: '图片预览' });
+    await thumbnail.click();
+    await dialog.getByRole('button', { name: '复制图片' }).click();
+    assert.ok(await dialog.evaluate(el => [el, ...el.querySelectorAll('footer, button')]
+      .every(item => getComputedStyle(item).borderRadius === '0px')));
+    await page.waitForFunction(() => window.pngHeader);
+    assert.deepEqual(await page.evaluate(() => window.pngHeader), [137, 80, 78, 71, 13, 10, 26, 10]);
+    const save = dialog.getByRole('button', { name: '保存原图' });
+    if (desktop) {
+      await save.click();
+      await page.waitForFunction(async size => {
+        const dir = await navigator.storage.getDirectory();
+        const handle = await dir.getFileHandle('photo.jpg').catch(() => null);
+        return handle && (await handle.getFile()).size === size;
+      }, original.length);
+    } else {
+      const [download] = await Promise.all([page.waitForEvent('download'), save.click()]);
+      assert.deepEqual(await readFile(await download.path()), original);
+    }
+    await dialog.getByRole('button', { name: '关闭预览' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    await thumbnail.click();
+    await dialog.waitFor();
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(page.url(), chat);
+    assert.equal(popups, 0);
+  });
+}
 
 for (const standalone of [false, true]) {
   test(`browser starts downloading before the body finishes (${standalone ? 'standalone' : 'bundled'})`, async t => {

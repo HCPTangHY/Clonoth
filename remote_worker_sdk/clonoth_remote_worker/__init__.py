@@ -7,13 +7,19 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-import websockets
+from ._credentials import Credentials
+from ._transport import connect, target
 
 ToolFunc = Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]]
 
 logger = logging.getLogger(__name__)
+
+
+class _CredentialError(RuntimeError):
+    """Fail closed after enrolment instead of repeatedly presenting the join key."""
 
 
 class ControlRejected(Exception):
@@ -34,7 +40,7 @@ class ToolDef:
 class RemoteWorker:
     worker_id: str
     namespace: str
-    token: str
+    token: str = field(default="", repr=False)
     worker_name: str = ""
     max_concurrency: int = 1
     heartbeat_interval_sec: float = 15.0
@@ -43,6 +49,7 @@ class RemoteWorker:
     on_control: Callable[[dict], Awaitable[bool]] | None = None
     on_disconnect: Callable[[], None] | None = None
     authorize: Callable[[str, dict], bool] | None = None
+    credential_path: str | Path | None = None
 
     def tool(
         self,
@@ -92,42 +99,40 @@ class RemoteWorker:
             ],
         }
 
-    @staticmethod
-    def _ws_url(supervisor_url: str) -> str:
-        ws_url = supervisor_url.rstrip("/")
-        if ws_url.startswith("http://"):
-            ws_url = "ws://" + ws_url[len("http://"):]
-        elif ws_url.startswith("https://"):
-            ws_url = "wss://" + ws_url[len("https://"):]
-        return ws_url + "/v1/ws/worker"
-
     async def run(self, supervisor_url: str) -> None:
-        # [AutoC 2026-08-01] Maintain a persistent worker WebSocket with backoff.
-        # Why: desktop and edge workers may restart or lose network access. How: send
-        # hello after every connection, serve calls until disconnect, then reconnect
-        # with exponential delay. Purpose: workers can be long-running processes with
-        # no external process manager requirements.
-        ws_url = self._ws_url(supervisor_url)
+        base, identity = target(supervisor_url)
+        token = self.token
+        if not token or token.startswith("cln_join_"):
+            # Keep the relay scope separate from direct URLs on the relay host.
+            origin = "cln3:" + base if identity else base
+            credentials = Credentials(origin, self.worker_id, self.namespace, self.credential_path)
+            token = credentials.load(token)
+            self.token = ""
         delay = 1.0
         while True:
             try:
-                headers = {"Authorization": f"Bearer {self.token}"}
-                params = inspect.signature(websockets.connect).parameters
-                options = {"additional_headers" if "additional_headers" in params else "extra_headers": headers}
-                if "proxy" in params:
-                    options["proxy"] = None
-                async with websockets.connect(ws_url, **options, ping_interval=15, ping_timeout=20) as ws:
+                async with connect(base, identity, token) as ws:
                     await ws.send(json.dumps(self._hello(), ensure_ascii=False))
-                    ack = json.loads(await ws.recv())
-                    if not ack.get("accepted"):
-                        raise RuntimeError(ack.get("error") or "worker rejected")
+                    ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+                    if ack.get("type") != "hello_ack" or ack.get("accepted") is not True:
+                        raise PermissionError("Worker registration rejected")
+                    if token.startswith("cln_join_"):
+                        try:
+                            token = credentials.save(ack.get("device_token"))
+                        except (ValueError, OSError) as exc:
+                            raise _CredentialError("Could not save Worker device credential; stopping") from exc
                     logger.info("remote worker connected: worker_id=%s namespace=%s", self.worker_id, self.namespace)
                     delay = 1.0
                     await self._serve(ws)
-            except asyncio.CancelledError:
+            except _CredentialError:
+                raise
+            except ImportError as exc:
+                if identity:
+                    raise ImportError("Install clonoth-remote-worker[relay] for cln3 addresses") from exc
                 raise
             except Exception as exc:
-                logger.warning("remote worker disconnected: %s", exc)
+                # A peer-controlled exception or close reason can contain credentials.
+                logger.warning("remote worker disconnected (%s)", type(exc).__name__)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 30.0)
 

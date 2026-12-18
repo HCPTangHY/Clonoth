@@ -14,7 +14,8 @@ import { checkHealth, disconnectGlobalWS, needsSocketRecovery, resetConversation
 import { android } from './api/android';
 import { startEventPump } from './store/eventPump';
 import { LoginPage } from './components/auth/LoginPage';
-import { desktop, desktopWindowId, needsServer, tokenKey } from './api/connection';
+import { desktopWindowId, needsServer, remoteOrigin, tokenKey } from './api/connection';
+import { isInstance } from './api/instance';
 import { reportWindowContext } from './store/desktopWindow';
 import { ServerPicker } from './components/auth/ServerPicker';
 import { AppLayout } from './components/layout';
@@ -87,24 +88,15 @@ const MainApp = () => {
   // 完成（停泵 + 清私有会话缓存 + startupLoaded=false）；MainApp 不重复建 socket。
   useEffect(() => {
     useChatStore.getState().loadStartup();
-    if (!android && !desktop) return;
-    // A suspended WebView may report OPEN long after the server has closed
-    // the socket. Reuse the store's history, notification and approval recovery.
-    const resume = () => {
-      if (document.hidden || !useSettingsStore.getState().isAuthenticated) return;
-      if (desktop && !needsSocketRecovery()) return;
-      disconnectGlobalWS();
-      useChatStore.setState({ connectionStatus: 'reconnecting' });
-      startEventPump(useChatStore.setState, useChatStore.getState);
+    const loginRequired = () => {
+      useChatStore.getState().resetState();
+      // LoginPage checks the currently stored token again in case another
+      // desktop window renewed the account while this request was in flight.
+      useSettingsStore.getState().setAuthenticated(false);
     };
-    document.addEventListener('visibilitychange', resume);
-    window.addEventListener('online', resume);
-    if (desktop) window.addEventListener('focus', resume);
-    return () => {
-      if (desktop) window.removeEventListener('focus', resume);
-      document.removeEventListener('visibilitychange', resume);
-      window.removeEventListener('online', resume);
-    };
+    if (!isInstance(remoteOrigin)) return;
+    window.addEventListener('clonoth:instance-login-required', loginRequired);
+    return () => window.removeEventListener('clonoth:instance-login-required', loginRequired);
   }, []);
 
   // [AutoC 2026-08-22] Plugin manifest: panels/slots/styles all come from the
@@ -122,26 +114,46 @@ const MainApp = () => {
   const { setConnected } = useSettingsStore();
   useEffect(() => {
     let failures = 0;
-    let revision = 0;
+    let active = true;
+    let checking = false;
+    let lastRecovery = -Infinity;
     const check = async () => {
-      const current = ++revision;
+      if (checking) return;
+      checking = true;
       try {
-        await checkHealth(desktop ? AbortSignal.timeout(5000) : undefined);
-        if (desktop && current !== revision) return;
+        await checkHealth(AbortSignal.timeout(5000));
         failures = 0;
-        setConnected(true);
+        if (active) setConnected(true);
       } catch {
-        if (desktop && current !== revision) return;
-        if (!desktop || ++failures >= 3) setConnected(false);
+        if (active && ++failures >= 3) setConnected(false);
+      } finally {
+        checking = false;
       }
     };
-    check();
+    const resume = (event: Event) => {
+      if (document.hidden || !useSettingsStore.getState().isAuthenticated) return;
+      void check();
+      // Android may resume with an apparently live socket. Coalesce the online
+      // and visibility events for that wake-up, even if the new socket is open.
+      const now = performance.now();
+      const wokeUp = android && event.type !== 'focus' && now - lastRecovery > 1000;
+      if (!wokeUp && !needsSocketRecovery()) return;
+      lastRecovery = now;
+      disconnectGlobalWS();
+      useChatStore.setState({ connectionStatus: 'reconnecting' });
+      startEventPump(useChatStore.setState, useChatStore.getState);
+    };
+    void check();
     const iv = setInterval(check, 10000);
-    if (desktop) window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('online', resume);
+    window.addEventListener('focus', resume);
     return () => {
-      ++revision;
+      active = false;
       clearInterval(iv);
-      if (desktop) window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('online', resume);
+      window.removeEventListener('focus', resume);
     };
   }, [setConnected]);
 

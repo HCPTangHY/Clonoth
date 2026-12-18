@@ -168,6 +168,7 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
             workspace_root=workspace_root, eventlog=self.eventlog, send_json=send_worker_json,
             on_tools_changed=self.bump_tools_reload,
         )
+        self.remote_workers.session_policy = self._remote_worker_policy
         _supervisor_ctx.contributions.mount("remote_workers", self.remote_workers)
         if self.desktop_url:
             _supervisor_ctx.contributions.mount("desktop", self.desktop_url)
@@ -877,6 +878,39 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
             self.eventlog.append(session_id=session_id, component="supervisor",
                                  type_="session_approval_rules_changed", payload={"session_id": session_id})
             return self.get_session_approval_rules(session_id)
+
+    def _remote_worker_session_locked(self, sid: str) -> str:
+        info = self.execution_runtime.session_info(sid)
+        if info["is_child"]:
+            raise ValueError("请选择主会话。")
+        return info["session_id"]
+
+    def get_session_remote_worker_override(self, sid: str) -> dict[str, Any]:
+        with self._lock:
+            route_sid = self._remote_worker_session_locked(sid)
+            return self._session_store.remote_worker_override(route_sid)
+
+    def set_session_remote_worker_override(self, sid: str, override: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            route_sid = self._remote_worker_session_locked(sid)
+            self._session_store.update_remote_worker_override(route_sid, override)
+            value = self._session_store.remote_worker_override(route_sid)
+            self.eventlog.append(session_id=route_sid, component="supervisor",
+                                 type_="remote_worker_override_updated",
+                                 payload={"mode": value["mode"], "worker_count": len(value["workers"])})
+            return value
+
+    def _remote_worker_policy(self, context: dict[str, Any]) -> tuple[str, int, dict[str, Any]] | None:
+        # Resolve the claim and its policy under the same lock, including dispatched tasks.
+        with self._lock:
+            try:
+                session = self.execution_runtime.remote_task_session(context, allowed_nodes=None)
+                if session:
+                    sid, generation = session
+                    return sid, generation, self._session_store.remote_worker_override(sid)
+            except ValueError:
+                pass  # No access while execution or session state is unavailable.
+            return None
 
     def get_session_provider_override(self, session_id: str) -> dict[str, Any] | None:
         """读取 session 级 provider 覆盖配置。"""

@@ -10,7 +10,6 @@
 // events with clamped live width updates, final width persisted via settingsStore.
 // Purpose: column sizing is user-controlled layout state, not a fixed constant.
 import { type PropsWithChildren, type ReactNode, useEffect, useRef, useState } from 'react';
-import { android } from '../../api/android';
 import { useViewStore } from '../../store/viewStore';
 import { useChatStore } from '../../store/chatStore';
 
@@ -61,8 +60,8 @@ export const AppLayout = ({ sidebar, attentionCount = 0, header, mainTop, compos
   }
   const hasRightPanel = Boolean(logPanel || rightPanel);
   useEffect(() => {
-    if (!android) return;
     const back = (event: Event) => {
+      if (event.defaultPrevented) return;
       const view = useViewStore.getState();
       const chat = useChatStore.getState();
       const narrow = window.innerWidth < 768;

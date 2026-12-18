@@ -23,7 +23,7 @@ export function androidSend(action: string, origin: string, fields: Record<strin
   bridge.postMessage(JSON.stringify({ action, origin, ...fields }));
 }
 
-export function androidCall(action: 'read' | 'write' | 'download' | 'permission', origin: string,
+export function androidCall(action: 'read' | 'write' | 'download' | 'instanceChunk' | 'permission', origin: string,
                             fields: Record<string, string> = {}, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
@@ -32,7 +32,8 @@ export function androidCall(action: 'read' | 'write' | 'download' | 'permission'
       if (action === 'download') androidSend('cancel', origin, { transfer: id });
       finish();
     };
-    const timer = window.setTimeout(cancel, action === 'download' ? 3600000 : action === 'permission' ? 120000 : 15000);
+    const timeout = action === 'permission' ? 120000 : 15000;
+    const timer = window.setTimeout(cancel, action === 'download' ? 3600000 : timeout);
     function finish(value?: string) {
       clearTimeout(timer);
       pending.delete(id);

@@ -13,10 +13,10 @@ import { useViewStore } from '../../store/viewStore';
 import { Button, getChildNodeStatusLabel, Icon, StatusDot } from '../common';
 import { PluginSlotHost } from '../plugins/PluginSlotHost';
 import { ConnectionMenu } from './ConnectionMenu';
-import { android } from '../../api/android';
+import { clientLabel } from '../../api/connection';
 
-function closeAndroidSidebar() {
-  if (android) window.dispatchEvent(new Event('clonoth:close-sidebar'));
+function closeSidebar() {
+  window.dispatchEvent(new Event('clonoth:close-sidebar'));
 }
 
 interface SidebarProps {
@@ -134,10 +134,10 @@ export const Sidebar = ({
           <img src={`${import.meta.env.BASE_URL}logo-sm.jpg`} alt="Clonoth" className="h-9 w-9 rounded-lg" />
           <div>
             <h1 className="font-mono text-base font-semibold tracking-[-0.04em]">Clonoth</h1>
-            <p className="text-[0.6rem] text-[var(--duties-tertiary)]">{android ? 'Android 远程客户端' : '调度器网页界面'}</p>
+            <p className="text-[0.6rem] text-[var(--duties-tertiary)]">{clientLabel}</p>
           </div>
         </div>
-        <Button className="mt-3 w-full" onClick={() => { onCreateConversation(); closeAndroidSidebar(); }} variant="primary">
+        <Button className="mt-3 w-full" onClick={() => { onCreateConversation(); closeSidebar(); }} variant="primary">
           新对话
         </Button>
       </div>
@@ -159,7 +159,7 @@ export const Sidebar = ({
             >
               <button
                 className="relative block w-full p-3 text-left focus:outline-none"
-                onClick={() => { onSelectConversation(conv.id); closeAndroidSidebar(); }}
+                onClick={() => { onSelectConversation(conv.id); closeSidebar(); }}
                 type="button"
               >
                 <ConversationSummary conv={conv} />
@@ -197,7 +197,7 @@ export const Sidebar = ({
                       // navigation action with the child session id. Purpose: users can
                       // inspect delegated work directly from the conversation tree.
                       viewChildSession(child.sessionId);
-                      closeAndroidSidebar();
+                      closeSidebar();
                     }}
                     type="button"
                   >
@@ -238,7 +238,7 @@ export const Sidebar = ({
             // route through viewStore.openSettings(). Purpose: AppLayout receives
             // settings slots from viewRegistry without Sidebar knowing the details.
             openSettings();
-            closeAndroidSidebar();
+            closeSidebar();
           }}
           type="button"
         >

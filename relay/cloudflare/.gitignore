@@ -1,0 +1,4 @@
+.wrangler/
+wrangler.deploy.json
+.dev.vars*
+!relay.test.js

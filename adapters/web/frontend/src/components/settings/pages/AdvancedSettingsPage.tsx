@@ -13,6 +13,7 @@ type FileKey = 'runtime' | 'policy';
 
 interface RawFileState {
   value: string;
+  previous?: string;
   message: string;
   loading: boolean;
 }
@@ -42,7 +43,7 @@ export const AdvancedSettingsPage = () => {
 
   const saveRaw = async (key: FileKey, value: string): Promise<void> => {
     if (!adminToken) return;
-    if (key === 'runtime') { await updateRuntimeRaw(adminToken, value); return; }
+    if (key === 'runtime') { await updateRuntimeRaw(adminToken, value, files.runtime.previous); return; }
     await updatePolicyRaw(adminToken, value);
   };
 
@@ -50,7 +51,7 @@ export const AdvancedSettingsPage = () => {
     setFileState(key, { loading: true, message: '' });
     try {
       const raw = await fetchRaw(key);
-      setFileState(key, { value: raw, message: '' });
+      setFileState(key, { value: raw, previous: raw, message: '' });
     } catch (error) {
       setFileState(key, { message: error instanceof Error ? error.message : '加载失败' });
     } finally {
@@ -70,7 +71,7 @@ export const AdvancedSettingsPage = () => {
     setFileState(key, { loading: true, message: '' });
     try {
       await saveRaw(key, value);
-      setFileState(key, { value, message: '已保存' });
+      setFileState(key, { value, previous: value, message: '已保存' });
     } catch (error) {
       setFileState(key, { message: error instanceof Error ? error.message : '保存失败' });
     } finally {
@@ -93,7 +94,7 @@ export const AdvancedSettingsPage = () => {
                     {file.key === 'policy' && <p className="text-xs leading-5 text-orange-400">警告：修改安全策略可能影响系统安全性。</p>}
                     <div className="flex flex-wrap gap-2">
                       <Button disabled={state.loading} onClick={() => loadOne(file.key)}>{state.loading ? '处理中...' : '加载'}</Button>
-                      <Button disabled={state.loading} onClick={() => saveOne(file.key)} variant="primary">保存</Button>
+                      <Button disabled={state.loading || (file.key === 'runtime' && state.previous === undefined)} onClick={() => saveOne(file.key)} variant="primary">保存</Button>
                     </div>
                     <YamlEditor aria-label={`${file.filename} YAML 编辑器`} height="26rem" onChange={(value) => setFileState(file.key, { value })} value={state.value} />
                     <StatusText message={state.message} />

@@ -903,21 +903,27 @@ class ToolRegistry:
         # broker tool list, skip names that would override builtin or local script
         # tools, then install a small wrapper per remote tool. Purpose: remote tools
         # are available after startup and hot reload without changing inference code.
+        return len(await self.refresh_remote_tools(supervisor_url, http))
+
+    async def refresh_remote_tools(self, supervisor_url: str, http=None) -> set[str]:
+        """Return only names confirmed by this fetch; keep unchanged callables stable during approvals."""
         from . import remote_runtime
 
-        count = 0
+        fresh: set[str] = set()
         try:
             tools = await remote_runtime.list_remote_tools(supervisor_url, http)
         except Exception:
             logging.warning("[registry] remote tool list unavailable, skipping")
-            return 0
+            return fresh
 
         builtin_names = set(self._builtin_specs.keys())
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
             registered_name = str(tool.get("name") or "").strip()
-            if not registered_name or registered_name in builtin_names or registered_name in self._tool_specs:
+            previous = self._tool_specs.get(registered_name)
+            if (not registered_name or registered_name in builtin_names
+                    or (previous is not None and "remote" not in previous)):
                 continue
 
             description = str(tool.get("description") or "").strip()
@@ -929,15 +935,18 @@ class ToolRegistry:
             except Exception:
                 timeout_sec = 60.0
 
-            self._tool_specs[registered_name] = {
+            spec = {
                 "name": registered_name,
                 "description": description or registered_name,
                 "input_schema": schema,
+                "timeout_sec": timeout_sec,
                 "remote": tool.get("remote") if isinstance(tool.get("remote"), dict) else {},
             }
-            self._tool_funcs[registered_name] = _make_remote_tool(registered_name, timeout_sec, supervisor_url)
-            count += 1
-        return count
+            fresh.add(registered_name)
+            if previous is None or _approval_identity(previous, {}) != _approval_identity(spec, {}):
+                self._tool_specs[registered_name] = spec
+                self._tool_funcs[registered_name] = _make_remote_tool(registered_name, timeout_sec, supervisor_url)
+        return fresh
 
 def _make_remote_tool(registered_name: str, timeout_sec: float, supervisor_url: str) -> ToolFunc:
     async def _call(args: dict[str, Any], ctx: Any) -> dict[str, Any]:

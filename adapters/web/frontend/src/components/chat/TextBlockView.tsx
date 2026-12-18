@@ -11,6 +11,7 @@ import type { TextBlock } from '../../types/message';
 import { INLINE_BLOCK_BODY_TEXT_CLASS, INLINE_BLOCK_INDENT_CLASS, INLINE_TEXT_BORDER_BASE_CLASS, type MessageRenderContext } from './renderingConstants';
 import { annotateText, getAnnotatorVersion, type AnnotatorMatch } from '../../store/annotators';
 import { callHostAction } from '../../store/hostActions';
+import { ImageViewer } from './ImageViewer';
 
 interface TextBlockViewProps {
   block: TextBlock;
@@ -64,7 +65,23 @@ function diffLineClassName(line: string): string {
 
 // Base markdown renderer map. The code arm delegates non-diff inline code to the
 // annotation-aware renderer via a per-render closure (see buildMarkdownComponents).
+function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?: string }) {
+  const [viewing, setViewing] = useState(false);
+  if (!src) return <>{alt}</>;
+  const name = src.split(/[?#]/)[0].split('/').pop() || 'image';
+  return <>
+    <img src={src} alt={alt || name} title={title} referrerPolicy="no-referrer" role="button" tabIndex={0}
+      className="max-w-full cursor-zoom-in transition-all duration-150 hover:opacity-90 focus-visible:outline active:scale-[0.98]"
+      onClick={event => { event.preventDefault(); event.stopPropagation(); setViewing(true); }}
+      onKeyDown={event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); setViewing(true); }
+      }} />
+    {viewing && <ImageViewer key={src} src={src} name={name} onClose={() => setViewing(false)} />}
+  </>;
+}
+
 const markdownComponents: Components = {
+  img: MarkdownImage,
   code({ node: _node, className, children, ...props }) {
     return renderCodeSpan(className, children, props);
   },

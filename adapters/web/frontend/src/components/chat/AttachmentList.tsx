@@ -2,6 +2,7 @@
 // while message images are fetched only when their preview is on screen.
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Icon } from '../common';
+import { ImageViewer } from './ImageViewer';
 import { useSettingsStore } from '../../store/settingsStore';
 import { apiBase } from '../../api/connection';
 import { forgetPreview, readPreview } from './attachmentResources';
@@ -115,7 +116,9 @@ interface ImagePreviewProps {
 function ImagePreview({ name, meta, direct, apiPath, isComposer, removeButton }: ImagePreviewProps) {
   const figure = useRef<HTMLElement>(null);
   const token = useSettingsStore(s => s.isAuthenticated ? s.adminToken : null);
-  const [visible, setVisible] = useState(isComposer || typeof IntersectionObserver === 'undefined');
+  const [viewing, setViewing] = useState(false);
+  const [inView, setVisible] = useState(isComposer || typeof IntersectionObserver === 'undefined');
+  const visible = inView || viewing;
   const [preview, setPreview] = useState<{ token: string; url: string }>();
   const [failed, setFailed] = useState(false);
   // Retain the measured footprint when recycling an offscreen preview. This
@@ -157,7 +160,11 @@ function ImagePreview({ name, meta, direct, apiPath, isComposer, removeButton }:
   return (
     <figure ref={figure} className="group relative inline-block max-w-full overflow-hidden border border-[var(--duties-border)] bg-[var(--duties-panel)]"
       title={meta ? `${name} · ${meta}` : name}>
-      {image ? (isComposer ? image : <a href={url} rel="noopener noreferrer" target="_blank">{image}</a>) : (
+      {image && url ? <>
+        <button type="button" aria-label={`预览图片 ${name}`} onClick={() => setViewing(true)}
+          className="block max-w-full cursor-zoom-in transition-all duration-150 hover:opacity-90 focus-visible:outline active:scale-[0.98]">{image}</button>
+        {viewing && <ImageViewer src={url} name={name} apiPath={apiPath} onClose={() => setViewing(false)} />}
+      </> : (
         <div style={size} className={`${isComposer ? 'h-20 w-20' : 'h-32 w-32'} flex max-w-full items-center justify-center text-[var(--duties-secondary)]`}>
           {!direct && (!apiPath || !token) ? (
             <span className="text-xs">{apiPath ? '请重新登录' : '缺少附件地址'}</span>

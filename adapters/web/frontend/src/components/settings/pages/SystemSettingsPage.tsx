@@ -15,16 +15,6 @@ const RUNTIME_INPUT_CLASS = 'w-full border border-[var(--duties-border)] bg-[var
 const RUNTIME_LABEL_CLASS = 'block text-xs font-semibold text-[var(--duties-text)]';
 const RUNTIME_PATH_CLASS = 'mt-1 block font-mono text-[0.65rem] text-[var(--duties-tertiary)]';
 
-const EMPTY_RUNTIME_FORM: RuntimeConfigFormState = {
-  max_steps: '',
-  streaming: true,
-  retry_max_retries: '',
-  compact_threshold_tokens: '',
-  compact_keep_recent: '',
-  tool_mode: 'json',
-  output_mode: 'hybrid',
-};
-
 const Stat = ({ label, value, detail, onClick }: { label: string; value: string | number; detail?: string; onClick?: () => void }) => {
   const content = (
     <>
@@ -50,9 +40,8 @@ export const SystemSettingsPage = () => {
   const [activeTasksOpen, setActiveTasksOpen] = useState(false);
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const [runtimeRaw, setRuntimeRaw] = useState('');
-  const [runtimeForm, setRuntimeForm] = useState<RuntimeConfigFormState>(EMPTY_RUNTIME_FORM);
-  const [runtimeLoading, setRuntimeLoading] = useState(false);
-  const [runtimeLoaded, setRuntimeLoaded] = useState(false);
+  const [runtimeForm, setRuntimeForm] = useState<RuntimeConfigFormState | null>(null);
+  const [runtimeLoading, setRuntimeLoading] = useState(true);
   const [runtimeMessage, setRuntimeMessage] = useState('');
 
   const load = useCallback(async (showSpinner = true) => {
@@ -70,42 +59,41 @@ export const SystemSettingsPage = () => {
     }
   }, [adminToken, isAuthenticated]);
 
-  const loadRuntimeCommon = useCallback(async (showSpinner = true) => {
+  const loadRuntimeCommon = useCallback(async (signal?: AbortSignal) => {
     if (!adminToken || !isAuthenticated) return;
-    if (showSpinner) setRuntimeLoading(true);
+    setRuntimeLoading(true);
     setRuntimeMessage('');
     try {
       const raw = await getRuntimeRaw(adminToken);
-      setRuntimeRaw(raw);
+      if (signal?.aborted) return;
       setRuntimeForm(parseRuntimeConfig(raw));
-      setRuntimeLoaded(true);
+      setRuntimeRaw(raw);
     } catch (error) {
-      setRuntimeLoaded(false);
+      if (signal?.aborted) return;
+      setRuntimeForm(null);
       setRuntimeMessage(error instanceof Error ? error.message : '加载运行参数失败');
     } finally {
-      if (showSpinner) setRuntimeLoading(false);
+      if (!signal?.aborted) setRuntimeLoading(false);
     }
   }, [adminToken, isAuthenticated]);
 
   const updateRuntimeForm = (patch: Partial<RuntimeConfigFormState>) => {
-    setRuntimeForm((current) => ({ ...current, ...patch }));
+    setRuntimeMessage('');
+    setRuntimeForm((current) => current && ({ ...current, ...patch }));
   };
 
   const handleSaveRuntimeCommon = async () => {
-    if (!adminToken) return;
-    if (!runtimeLoaded) {
-      await loadRuntimeCommon();
-      setRuntimeMessage('已加载最新运行参数。请确认后再次保存。');
-      return;
-    }
+    if (!adminToken || !runtimeForm || runtimeLoading) return;
     setRuntimeLoading(true);
     setRuntimeMessage('');
     try {
       const nextRaw = serializeRuntimeConfig(runtimeRaw, runtimeForm);
-      await updateRuntimeRaw(adminToken, nextRaw);
+      await updateRuntimeRaw(adminToken, nextRaw, runtimeRaw);
       setRuntimeRaw(nextRaw);
-      setRuntimeForm(parseRuntimeConfig(nextRaw));
-      setRuntimeMessage('已保存。重载配置后生效。');
+      const saved = await getRuntimeRaw(adminToken);
+      if (saved !== nextRaw) throw new Error('服务返回的配置与提交内容不一致，请重新读取后核对。');
+      setRuntimeForm(parseRuntimeConfig(saved));
+      setRuntimeMessage('已保存并核对。新任务将使用更新后的运行参数。');
     } catch (error) {
       setRuntimeMessage(error instanceof Error ? error.message : '保存运行参数失败');
     } finally {
@@ -115,10 +103,11 @@ export const SystemSettingsPage = () => {
 
   useEffect(() => {
     void load();
-    void loadRuntimeCommon(false);
     if (!adminToken || !isAuthenticated) return undefined;
+    const controller = new AbortController();
+    void loadRuntimeCommon(controller.signal);
     const timer = window.setInterval(() => { void load(false); }, 15000);
-    return () => window.clearInterval(timer);
+    return () => { controller.abort(); window.clearInterval(timer); };
   }, [adminToken, isAuthenticated, load, loadRuntimeCommon]);
 
   const engineInfo = useMemo(() => {
@@ -134,8 +123,8 @@ export const SystemSettingsPage = () => {
     if (!adminToken) return;
     try {
       await reloadConfig(adminToken);
-      setMessage('配置已重载');
       await load(false);
+      setMessage('配置已重载');
     } catch (error) {
       setMessage(error instanceof Error ? error.message : '配置重载失败');
     }
@@ -172,8 +161,8 @@ export const SystemSettingsPage = () => {
             </div>
           </Card>
 
-          <Card title="常用运行参数" description="写入 config/runtime.yaml。保存后需要重载配置。">
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <Card title="常用运行参数" description="保存在当前实例的 config/runtime.yaml 中。节点单独设置的模式优先。">
+            {runtimeForm && <fieldset disabled={runtimeLoading} className="grid min-w-0 gap-4 sm:grid-cols-2 lg:grid-cols-3">
               <label className="block">
                 <span className={RUNTIME_LABEL_CLASS}>最大步骤数</span>
                 <span className={RUNTIME_PATH_CLASS}>engine.max_steps</span>
@@ -221,10 +210,10 @@ export const SystemSettingsPage = () => {
                 </select>
                 <p className="mt-1 text-[0.65rem] leading-4 text-[var(--duties-secondary)]">hybrid: free prose = 隐式 finish；tool_only: 必须调用 finish。</p>
               </label>
-            </div>
+            </fieldset>}
             <div className="mt-3 flex flex-wrap gap-2">
-              <Button disabled={runtimeLoading} onClick={() => loadRuntimeCommon()}>{runtimeLoading ? '读取中...' : '重新读取'}</Button>
-              <Button disabled={runtimeLoading || !runtimeLoaded} onClick={handleSaveRuntimeCommon} variant="primary">保存运行参数</Button>
+              <Button disabled={runtimeLoading} onClick={() => loadRuntimeCommon()}>{runtimeLoading && !runtimeForm ? '读取中...' : '重新读取'}</Button>
+              <Button disabled={runtimeLoading || !runtimeForm} onClick={handleSaveRuntimeCommon} variant="primary">保存运行参数</Button>
             </div>
             <StatusText message={runtimeMessage} />
           </Card>

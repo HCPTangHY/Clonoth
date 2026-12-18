@@ -1,5 +1,6 @@
 import { apiBase, desktop, remoteOrigin } from '../../api/connection';
-import { android, androidCall } from '../../api/android';
+import { android, androidCall, androidSend } from '../../api/android';
+import { instanceFetch, isInstance } from '../../api/instance';
 import { useSettingsStore } from '../../store/settingsStore';
 
 // Keep only preview bytes here. Each visible image owns its object URL, so
@@ -40,7 +41,7 @@ function rememberPreview(path: string, blob: Blob) {
 }
 
 async function fetchFile(path: string, token: string, signal: AbortSignal): Promise<Response> {
-  const response = await fetch(path, {
+  const response = await instanceFetch(path, {
     signal, redirect: 'error', credentials: 'omit', cache: 'no-store',
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -120,6 +121,60 @@ async function saveToDisk(handle: FileSystemFileHandle, path: string, token: str
   await response.body.pipeThrough(progress).pipeTo(output, { signal });
 }
 
+// Keep one 48 KiB chunk in flight. Image operations also work on ordinary
+// HTTPS servers, without exposing their credentials or a remote URL to Android.
+async function sendAndroidChunks(blob: Blob, name: string, mode: 'copy' | 'save' | '', signal: AbortSignal,
+                                 report?: Progress) {
+  const transfer = crypto.randomUUID();
+  const fields: Record<string, string> = mode ? { transfer, mode } : { transfer };
+  let offset = 0;
+  try {
+    do {
+      signal.throwIfAborted();
+      const part = new Uint8Array(await blob.slice(offset, offset + 48 * 1024).arrayBuffer());
+      const data = btoa(String.fromCharCode(...part));
+      await androidCall('instanceChunk', remoteOrigin, {
+        ...fields, name, offset: String(offset), total: String(blob.size), data,
+      }, signal);
+      offset += part.length;
+      report?.(offset, blob.size);
+    } while (offset < blob.size);
+  } catch (error) {
+    androidSend('instanceCancel', remoteOrigin, fields);
+    throw error;
+  }
+}
+
+export async function sendAndroidImage(blob: Blob, name: string, mode: 'copy' | 'save', signal: AbortSignal): Promise<void> {
+  if (!android || !remoteOrigin || !blob.size) throw new Error('图片不可用。');
+  if (blob.size > 32 * 1024 * 1024) throw new Error('图片超过 32 MB。');
+  await sendAndroidChunks(blob, name, mode, signal);
+}
+
+// A virtual instance has no public download URL.
+async function saveInstanceFile(path: string, name: string, token: string, signal: AbortSignal, report: Progress) {
+  report(0, 0);
+  const response = await fetchFile(path, token, signal);
+  const blob = await response.blob();
+  signal.throwIfAborted();
+  const current = useSettingsStore.getState();
+  if (!current.isAuthenticated || current.adminToken !== token) throw new Error('请重新登录');
+  if (android) {
+    await sendAndroidChunks(blob, name, '', signal, report);
+    return 'saved' as const;
+  }
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob.slice(0, blob.size, 'application/octet-stream'));
+  link.download = name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_') || 'attachment';
+  link.rel = 'noopener noreferrer';
+  link.hidden = true;
+  document.body.append(link);
+  try { link.click(); } finally {
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+  }
+}
+
 let downloadId = 0;
 
 export async function downloadAttachment(path: string, name: string, signal: AbortSignal,
@@ -148,8 +203,10 @@ export async function downloadAttachment(path: string, name: string, signal: Abo
     return 'saved';
   }
 
+  if (isInstance(remoteOrigin)) return saveInstanceFile(path, name, adminToken, signal, report);
+
   // Ordinary browsers and legacy WebViews hand the transfer to the download manager.
-  const response = await fetch(path.replace('/file?', '/download-ticket?'), {
+  const response = await instanceFetch(path.replace('/file?', '/download-ticket?'), {
     method: 'POST', signal, redirect: 'error', credentials: 'omit', cache: 'no-store',
     headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ name }),

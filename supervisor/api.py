@@ -292,6 +292,8 @@ def create_app(
             on_tools_changed=state.bump_tools_reload,
         )
     app.state.remote_workers = state.remote_workers
+    from .worker_api import install_worker_settings
+    install_worker_settings(app)
 
     # ── Global auth middleware ──────────────────────────────────────────
     # [AutoC 2026-08-16] Why: many /v1/ endpoints were unprotected, exposing
@@ -1373,8 +1375,11 @@ def create_app(
         auth_header = str(websocket.headers.get("authorization") or "")
         if auth_header.lower().startswith("bearer "):
             token = auth_header[7:].strip()
+        # New credentials must not be accepted in a URL (proxy logs, history).
         if not token:
             token = str(websocket.query_params.get("token") or "").strip()
+            if token.startswith(('cln_join_', 'cln_dev_')):
+                token = ''
 
         await websocket.accept()
         connection_id = ""
@@ -1389,13 +1394,14 @@ def create_app(
             return
 
         ack = await mgr.register_worker(websocket=websocket, token=token, hello=hello)
-        await _send_worker_ws_json(websocket, ack)
-        if not ack.get("accepted"):
-            await websocket.close(code=4003, reason=str(ack.get("error") or "worker rejected")[:120])
-            return
-        connection_id = str(ack.get("connection_id") or "")
-
+        if ack.get('accepted'):
+            connection_id = ack['connection_id']
         try:
+            await _send_worker_ws_json(websocket, ack)
+            if not connection_id:
+                await websocket.close(code=4003, reason='worker rejected')
+                return
+            del ack, token
             while True:
                 raw = await websocket.receive_text()
                 try:
@@ -1426,8 +1432,8 @@ def create_app(
     @app.post("/v1/remote/calls", response_model=RemoteCallCreateOut)
     async def remote_call_create(body: RemoteCallCreateIn, request: Request) -> RemoteCallCreateOut:
         mgr: RemoteWorkerManager = app.state.remote_workers
-        if any(body.registered_name.startswith(f"remote_{name}_") for name in mgr.policies):
-            verify_admin_token(request, allow_jwt=False)
+        # Browser users can select devices but cannot fabricate an Engine call.
+        verify_admin_token(request, allow_jwt=False)
         try:
             call = await mgr.create_call(
                 registered_name=body.registered_name,
@@ -2479,6 +2485,8 @@ def create_app(
     # ---- Web JWT auth 初始化 ----
     _data_dir = state.workspace_root / "data"
     init_web_auth(_data_dir)
+    from .instance_host import install_instance_access
+    install_instance_access(app, _data_dir)
 
     # 认证校验端点：前端用来验证 token/JWT 是否正确
     @app.get("/v1/admin/auth/check")

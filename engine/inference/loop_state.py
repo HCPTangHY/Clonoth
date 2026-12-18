@@ -137,6 +137,7 @@ class _LoopState:
     # ---- 已授权的真工具名集合（由 _filter_tool_specs 输出决定）----
     allowed_real_tools: set = field(default_factory=set)
     remote_scope: dict[str, str] = field(default_factory=dict)
+    bound_remote_groups: set[str] = field(default_factory=set)
     unscoped_system_content: str | None = None
 
     # [fix 2026-09-03] 已授权的伪工具名集合（由 build_node_tool_specs 实际注入

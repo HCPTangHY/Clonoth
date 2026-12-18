@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -18,6 +19,7 @@ from typing import Any, Awaitable, Callable
 import yaml
 
 from .eventlog import SYSTEM_SESSION_ID, EventLog
+from .worker_directory import DEVICE, JOIN, WorkerDirectory
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +122,10 @@ class RemoteWorker:
     registered_tools: list[str] = field(default_factory=list)
     running_calls: set[str] = field(default_factory=set)
     reported_running_calls: int = 0
+    concurrency_limit: int = 1
     load: float | None = None
+    consent_session: str = ''
+    consent_epoch: str = ''
 
 
 @dataclass
@@ -182,15 +187,48 @@ class RemoteWorkerManager:
         self.tools_by_registered_name: dict[str, RemoteToolPool] = {}
         self.calls: dict[str, RemoteCall] = {}
         self.session_affinity: dict[tuple[str, str], str] = {}
-        # Reserve the legacy desktop namespace even when its plugin isn't loaded.
-        self.policies: dict[str, Any] = {"computer": None}
+        # Reserve plugin tool prefixes even when a plugin isn't loaded.
+        self.policies: dict[str, Any] = {"computer": None, "device": None}
+        self.session_policy: Callable[[dict], tuple[str, int, dict] | None] | None = None
         self.local_configs: dict[str, RemoteWorkerConfig] = {}
         self._controls: dict[tuple[str, str], asyncio.Future] = {}
 
         self._load_config()
+        self.directory = WorkerDirectory(self.config_path.parent)
+
+    def _ordinary_scope(self, context: dict) -> dict[str, tuple[str, set[str]]]:
+        """Resolve both visibility and routing from the same verified live execution."""
+        if not self.directory.records or not self.session_policy:
+            return {}
+        claim = self.session_policy(context)
+        if not claim:
+            return {}
+        sid, generation, override = claim
+        mode = override.get('mode', 'inherit')
+        if mode not in ('inherit', 'custom'):
+            return {}
+        selected = set(override.get('workers', []))
+        candidates: dict[str, set[str]] = {}
+        for wid, worker in self.workers_by_id.items():
+            row = self.directory.records.get(wid)
+            if worker.namespace in self.policies or not row or row['revoked'] or row['mode'] == 'disabled':
+                continue
+            if not (wid in selected if mode == 'custom' else row['mode'] == 'global'):
+                continue
+            for name in worker.registered_tools:
+                if self.tools_by_registered_name[name].tool_name not in row['disabled_tools']:
+                    candidates.setdefault(name, set()).add(wid)
+        result = {}
+        for name, ids in candidates.items():
+            # A stale plan may not follow a device replacement, reconnection or override change.
+            connections = sorted(self.workers_by_id[wid].connection_id for wid in ids)
+            key = [sid, generation, context.get('execution_id'), mode, name, connections]
+            epoch = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+            result[name] = ('rw:' + epoch, ids)
+        return result
 
     def scope_for(self, context: dict) -> dict[str, str]:
-        visible = {}
+        visible = {name: entry[0] for name, entry in self._ordinary_scope(context).items()}
         for namespace, policy in self.policies.items():
             access = policy.access(context) if policy else None
             if not access:
@@ -363,8 +401,7 @@ class RemoteWorkerManager:
             for worker in self.workers_by_id.values():
                 if (now - worker.last_seen_at).total_seconds() > self.worker_stale_sec:
                     stale_connections.append(worker.connection_id)
-                    if worker.namespace in self.policies:
-                        stale_sockets.append(worker.websocket)
+                    stale_sockets.append(worker.websocket)
             # GC completed calls older than 5 minutes
             gc_cutoff = time.monotonic() - 300.0
             gc_ids = [
@@ -395,11 +432,74 @@ class RemoteWorkerManager:
             with contextlib.suppress(Exception):
                 await websocket.close()
 
-    async def register_worker(self, *, websocket: Any, token: str, hello: dict[str, Any]) -> dict[str, Any]:
+    def can_admit_worker(self, token: str) -> bool:
+        # This only admits the encrypted connection. The subsequent hello is checked again.
+        if not isinstance(token, str) or not token or len(token) > 1024:
+            return False
+        if token.startswith((JOIN, DEVICE)):
+            return self.directory.accepts_join(token) or self.directory.device_for(token) is not None
         self._load_config()
         try:
+            return self._authenticate_token(token) in self._configs_by_id.values()
+        except RemoteWorkerRejected:
+            return False
+
+    def _registration_config(self, token: str, hello: dict) -> RemoteWorkerConfig:
+        if not token.startswith((JOIN, DEVICE)):
             config = self._authenticate_token(token)
+            existing = self.directory.records.get(str(hello.get('worker_id', '')).strip())
+            if existing and not existing['legacy']:
+                raise RemoteWorkerRejected('worker identity unavailable')
+            return config
+        wid, ns = hello.get('worker_id'), hello.get('namespace')
+        if (not isinstance(wid, str) or not isinstance(ns, str) or wid != wid.strip() or ns != ns.strip()
+                or ns in self.policies or wid.startswith(('phone-', 'desktop-'))):
+            raise RemoteWorkerRejected('invalid worker identity')
+        if self.directory.accepts_join(token):
+            if wid in self.directory.records or wid in self.workers_by_id or wid in self._configs_by_id:
+                raise RemoteWorkerRejected('worker identity unavailable')
+        else:
+            row = self.directory.device_for(token)
+            if not row or (row['worker_id'], row['namespace']) != (wid, ns):
+                raise RemoteWorkerRejected('invalid worker credential')
+        tools = hello.get('tools')
+        if not isinstance(tools, list) or not 1 <= len(tools) <= 128 or len(json.dumps(hello, allow_nan=False)) > 524288:
+            raise RemoteWorkerRejected('invalid worker declaration size')
+        if (type(hello.get('max_concurrency', 1)) is not int or not 1 <= hello.get('max_concurrency', 1) <= 128
+                or not math.isfinite(float(hello.get('heartbeat_interval_sec', 15)))):
+            raise RemoteWorkerRejected('invalid worker limits')
+        if not isinstance(hello.get('worker_name', ''), str) or len(hello.get('worker_name', '')) > 128:
+            raise RemoteWorkerRejected('invalid worker name')
+        # Validate the declaration, not arguments; do not resolve references supplied by devices.
+        from jsonschema import Draft202012Validator, SchemaError
+
+        names = set()
+        for tool in tools:
+            if not isinstance(tool, dict) or not isinstance(tool.get('name'), str):
+                raise RemoteWorkerRejected('invalid tool definition')
+            schema = tool.get('input_schema')
+            if (not isinstance(schema, dict) or schema.get('type') != 'object'
+                    or not isinstance(schema.get('properties', {}), dict)
+                    or not isinstance(tool.get('description'), str) or len(tool['description']) > 8192
+                    or not isinstance(tool.get('stateful', False), bool)
+                    or not math.isfinite(float(tool.get('timeout_sec', 30)))
+                    or len(f"remote_{ns}_{tool['name']}") > 64):
+                raise RemoteWorkerRejected('invalid tool definition')
+            try:
+                Draft202012Validator.check_schema(schema)
+            except SchemaError:
+                raise RemoteWorkerRejected('invalid input schema') from None
+            names.add(tool['name'])
+        return RemoteWorkerConfig('auto:' + wid, True, '', {ns}, {ns: names}, 128, True)
+
+    async def register_worker(self, *, websocket: Any, token: str, hello: dict[str, Any],
+                              transport: str = 'direct') -> dict[str, Any]:
+        self._load_config()
+        try:
+            config = self._registration_config(token, hello)
             registrations = self._validate_hello(config, hello)
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            return {'type': 'hello_ack', 'accepted': False, 'error': 'invalid worker declaration'}
         except RemoteWorkerRejected as exc:
             return {"type": "hello_ack", "accepted": False, "error": str(exc)}
 
@@ -409,8 +509,8 @@ class RemoteWorkerManager:
         capabilities = hello.get("capabilities") if isinstance(hello.get("capabilities"), dict) else {}
         try:
             requested_concurrency = int(hello.get("max_concurrency") or config.max_concurrency)
-        except Exception:
-            requested_concurrency = config.max_concurrency
+        except (ValueError, TypeError, OverflowError):
+            requested_concurrency = 1
         max_concurrency = max(1, min(requested_concurrency, config.max_concurrency))
         heartbeat_interval_sec = self._float_config(hello.get("heartbeat_interval_sec"), 15.0, minimum=1.0)
         connection_id = uuid.uuid4().hex
@@ -424,7 +524,6 @@ class RemoteWorkerManager:
                 old = self.workers_by_id[worker_id]
                 if namespace in self.policies or old.config_id != config.config_id or old.namespace != namespace:
                     return {"type": "hello_ack", "accepted": False, "error": "worker identity already in use"}
-                self._unregister_connection_locked(old.connection_id, reason="worker_replaced")
 
             worker = RemoteWorker(
                 connection_id=connection_id,
@@ -436,10 +535,22 @@ class RemoteWorkerManager:
                 heartbeat_interval_sec=heartbeat_interval_sec,
                 capabilities=dict(capabilities),
                 config_id=config.config_id,
+                concurrency_limit=max_concurrency,
                 connected_at=now,
                 last_seen_at=now,
                 registered_tools=[item.registered_name for item in registrations],
             )
+            issued = None
+            if namespace not in self.policies:
+                try:
+                    issued = self.directory.register(worker, registrations, enrolling=token.startswith(JOIN), transport=transport)
+                except (OSError, ValueError):
+                    return {'type': 'hello_ack', 'accepted': False, 'error': 'device unavailable or unable to save registration'}
+            elif worker_id in self.directory.records:
+                return {'type': 'hello_ack', 'accepted': False, 'error': 'worker identity unavailable'}
+            replaced = self.workers_by_id.get(worker_id)
+            if replaced:
+                self._unregister_connection_locked(replaced.connection_id, reason='worker_replaced')
             self.workers_by_id[worker_id] = worker
             self.connections[connection_id] = worker_id
 
@@ -481,9 +592,13 @@ class RemoteWorkerManager:
             self._condition.notify_all()
 
         self._bump_tools_reload()
+        if replaced and replaced.websocket is not websocket:
+            with contextlib.suppress(Exception):
+                await replaced.websocket.close()
         return {
             "type": "hello_ack",
             "accepted": True,
+            **({'device_token': issued} if issued else {}),
             "protocol_version": PROTOCOL_VERSION,
             "worker_id": worker_id,
             "connection_id": connection_id,
@@ -511,7 +626,7 @@ class RemoteWorkerManager:
 
         worker_id = str(hello.get("worker_id") or "").strip()
         namespace = str(hello.get("namespace") or "").strip()
-        if not _REMOTE_WORKER_ID_RE.match(worker_id):
+        if worker_id in ('.', '..') or not _REMOTE_WORKER_ID_RE.fullmatch(worker_id):
             raise RemoteWorkerRejected("invalid worker_id")
         if not _REMOTE_TOOL_NAME_RE.match(namespace):
             raise RemoteWorkerRejected("invalid namespace")
@@ -560,12 +675,8 @@ class RemoteWorkerManager:
                 timeout_sec = self._float_config(definition.get("timeout_sec", item.get("timeout_sec")), 30.0, minimum=0.1)
                 stateful = bool(definition.get("stateful", item.get("stateful", False)))
             elif config.allow_dynamic_schema:
-                # [AutoC 2026-08-01] Allow worker-provided schemas only in explicit
-                # development mode. Why: the design says production should not trust
-                # arbitrary worker schema or description data. How: require
-                # allow_dynamic_schema=true when no supervisor-owned definition exists.
-                # Purpose: a token plus allow-list is not enough to mutate tool schemas
-                # unless the operator deliberately enables that mode.
+                # Enrolled devices supply their own declarations. Legacy YAML workers
+                # still require the explicit allow-list and opt-in.
                 description = str(item.get("description") or f"Remote tool {namespace}.{tool_name}")
                 input_schema = item.get("input_schema") if isinstance(item.get("input_schema"), dict) else {"type": "object", "properties": {}, "required": []}
                 timeout_sec = self._float_config(item.get("timeout_sec"), 30.0, minimum=0.1)
@@ -579,8 +690,9 @@ class RemoteWorkerManager:
             schema_fingerprint = self._schema_fingerprint(input_schema)
 
             pool = self.tools_by_registered_name.get(registered_name)
-            if pool is not None:
-                if pool.schema_fingerprint != schema_fingerprint or pool.stateful != stateful:
+            if pool is not None and pool.workers != {worker_id}:
+                if (pool.namespace != namespace or pool.tool_name != tool_name or pool.schema_fingerprint != schema_fingerprint
+                        or pool.stateful != stateful or pool.description != description or pool.timeout_sec != timeout_sec):
                     raise RemoteWorkerRejected(f"conflicting schema for tool: {registered_name}")
 
             registrations.append(
@@ -602,6 +714,51 @@ class RemoteWorkerManager:
         text = json.dumps(schema, sort_keys=True, ensure_ascii=False, default=str)
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
+    async def manage_device(self, *, action: str, worker_id: str, **changes) -> None:
+        async with self._condition:
+            row = self.directory.records.get(worker_id)
+            if not row or row['revoked']:
+                raise ValueError('设备不存在或凭据已撤销。')
+            worker = self.workers_by_id.get(worker_id)
+            if action == 'revoke':
+                if row['legacy']:
+                    raise ValueError('旧版凭据由 remote_workers.yaml 管理。')
+                self.directory.save({**row, 'mode': 'disabled', 'revoked': True, 'key_hash': ''})
+            elif action == 'update':
+                if changes.pop('revision') != row['revision']:
+                    raise ValueError('设备配置或工具定义已变更，请刷新并重新确认。')
+                disabled = set(changes['disabled_tools'])
+                if not disabled.issubset(row['definitions']):
+                    raise ValueError('工具列表已变更，请刷新后重试。')
+                self.directory.save({**row, **changes, 'disabled_tools': sorted(disabled)})
+                if worker:
+                    worker.max_concurrency = min(changes['max_concurrency'], worker.concurrency_limit)
+            elif action != 'disconnect':
+                raise ValueError('不支持的操作。')
+            disconnect = worker and (action != 'update' or changes['mode'] == 'disabled')
+            if disconnect:
+                self._unregister_connection_locked(worker.connection_id, reason='worker_' + action)
+            self._condition.notify_all()
+        if disconnect:
+            self._bump_tools_reload()
+            with contextlib.suppress(Exception):
+                await worker.websocket.close()
+        await self.policy_changed(worker_id=worker_id)
+
+    async def policy_changed(self, *, session_id: str = '', worker_id: str = '') -> None:
+        # Wake queued calls to re-check eligibility, and interrupt revoked in-flight work.
+        async with self._condition:
+            for worker in self.workers_by_id.values():
+                if worker.worker_id == worker_id or (session_id and worker.consent_session == session_id):
+                    worker.consent_session = worker.consent_epoch = ''
+            self._condition.notify_all()
+            pending = [call.call_id for call in self.calls.values()
+                       if call.status == 'running' and call.namespace not in self.policies
+                       and call.worker_id not in self._ordinary_scope(call.context).get(call.registered_name, ('', set()))[1]]
+        for call_id in pending:
+            with contextlib.suppress(RemoteWorkerUnavailable, RemoteCallNotFound):
+                await self.cancel_call(call_id, 'authorization revoked')
+
     async def unregister_worker(self, connection_id: str, *, reason: str = "disconnected") -> None:
         changed = False
         async with self._condition:
@@ -617,6 +774,12 @@ class RemoteWorkerManager:
         worker = self.workers_by_id.pop(worker_id, None)
         if worker is None:
             return False
+        if worker.namespace not in self.policies and worker_id in self.directory.records:
+            row = self.directory.records[worker_id]
+            try:
+                self.directory.save({**row, 'last_seen_at': worker.last_seen_at.isoformat()})
+            except OSError:
+                logger.warning('Could not update worker last seen time')
 
         for call in list(self.calls.values()):
             if call.worker_id == worker_id and call.status in {"running", "cancel_requested"}:
@@ -668,7 +831,7 @@ class RemoteWorkerManager:
                         "tool_name": pool.tool_name,
                         "worker_count": worker_count,
                         "stateful": pool.stateful,
-                        "scoped": pool.namespace in self.policies,
+                        "scoped": True,
                     },
                 }
             )
@@ -761,7 +924,7 @@ class RemoteWorkerManager:
             "tool_name": pool.tool_name,
             "arguments": arguments,
             "deadline_ms": int(timeout * 1000),
-            "context": {key: value for key, value in context.items() if key not in ("execution_id", "worker_id")},
+            "context": {key: value for key, value in context.items() if key not in ("execution_id", "worker_id", "scope")},
         }
         if pool.namespace in self.policies:
             access = self.policies[pool.namespace].access(context) if self.policies[pool.namespace] else None
@@ -769,6 +932,18 @@ class RemoteWorkerManager:
                 await self._fail_call(call.call_id, status="cancelled", error="authorization revoked")
                 raise RemoteWorkerUnavailable("authorization revoked")
             message["context"] = {"scope": access[1], "session_id": access[3]}
+        elif worker.capabilities.get('session_consent') == 1:
+            # A dispatched child may have a different session ID. Only the verified
+            # owning session and its generation are suitable for a phone prompt.
+            claim = self.session_policy(context) if self.session_policy else None
+            if not claim:
+                await self._fail_call(call.call_id, status='cancelled', error='authorization revoked')
+                raise RemoteWorkerUnavailable('authorization revoked')
+            if worker.consent_session != claim[0]:
+                worker.consent_session = claim[0]
+                worker.consent_epoch = uuid.uuid4().hex
+            message['context'] = {'session_id': claim[0], 'session_generation': claim[1],
+                                  'consent_epoch': worker.consent_epoch}
         try:
             await self._send_json(worker.websocket, message)
         except Exception as exc:
@@ -798,21 +973,22 @@ class RemoteWorkerManager:
             if not worker or worker.worker_id not in pool.workers:
                 raise RemoteWorkerUnavailable("authorized device is offline")
             return worker if not worker.running_calls else None
+        grant = self._ordinary_scope(context).get(pool.registered_name)
+        if not grant or grant[0] != context.get('scope'):
+            raise RemoteWorkerUnavailable('worker is not authorized for this execution')
+        allowed_ids = grant[1]
         affinity_key = (route_session_id, pool.namespace) if route_session_id else None
         if pool.stateful and affinity_key is not None:
             affinity_worker_id = self.session_affinity.get(affinity_key)
-            if affinity_worker_id:
-                worker = self.workers_by_id.get(affinity_worker_id)
-                if worker is None or affinity_worker_id not in pool.workers:
-                    self.session_affinity.pop(affinity_key, None)
-                    raise RemoteWorkerUnavailable(f"stateful affinity worker disconnected for {pool.registered_name}")
+            if affinity_worker_id in allowed_ids:
+                worker = self.workers_by_id[affinity_worker_id]
                 if len(worker.running_calls) < worker.max_concurrency:
                     return worker
                 return None
 
         candidates = [
             worker
-            for worker_id in pool.workers
+            for worker_id in allowed_ids
             if (worker := self.workers_by_id.get(worker_id)) is not None and len(worker.running_calls) < worker.max_concurrency
         ]
         if not candidates:
@@ -933,6 +1109,10 @@ class RemoteWorkerManager:
             if worker is None or call is None or call.worker_id != worker.worker_id:
                 return
             if call.status not in {"running", "cancel_requested"}:
+                return
+            if call.cancel_requested:
+                self._finish_call_locked(call, ok=False, status='cancelled', error='cancelled')
+                self._condition.notify_all()
                 return
             worker_id = worker.worker_id
 

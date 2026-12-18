@@ -232,6 +232,35 @@ class SessionStore:
         self._registry[info.session_id] = _session_info_to_entry(info)
         self._flush()
 
+    @staticmethod
+    def _worker_override(value: dict[str, Any]) -> dict[str, Any]:
+        mode = value.get("mode") if isinstance(value, dict) else None
+        workers = value.get("workers", []) if isinstance(value, dict) else None
+        if (mode not in ("inherit", "custom", "disabled") or not isinstance(workers, list)
+                or any(not isinstance(w, str) or not w for w in workers)):
+            raise ValueError("无效的远程设备配置。")
+        return {"mode": mode, "workers": list(dict.fromkeys(workers)) if mode == "custom" else []}
+
+    def remote_worker_override(self, session_id: str) -> dict[str, Any]:
+        # The registry is authoritative; malformed stored policy must not broaden access.
+        value = self._registry[session_id].get("remote_worker_override", {"mode": "inherit"})
+        return self._worker_override(value)
+
+    def update_remote_worker_override(self, session_id: str, override: dict[str, Any]) -> None:
+        value = self._worker_override(override)
+        old = self._registry[session_id]
+        entry = dict(old)
+        if value["mode"] == "inherit":
+            entry.pop("remote_worker_override", None)
+        else:
+            entry["remote_worker_override"] = value
+        self._registry[session_id] = entry
+        try:
+            self._flush(raise_errors=True)
+        except Exception:
+            self._registry[session_id] = old
+            raise
+
     def update_provider_override(self, session_id: str, provider_override: dict[str, Any]) -> None:
         """更新 session 的 provider_override 并落盘。"""
         entry = self._registry.get(session_id)

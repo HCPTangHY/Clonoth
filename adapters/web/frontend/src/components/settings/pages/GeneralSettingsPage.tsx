@@ -4,16 +4,18 @@
 // authentication no longer requires editing App.tsx or unrelated settings pages.
 import { useEffect, useState } from 'react';
 
-import { checkAdminAuth, checkHealth, getModelConfig, getNodes } from '../../../api/supervisorClient';
-import { android, androidCall } from '../../../api/android';
-import { desktop, remoteOrigin, serverOrigin } from '../../../api/connection';
+import { checkAdminAuth, getModelConfig, getNodes } from '../../../api/supervisorClient';
+import { android } from '../../../api/android';
+import { remoteOrigin, serverOrigin, standalone } from '../../../api/connection';
+import { InstanceAccessCard } from './InstanceAccessCard';
+import { RemoteWorkersCard } from './RemoteWorkersCard';
 import { ServerPicker } from '../../auth/ServerPicker';
 import { useChatStore } from '../../../store/chatStore';
-import { closeDesktopNotifications, DESKTOP_PREF, desktopEnabled } from '../../../store/notifications';
+import { desktopEnabled, nativeNotices, setNotificationsEnabled } from '../../../store/notifications';
 import { useSettingsStore } from '../../../store/settingsStore';
 import { Button } from '../../common';
 
-function DesktopNotifications() {
+function NotificationSettings() {
   const [enabled, setEnabled] = useState(desktopEnabled);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -24,12 +26,10 @@ function DesktopNotifications() {
     setBusy(true);
     setError('');
     try {
-      if (!enabled && (android ? await androidCall('permission', remoteOrigin) : await Notification.requestPermission()) !== 'granted') {
+      if (!await setNotificationsEnabled(!enabled)) {
         setError(android ? '请在系统设置中允许 Clonoth 发送通知。' : '未获得通知权限，可在浏览器的网站设置中允许通知。');
         return;
       }
-      localStorage.setItem(DESKTOP_PREF, enabled ? 'off' : 'on');
-      if (enabled) closeDesktopNotifications();
       setEnabled(!enabled);
     } catch { setError('无法保存通知设置，请检查浏览器权限。'); }
     finally { setBusy(false); }
@@ -37,14 +37,16 @@ function DesktopNotifications() {
   return (
     <div className="mb-4 flex items-center justify-between gap-4 border border-[var(--duties-border)] p-4">
       <div>
-        <h3 className="mb-2 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-[var(--duties-tertiary)]">{label}</h3>
+        <h3 className="mb-2 font-mono text-xs tracking-widest text-[var(--duties-tertiary)]">{nativeNotices ? '桌面应用' : label}</h3>
         <p className="text-sm leading-relaxed" role="status">
-          {!supported ? '此环境不支持系统通知，请使用支持通知的浏览器和 HTTPS。'
+          {nativeNotices ? '请在桌面设置中管理后台通知和任务栏提醒。'
+            : !supported ? '此环境不支持系统通知，请使用支持通知的浏览器和 HTTPS。'
             : denied ? '浏览器已禁止通知，可在网站设置中允许。'
             : error || (android ? '仅在后台连接仍然有效时提醒。系统暂停应用后，返回时同步未读消息。' : '仅在网页处于后台时提醒，不显示消息正文。')}
         </p>
       </div>
-      <Button role="switch" aria-label={label} aria-checked={enabled} disabled={!supported || denied || busy}
+      {/* desktop.js locates this button by aria-label and inserts its own settings action. */}
+      <Button hidden={nativeNotices} role="switch" aria-label={label} aria-checked={enabled} disabled={nativeNotices || !supported || denied || busy}
         className="shrink-0" variant={enabled ? 'primary' : 'ghost'} onClick={toggle}>
         {enabled ? '已开启' : '已关闭'}
       </Button>
@@ -60,7 +62,6 @@ export const GeneralSettingsPage = () => {
     setAdminToken,
     setAuthenticated,
     setAvailableNodes,
-    setConnected,
     setModelConfig,
   } = useSettingsStore();
   const [tokenInput, setTokenInput] = useState(adminToken || '');
@@ -81,19 +82,6 @@ export const GeneralSettingsPage = () => {
       setModelConfig(cfg);
     } catch { /* keep existing cached model config if refresh fails */ }
   };
-
-  useEffect(() => {
-    // [2026-06-01] Settings refreshes health once when opened.
-    // Why: App.tsx already performs periodic health checks, but the General page
-    // should not show a stale status immediately after navigation. How: call the
-    // same health endpoint on mount and update the shared connection flag. Purpose:
-    // the status card reflects the current Supervisor state.
-    // On desktop only the main window's health loop counts consecutive failures.
-    if (desktop) return;
-    checkHealth()
-      .then(() => setConnected(true))
-      .catch(() => setConnected(false));
-  }, [setConnected]);
 
   useEffect(() => {
     // [2026-06-01] Reuse a saved admin token when the settings page is opened.
@@ -171,7 +159,9 @@ export const GeneralSettingsPage = () => {
         <ServerPicker />
       </div>
 
-      <DesktopNotifications />
+      {!standalone && !remoteOrigin && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname) && <InstanceAccessCard />}
+      {isAuthenticated && <RemoteWorkersCard />}
+      <NotificationSettings />
       <div className="border border-[var(--duties-border)] p-4">
         <p className="mb-3 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-[var(--duties-tertiary)]">管理员令牌</p>
         {isAuthenticated ? (

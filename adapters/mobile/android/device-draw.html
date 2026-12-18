@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:; base-uri 'none'; form-action 'none'">
+<style>
+body{font:14px system-ui;margin:12px;color:#202020;background:#fafafa}canvas{display:block;max-width:100%;max-height:40vh;margin:0 auto;background:repeating-conic-gradient(#ddd 0% 25%,white 0% 50%) 0/20px 20px}label{display:flex;gap:10px;align-items:center;margin:14px 0}input{min-width:0;flex:1}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:22vh;overflow:auto}button{width:100%;padding:12px;border:1px solid #333;background:#222;color:white}button:disabled{opacity:.4}
+</style>
+<canvas></canvas>
+<label>参数 <input type="range" min="0" max="100" value="50"><output>50</output></label>
+<pre aria-live="polite"></pre>
+<button type="button" disabled>采用结果</button>
+<script>
+// Only this local controller has an output port. Model code runs in a separate,
+// time-limited Worker. No file handles, server address or account data enter it.
+const preview = document.querySelector('canvas');
+const slider = document.querySelector('input');
+const log = document.querySelector('pre');
+const accept = document.querySelector('button');
+let task, timer;
+function draw({code, width, height, save}) {
+  preview.width = width;
+  preview.height = height;
+  accept.textContent = save ? '保存 PNG 并返回文字结果' : '仅返回文字结果';
+  function run() {
+    task?.terminate();
+    clearTimeout(timer);
+    accept.disabled = true;
+    log.textContent = '绘制中…';
+    const source = `onmessage = async ({data: {width, height, value}}) => {
+      try {
+        const canvas = new OffscreenCanvas(width, height);
+        const ctx = canvas.getContext('2d');
+        const result = await (async function(canvas, ctx, value) {\n${code}\n})(canvas, ctx, value);
+        const text = JSON.stringify(result ?? null);
+        if (typeof text !== 'string' || text.length > 16384) throw Error('结果超过 16384 个字符');
+        if (canvas.width !== width || canvas.height !== height) throw Error('请通过参数指定画布尺寸');
+        const bitmap = canvas.transferToImageBitmap();
+        postMessage({text, bitmap}, [bitmap]);
+      } catch (e) { postMessage({error: String(e).slice(0, 512)}); }
+    }`;
+    const url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
+    const worker = task = new Worker(url);
+    URL.revokeObjectURL(url);
+    function finish(message) {
+      if (task !== worker) return;
+      worker.terminate();
+      task = null;
+      clearTimeout(timer);
+      log.textContent = message;
+    }
+    timer = setTimeout(() => finish('脚本运行超过 5 秒，已停止。'), 5000);
+    worker.onerror = () => finish('脚本无法运行，请检查语法和 WebView 版本。');
+    worker.onmessage = ({data}) => {
+      if (task !== worker) return;
+      const {bitmap, text, error} = data || {};
+      if (!(bitmap instanceof ImageBitmap) || bitmap.width !== width || bitmap.height !== height ||
+          typeof text !== 'string' || text.length > 16384) {
+        finish(typeof error === 'string' ? error.slice(0, 512) : '结果格式无效');
+        return;
+      }
+      const ctx = preview.getContext('2d');
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      finish('将返回服务器：\n' + text);
+      accept.disabled = false;
+      accept.onclick = () => {
+        accept.disabled = true;
+        const png = save ? preview.toDataURL('image/png').split(',')[1] : '';
+        if (png.length > 5600000) { log.textContent = '图片过大，请减小尺寸'; return; }
+        DevicePreview.postMessage(JSON.stringify({text, png}));
+      };
+    };
+    worker.postMessage({width, height, value: Number(slider.value)});
+  }
+  slider.oninput = () => { document.querySelector('output').textContent = slider.value; accept.disabled = true; };
+  slider.onchange = run;
+  run();
+}
+</script>
+</html>

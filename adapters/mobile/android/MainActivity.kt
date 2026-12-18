@@ -21,16 +21,19 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 class MainActivity : TauriActivity() {
+    private val workerSettings by lazy { WorkerSettings(this) }
     private val credentials by lazy { Credentials(this) }
     private val logins = Executors.newSingleThreadExecutor()
     private val transfers = Executors.newFixedThreadPool(3)
     private val downloads = ConcurrentHashMap.newKeySet<String>()
+    private val instanceFiles = ConcurrentHashMap<String, InstanceDownload>()
     private val notices by lazy { getSystemService(NotificationManager::class.java) }
     private val channel = "session"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        transfers.execute { cleanClipboardImages(applicationContext) }
         notices.createNotificationChannel(NotificationChannel(channel, "会话提醒", NotificationManager.IMPORTANCE_DEFAULT))
         val content = findViewById<android.view.View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
@@ -62,6 +65,12 @@ class MainActivity : TauriActivity() {
                     if (!isDestroyed) reply.postMessage(JSONObject().put("id", id).put("value", value).toString())
                 }
             }
+            // The chat bridge can open local settings, never supply credentials,
+            // accept a grant or invoke a phone tool.
+            if (request.optString("action") == "workerSettings") {
+                if (hasWindowFocus()) workerSettings.open()
+                return@addWebMessageListener
+            }
             val origin = request.optString("origin")
             val url = runCatching { URI(origin) }.getOrNull()
             if (url?.scheme != "https" || url.host == null || url.rawUserInfo != null ||
@@ -69,6 +78,8 @@ class MainActivity : TauriActivity() {
                 respond()
                 return@addWebMessageListener
             }
+            val host = url.host.lowercase().trimEnd('.')
+            val instance = host.startsWith("cln3-") && host.endsWith(".invalid")
             when (request.optString("action")) {
                 "read", "write" -> logins.execute {
                     respond(runCatching {
@@ -76,7 +87,39 @@ class MainActivity : TauriActivity() {
                         else { credentials.write(origin, request.getString("token")); "ok" }
                     }.getOrNull())
                 }
+                "instanceChunk", "instanceCancel" -> {
+                    val transfer = request.optString("transfer")
+                    val mode = request.optString("mode")
+                    val allowed = when (mode) {
+                        "" -> instance
+                        "copy", "save" -> instance || (!host.startsWith("cln1-") && !host.startsWith("cln3-") && !host.endsWith(".invalid"))
+                        else -> false
+                    }
+                    if (!allowed || !transfer.matches(Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) ||
+                        request.optString("data").length > 65536) {
+                        respond()
+                        return@addWebMessageListener
+                    }
+                    val key = "$origin/$mode/$transfer"
+                    val active = instanceFiles[key]
+                    if (request.getString("action") == "instanceCancel") {
+                        active?.cancel()
+                    } else if (active != null) {
+                        if (!active.offer(request, ::respond)) respond()
+                    } else if (request.optInt("offset", -1) == 0 && instanceFiles.size < 3) {
+                        val file = InstanceDownload()
+                        instanceFiles[key] = file
+                        file.offer(request, ::respond)
+                        transfers.execute {
+                            try { file.save(applicationContext) } finally { instanceFiles.remove(key, file) }
+                        }
+                    } else respond()
+                }
                 "download" -> {
+                    if (host.startsWith("cln1-") || host.startsWith("cln3-") || host.endsWith(".invalid")) {
+                        respond()
+                        return@addWebMessageListener
+                    }
                     downloads.add(id)
                     transfers.execute {
                         val result = runCatching {
@@ -115,10 +158,19 @@ class MainActivity : TauriActivity() {
     override fun onResume() {
         super.onResume()
         notices.cancel(1)
+        WorkerService.attach(this)
+    }
+
+    override fun onPause() {
+        WorkerService.detach(this)
+        super.onPause()
     }
 
     override fun onDestroy() {
+        workerSettings.dismiss()
         downloads.clear()
+        instanceFiles.values.forEach { it.cancel() }
+        instanceFiles.clear()
         transfers.shutdownNow()
         logins.shutdown()
         super.onDestroy()

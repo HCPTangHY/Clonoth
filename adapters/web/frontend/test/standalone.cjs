@@ -137,13 +137,19 @@ test('standalone Web keeps each server, panel and event stream separate', { time
   await login(a);
   await checkPanel(a);
   await checkPanel(a);
-  await button('切换服务器').click();
+  await button('管理服务器').click();
+  const manager = page.getByRole('dialog', { name: '管理服务器', exact: true });
+  await manager.getByRole('button', { name: '添加服务器', exact: true }).click();
   await selectServer(b);
   assert.ok(b.requests.every(r => !r.auth), 'new origin received a credential before login');
   await login(b);
   await checkPanel(b);
-  await button('切换服务器').click();
-  await button(a.origin).click();
+  await button('返回聊天').click();
+  await page.getByRole('button', { name: /^服务器连接，.*，已连接$/ }).click();
+  const menu = page.getByRole('group', { name: '服务器连接', exact: true });
+  await menu.getByRole('button', { name: `当前服务器 ${b.origin}`, exact: true }).waitFor();
+  assert.equal(await menu.getByRole('button', { name: /本站|新建窗口|新窗口打开|启动本地服务|切换至 · / }).count(), 0);
+  await menu.getByRole('button', { name: `切换至 ${a.origin}`, exact: true }).click();
   // A remembered server should sign in with its own credential on return.
   await button('设置').click();
   await checkPanel(a);

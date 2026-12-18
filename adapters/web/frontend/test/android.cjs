@@ -18,6 +18,10 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
   page.on('pageerror', e => errors.push(e.message));
   await page.exposeFunction('nativeCall', request => {
     calls.push(request);
+    if (request.action === 'workerSettings') {
+      assert.deepEqual(request, { action: 'workerSettings', origin: '' });
+      return 'ok';
+    }
     assert.equal(request.origin, server);
     if (request.action === 'write') credentials.set(request.origin, request.token);
     if (request.action === 'read') return credentials.get(request.origin) || '';
@@ -38,7 +42,8 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
     'config/providers': { providers: { demo: { api_key_present: true } } }, config: { openai: { model: 'demo' } },
     plugins: { plugins: [] }, sessions: [{ session_id: 's', conversation_key: 'web:s', channel: 'web', updated_at: now, created_at: now }],
     'sessions/s/history': { messages: [{ role: 'user', content: 'Android test', created_at: now, id: 'm',
-      attachments: [{ path: 'data/attachments/s/sample.bin', name: 'sample.bin', type: 'file' }] }], total: 1, has_more: false },
+      attachments: [{ path: 'data/attachments/s/sample.bin', name: 'sample.bin', type: 'file' },
+        { path: 'data/attachments/s/preview.png', name: 'preview.png', type: 'image' }] }], total: 1, has_more: false },
     'sessions/s/download-ticket': { ticket },
   };
   await page.routeWebSocket(/.*/, socket => {
@@ -48,13 +53,15 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
     sockets.push(frames);
     socket.onMessage(data => frames.push(JSON.parse(String(data))));
   });
-  await page.route('**/*', route => {
+  await page.route('**/*', async route => {
     const url = new URL(route.request().url());
     if (url.origin === origin) return route.fulfill({ path: path.join(__dirname, '../dist-standalone', url.pathname === '/' ? 'index.html' : url.pathname) });
     assert.equal(url.origin, server);
     const name = url.pathname.slice(4);
     const auth = route.request().headers().authorization;
     if (name === 'health' && !credentials.size) assert.equal(auth, undefined);
+    if (name === 'sessions/s/file') return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin },
+      contentType: 'image/png', path: path.join(__dirname, '../dist-standalone/favicon-192.png') });
     if (name.endsWith('/download-ticket')) assert.equal(auth, 'Bearer test-mobile');
     return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin }, json: fixtures[name] || [] });
   });
@@ -62,16 +69,36 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
   assert.equal(await page.evaluate(() => window.isSecureContext && !!crypto.subtle && typeof crypto.randomUUID === 'function'), true);
   const input = page.locator('input[type=url]');
   const button = name => page.getByRole('button', { name, exact: true });
+  await button('本机 Worker 设置').click();
+  await page.waitForFunction(() => document.activeElement?.textContent === '本机 Worker 设置');
   await input.fill('http://127.0.0.1:9999');
   await button('连接').click();
   await page.getByRole('alert').filter({ hasText: /仅支持 HTTPS/ }).waitFor();
   await input.fill(server);
   await button('连接').click();
+  const manager = page.getByRole('dialog', { name: '管理服务器', exact: true });
+  await button('管理服务器').click();
+  await manager.getByRole('button', { name: '关闭管理服务器', exact: true }).click();
+  await manager.waitFor({ state: 'hidden' });
   await page.getByPlaceholder('管理员令牌').fill('test-mobile');
   await button('登录').click();
   await page.getByText('Android test', { exact: true }).waitFor();
   assert.equal(credentials.get(server), 'test-mobile');
   assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('test-mobile')), false);
+  assert.equal(await button('手机工具').count(), 0);
+  await page.getByAltText('preview.png').click();
+  const preview = page.getByRole('dialog', { name: '图片预览' });
+  await button('放大').click();
+  assert.ok(await preview.evaluate(el => [el, ...el.querySelectorAll('footer, button')]
+    .every(item => getComputedStyle(item).borderRadius === '0px')));
+  await button('复制图片').click();
+  await preview.getByText('已复制图片').waitFor();
+  const chunks = calls.filter(c => c.action === 'instanceChunk' && c.mode === 'copy');
+  const png = Buffer.concat(chunks.map(c => Buffer.from(c.data, 'base64')));
+  assert.equal(png.length, Number(chunks[0].total));
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.equal(await page.evaluate(() => window.dispatchEvent(new Event('clonoth:back', { cancelable: true }))), false);
+  await preview.waitFor({ state: 'hidden' });
   await page.getByText('sample.bin', { exact: true }).first().click();
   await page.getByText('已保存').waitFor();
   const download = calls.find(c => c.action === 'download');
@@ -81,8 +108,14 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
   await page.getByText('Android test', { exact: true }).waitFor();
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   await page.waitForFunction(() => !!document.querySelector('[data-message-id]'));
-  await page.getByTitle('收起侧栏').click();
-  await button(`管理服务器，${server}，已连接`).click();
+  async function openSettings() {
+    await page.getByTitle('收起侧栏').click();
+    await button('设置').click();
+    await page.getByRole('heading', { name: '通用', exact: true }).waitFor();
+  }
+  await openSettings();
+  assert.equal(calls.filter(c => c.action === 'workerSettings').length, 1);
+  assert.ok(await button('本机 Worker 设置').isVisible());
   await page.getByRole('switch', { name: '系统通知' }).click();
   await page.getByRole('switch', { name: '系统通知', checked: true }).waitFor();
   assert.equal(sockets.length, 3);
@@ -95,10 +128,46 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
   for (const frames of sockets) assert.deepEqual(frames[0], { type: 'auth', token: 'test-mobile' });
   assert.equal(await page.evaluate(() => window.dispatchEvent(new Event('clonoth:back', { cancelable: true }))), false);
   await page.getByText('Android test', { exact: true }).waitFor();
-  await page.getByTitle('收起侧栏').click();
-  await button(`管理服务器，${server}，已连接`).click();
+  await openSettings();
   await button('退出登录').click();
   await page.getByPlaceholder('管理员令牌').waitFor();
   assert.equal(credentials.get(server), '');
   assert.deepEqual(errors, []);
+});
+
+test('Android drawing preview isolates the worker, waits for acceptance and stops a busy script', { timeout: 18000 }, async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium' });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  const requests = [], messages = [];
+  await page.exposeFunction('output', text => messages.push(JSON.parse(text)));
+  await page.route('**/*', route => {
+    if (route.request().url() === 'https://canvas.invalid/') return route.fulfill({
+      path: path.join(__dirname, '../../../mobile/android/device-draw.html'), contentType: 'text/html; charset=utf-8',
+    });
+    requests.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto('https://canvas.invalid/');
+  await page.evaluate(() => {
+    window.DevicePreview = { postMessage: window.output };
+    draw({ width: 40, height: 40, save: true, code: `
+      const network = await fetch('https://blocked.invalid/').then(() => true, () => false);
+      ctx.fillStyle = 'red'; ctx.fillRect(0,0,value,40);
+      return [typeof DevicePreview, typeof ClonothAndroid, typeof document, network, value];` });
+  });
+  await page.getByText(/undefined.*false,50/).waitFor();
+  assert.deepEqual(messages, []);
+  await page.locator('input').focus();
+  await page.keyboard.press('ArrowLeft');
+  await page.getByText(/undefined.*false,49/).waitFor();
+  await page.getByRole('button').click();
+  await page.evaluate(() => draw({ width: 2, height: 2, save: false, code: 'while (true) {}' }));
+  await page.getByText(/已停止/).waitFor();
+  assert.equal(await page.getByRole('button').isDisabled(), true);
+  assert.deepEqual(requests, []);
+  assert.equal(messages.length, 1);
+  assert.deepEqual(JSON.parse(messages[0].text), ['undefined', 'undefined', 'undefined', false, 49]);
+  assert.equal(Buffer.from(messages[0].png, 'base64').subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
 });

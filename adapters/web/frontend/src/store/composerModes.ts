@@ -43,6 +43,13 @@ export function resolveComposerSubmission(text: string, selected: string, modes:
 }
 
 export const composerDrafts = new Map<string, { text: string; attachments: Attachment[]; mode: string }>();
+export function hasComposerDrafts(): boolean {
+  for (const draft of composerDrafts.values()) {
+    if (draft.text.length || draft.attachments.length) return true;
+  }
+  return false;
+}
+
 const modeStates = new Map<string, Record<string, unknown>>();
 export function getComposerModeState(scope: string, id: string): Record<string, unknown> {
   const key = JSON.stringify([scope, id]);

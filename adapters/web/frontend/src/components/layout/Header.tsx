@@ -41,6 +41,7 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
   useEffect(() => { setDraftTitle(title); }, [title]);
 
   // 后端 /active_node 返回已解析的有效模型；Header 不再自行拼 fallback。
+  const nodeLabel = activeNode?.name || displayNodeId || '选择节点';
   const displayModel = (hasSession && activeEffectiveModel) || '(默认)';
 
   const openSessionConfigModal = (focus: 'node' | 'model' | 'workspace' | 'title') => {
@@ -122,7 +123,7 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
               {title}
             </h2>
             <span
-              className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded border border-[var(--duties-border)] px-1.5 py-0.5 font-mono text-[0.55rem] text-[var(--duties-tertiary)] transition-colors hover:border-[var(--duties-text)] hover:text-[var(--duties-text)]"
+              className="inline-flex max-w-[45%] shrink-0 cursor-pointer items-center gap-0.5 border border-[var(--duties-border)] px-1.5 py-0.5 font-mono text-[0.55rem] text-[var(--duties-tertiary)] transition-colors hover:border-[var(--duties-text)] hover:text-[var(--duties-text)]"
               onClick={() => {
                 if (workspaceName) {
                   const { panelOverlay, setPanelOverlay } = useViewStore.getState();
@@ -143,33 +144,32 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
               }}
               title={workspaceName ? '左键打开文件树 · 右键编辑工作区' : '设置工作区'}
             >
-              <Icon name="folder" size={11} />
-              {workspaceName || '设置工作区'}
+              <Icon name="folder" size={11} className="relative -top-[3px] shrink-0" />
+              <span className="truncate">{workspaceName || '设置工作区'}</span>
             </span>
           </div>
-          <div className="mt-1 flex items-center gap-1.5 font-mono text-[0.6rem] text-[var(--duties-tertiary)]">
-            <span
-              className="inline-flex cursor-pointer items-center gap-1 transition-colors hover:text-[var(--duties-text)]"
-              onClick={() => openSessionConfigModal('node')}
-              title="切换节点"
-            >
-              <Icon name="hub" size={13} />
-              <span>{activeNode?.name || displayNodeId || '选择节点'}</span>
-            </span>
-            <span className="text-[var(--duties-border)]">/</span>
-            <span
-              className="inline-flex cursor-pointer items-center gap-1 transition-colors hover:text-[var(--duties-text)]"
-              onClick={() => openSessionConfigModal('model')}
-              title="模型配置"
-            >
-              <Icon name="model_training" size={13} />
-              <span>{displayModel}</span>
-            </span>
+          {/* Keep the original two-line height; button padding extends into the gutter. */}
+          <div role="group" aria-label="会话配置"
+            className="mt-1 flex w-fit max-w-full items-center font-mono text-[0.6rem] text-[var(--duties-tertiary)]">
+            <button type="button" aria-haspopup="dialog" title={`会话配置 · 节点：${nodeLabel}`} aria-label={`会话配置 · 节点：${nodeLabel}`}
+              className="-mt-1 -mb-1.5 flex min-w-0 items-center gap-0.5 pt-1 pr-1 pb-1.5 transition-colors hover:text-[var(--duties-text)] focus-visible:ring-2 active:text-[var(--duties-text)]"
+              onClick={() => openSessionConfigModal('node')}>
+              <Icon name="hub" size={12} className="shrink-0" />
+              <span className="truncate">{nodeLabel}</span>
+            </button>
+            <span aria-hidden="true" className="shrink-0 text-[var(--duties-border)]">/</span>
+            <button type="button" aria-haspopup="dialog" title={`会话配置 · 模型：${displayModel}`} aria-label={`会话配置 · 模型：${displayModel}`}
+              className="-mt-1 -mb-1.5 flex min-w-0 items-center gap-0.5 pt-1 pb-1.5 pl-1 transition-colors hover:text-[var(--duties-text)] focus-visible:ring-2 active:text-[var(--duties-text)]"
+              onClick={() => openSessionConfigModal('model')}>
+              <Icon name="model_training" size={12} className="shrink-0" />
+              <span className="truncate">{displayModel}</span>
+              <Icon name="expand_more" size={12} className="shrink-0" />
+            </button>
           </div>
         </div>
 
         {/* Right: action buttons */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 empty:hidden">
           {viewingChildNodeId && onExitChildSession && (
             <Button className="h-7 px-2 text-[0.6rem]" onClick={onExitChildSession} variant="ghost">
               {/* [2026-06-03] Why: child-session view temporarily replaces the parent
@@ -231,9 +231,10 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
           </div>
         </div>
       )}
-      {/* Node/Model/Workspace config modal */}
-      {(configModalFocus === 'node' || configModalFocus === 'model' || configModalFocus === 'workspace') && (
+      {configModalFocus && configModalFocus !== 'title' && (
         <SessionConfigModal
+          key={sessionId}
+          child={Boolean(viewingChildNodeId)}
           focus={configModalFocus}
           onClose={() => setConfigModalFocus(null)}
           sessionId={sessionId}

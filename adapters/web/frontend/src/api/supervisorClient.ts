@@ -2,6 +2,7 @@
 import type { NodeDef, SupervisorEvent } from '../types';
 
 import { apiBase as API, remoteOrigin, serverOrigin, storedToken } from './connection';
+import { instanceFetch, instanceSocket, isInstance } from './instance';
 import hostAssets from './hostAssets.json';
 
 export function supervisorSocketUrl(origin: string): string {
@@ -26,7 +27,7 @@ function _fetch(path: string, init?: RequestInit): Promise<Response> {
     merged.headers = { ...authHeaders(token), ...(merged.headers || {}) };
     init = merged;
   }
-  return fetch(`${API}${path}`, { ...init, redirect: 'error', credentials: 'omit' });
+  return instanceFetch(`${API}${path}`, { ...init, redirect: 'error', credentials: 'omit' });
 }
 
 /** Authenticated fetch that throws on non-ok responses. */
@@ -209,7 +210,7 @@ export async function postInbound(params: {
 // the other sessions. How: keep one long-lived /v1/ws connection and let the store
 // route each SupervisorEvent by event.session_id. Purpose: realtime delivery no
 // longer depends on the fragile in-memory polling buffer or on the selected chat.
-let _globalWs: WebSocket | null = null;
+let _globalWs: WebSocket | ReturnType<typeof instanceSocket> | null = null;
 let lastSocketActivity = 0;
 
 // The Supervisor sends a ping every 30 seconds on an idle stream. Allow two
@@ -237,7 +238,8 @@ export function connectGlobalWS(
   disconnectGlobalWS();
 
   const _wsToken = getStoredAdminToken();
-  const ws = new WebSocket(supervisorSocketUrl(serverOrigin || window.location.origin));
+  const ws = isInstance(remoteOrigin) ? instanceSocket(remoteOrigin, _wsToken)
+    : new WebSocket(supervisorSocketUrl(serverOrigin || window.location.origin));
   _globalWs = ws;
   lastSocketActivity = Date.now();
 
@@ -255,7 +257,7 @@ export function connectGlobalWS(
     onOpen?.();
   };
 
-  ws.onmessage = (msgEvent) => {
+  ws.onmessage = (msgEvent: MessageEvent<string>) => {
     if (_globalWs !== ws) return;
     lastSocketActivity = Date.now();
     try {
@@ -410,12 +412,13 @@ async function readRawConfig(path: string, token: string): Promise<string> {
   // the same {content:string} shape. How: centralize bearer auth and response
   // unwrapping in one helper. Purpose: page code edits text without duplicating API
   // response handling or accidentally returning the wrapper object.
-  const resp = await apiFetch(path, { headers: authHeaders(token) });
+  const resp = await apiFetch(path, { headers: authHeaders(token), cache: 'no-store' });
   const json = await resp.json();
-  return typeof json.content === 'string' ? json.content : '';
+  if (typeof json.content !== 'string') throw new Error('服务未返回配置内容，请重新读取。');
+  return json.content;
 }
 
-async function writeRawConfig(path: string, token: string, content: string): Promise<any> {
+async function writeRawConfig(path: string, token: string, content: string, previous?: string): Promise<any> {
   // [2026-06-02] Shared raw-config writer for the expanded Settings tabs.
   // Why: every raw editor saves through the same {content:string} backend model. How:
   // send JSON with the admin bearer header in one helper. Purpose: the UI can add new
@@ -423,7 +426,7 @@ async function writeRawConfig(path: string, token: string, content: string): Pro
   const resp = await apiFetch(path, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify({ content }),
+    body: JSON.stringify({ content, previous }),
   });
   return resp.json();
 }
@@ -496,7 +499,7 @@ export interface AuthStatus {
 
 export async function getAuthStatus(): Promise<AuthStatus | null> {
   try {
-    const resp = await fetch(`${API}/admin/auth/status`, { redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(9000) });
+    const resp = await instanceFetch(`${API}/admin/auth/status`, { redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(9000) });
     if (!resp.ok) return null;
     const status = await resp.json();
     return ['setup', 'jwt', 'token'].includes(status?.mode) ? status : null;
@@ -506,7 +509,7 @@ export async function getAuthStatus(): Promise<AuthStatus | null> {
 // Only an explicit rejection is grounds to discard a saved credential.
 export async function checkAdminAuth(token: string): Promise<boolean | null> {
   try {
-    const resp = await fetch(`${API}/admin/auth/check`, { headers: authHeaders(token), redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(9000) });
+    const resp = await instanceFetch(`${API}/admin/auth/check`, { headers: authHeaders(token), redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(9000) });
     if (resp.status === 401) return false;
     return resp.ok ? true : null;
   } catch { return null; }
@@ -516,7 +519,7 @@ export async function loginWithCredentials(
   username: string, password: string,
 ): Promise<{ ok: boolean; token?: string; error?: string }> {
   try {
-    const resp = await fetch(`${API}/admin/auth/login`, {
+    const resp = await instanceFetch(`${API}/admin/auth/login`, {
       redirect: 'error', credentials: 'omit',
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -524,6 +527,8 @@ export async function loginWithCredentials(
     });
     if (!resp.ok) {
       const d = await resp.json().catch(() => ({}));
+      if (resp.status === 401) return { ok: false, error: '用户名或密码错误。' };
+      if (resp.status === 429) return { ok: false, error: '登录尝试过多，请稍后重试。' };
       return { ok: false, error: d.detail || '登录失败' };
     }
     const d = await resp.json();
@@ -537,7 +542,7 @@ export async function setupAuth(
   username: string, password: string,
 ): Promise<{ ok: boolean; token?: string; error?: string }> {
   try {
-    const resp = await fetch(`${API}/admin/auth/setup`, {
+    const resp = await instanceFetch(`${API}/admin/auth/setup`, {
       redirect: 'error', credentials: 'omit',
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -555,6 +560,89 @@ export async function setupAuth(
 }
 
 // ── Nodes ──
+
+export interface InstanceAccess {
+  enabled: boolean;
+  state: 'off' | 'connecting' | 'online' | 'reconnecting' | 'error';
+  address: string;
+  relay: string;
+  clients: number;
+}
+
+export async function instanceAccess(settings?: {enabled: boolean; relay?: string}): Promise<InstanceAccess> {
+  const response = await apiFetch('/admin/instance-access', settings && {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings),
+  });
+  return response.json();
+}
+
+export type WorkerPolicy = 'global' | 'session' | 'disabled';
+export interface RemoteDevice {
+  worker_id: string;
+  worker_name: string;
+  namespace: string;
+  online: boolean;
+  transport: 'direct' | 'relay';
+  mode: WorkerPolicy;
+  tools: string[];
+  disabled_tools: string[];
+  revision?: string;
+  definitions?: Record<string, { description: string; input_schema: object }>;
+  max_concurrency: number;
+  running_calls: number;
+  last_seen_at: string;
+  legacy: boolean;
+  revoked: boolean;
+  version: string;
+  platform: string;
+  changes: string[];
+}
+
+export interface DeviceList {
+  workers: RemoteDevice[];
+  local: boolean;
+  enabled?: boolean;
+  has_key?: boolean;
+  default_mode?: 'global' | 'session';
+}
+
+export type WorkerAction =
+  | { action: 'settings'; enabled: boolean; default_mode: 'global' | 'session' }
+  | { action: 'rotate' }
+  | { action: 'update'; worker_id: string; revision: string; mode: WorkerPolicy; disabled_tools: string[]; max_concurrency: number }
+  | { action: 'disconnect' | 'revoke'; worker_id: string };
+
+export interface WorkerOverride {
+  mode: 'inherit' | 'custom' | 'disabled';
+  workers: string[];
+}
+
+export async function remoteDevices(): Promise<DeviceList> {
+  const list = await (await apiFetch('/remote/devices', { cache: 'no-store' })).json();
+  if (!Array.isArray(list?.workers)) throw new Error('无法读取远程设备列表。');
+  return list;
+}
+
+export async function manageWorker(action: WorkerAction): Promise<{ ok: true; token?: string }> {
+  const result = await (await apiFetch('/admin/remote-workers', {
+    method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(action),
+  })).json();
+  if (!result?.ok || (action.action === 'rotate' && !result.token)) throw new Error('设备设置未保存。');
+  return result;
+}
+
+export async function sessionWorkers(sessionId: string, edit?: WorkerOverride): Promise<WorkerOverride> {
+  const response = await apiFetch(`/sessions/${encodeURIComponent(sessionId)}/remote_worker_override`, {
+    cache: 'no-store', ...(!edit ? {} : edit.mode === 'inherit' ? { method: 'DELETE' } : {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(edit),
+    }),
+  });
+  const result = await response.json();
+  if (!Array.isArray(result?.workers) || !['inherit', 'custom', 'disabled'].includes(result.mode)) {
+    throw new Error('无法读取会话的远程设备设置。');
+  }
+  return result;
+}
 
 export async function getNodes(token: string): Promise<AdminNode[]> {
   const resp = await apiFetch('/admin/config/nodes', { headers: authHeaders(token) });
@@ -647,12 +735,22 @@ export async function updateFallbacks(
   return resp.json();
 }
 
-export function getRuntimeRaw(token: string): Promise<string> {
+// A settings tab may be reopened before its previous PUT completes.
+let runtimeWrite: Promise<unknown> | undefined;
+
+export async function getRuntimeRaw(token: string): Promise<string> {
+  if (runtimeWrite) await runtimeWrite;
   return readRawConfig('/admin/config/runtime/raw', token);
 }
 
-export function updateRuntimeRaw(token: string, yaml: string): Promise<any> {
-  return writeRawConfig('/admin/config/runtime/raw', token, yaml);
+export async function updateRuntimeRaw(token: string, yaml: string, previous?: string): Promise<void> {
+  const write = writeRawConfig('/admin/config/runtime/raw', token, yaml, previous);
+  runtimeWrite = write;
+  try {
+    await write;
+  } finally {
+    if (runtimeWrite === write) runtimeWrite = undefined;
+  }
 }
 
 export function getPolicyRaw(token: string): Promise<string> {

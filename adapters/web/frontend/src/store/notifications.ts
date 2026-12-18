@@ -3,7 +3,7 @@ import {
   type SessionNotification,
 } from '../api/supervisorClient';
 import { desktopHost, desktopWindowId, remoteOrigin } from '../api/connection';
-import { android, androidSend } from '../api/android';
+import { android, androidCall, androidSend } from '../api/android';
 import type { SupervisorEvent } from '../types/chat';
 import {
   getActiveConversation, isEntryBranchSessionId, loadTitleCache, normalizeConversationKey,
@@ -42,7 +42,21 @@ export function unreadCount(state: ChatStoreState): number {
   return state.conversations.filter((conv) => unreadKind(state.notifications[conv.sessionId])).length;
 }
 
-export const DESKTOP_PREF = 'clonoth_desktop_notifications';
+const DESKTOP_PREF = 'clonoth_desktop_notifications';
+export const nativeNotices = !!desktopHost?.Notice;
+
+export async function setNotificationsEnabled(enabled: boolean): Promise<boolean> {
+  // The desktop host owns its notification preference and mirrors it to storage.
+  if (nativeNotices) return false;
+  if (enabled) {
+    const permission = android ? await androidCall('permission', remoteOrigin) : await Notification.requestPermission();
+    if (permission !== 'granted') return false;
+  }
+  localStorage.setItem(DESKTOP_PREF, enabled ? 'on' : 'off');
+  if (!enabled) closeDesktopNotifications();
+  return true;
+}
+
 export function desktopEnabled(): boolean {
   try {
     return (android || (typeof Notification !== 'undefined' && Notification.permission === 'granted'))

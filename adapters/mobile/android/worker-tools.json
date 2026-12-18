@@ -1,0 +1,166 @@
+[
+  {
+    "name": "files",
+    "description": "List a directory (empty path for root; offset/limit for pages), create one, or copy/move a file to 'to' without overwriting. Requires a time-limited session grant and an unlocked foreground phone.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "mkdir",
+            "copy",
+            "move"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Path relative to shared storage on the phone, e.g. Pictures/Clonoth."
+        },
+        "to": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Path relative to shared storage on the phone, e.g. Pictures/Clonoth."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "action",
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "timeout_sec": 120,
+    "stateful": true
+  },
+  {
+    "name": "read",
+    "description": "Read phone file metadata, UTF-8 text up to 64 KiB, or a thumbnail. Text and previews are sent to the server. Requires a time-limited session grant and an unlocked foreground phone.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Path relative to shared storage on the phone, e.g. Pictures/Clonoth."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "text",
+            "thumbnail",
+            "info"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "mode"
+      ],
+      "additionalProperties": false
+    },
+    "timeout_sec": 120,
+    "stateful": true
+  },
+  {
+    "name": "execute_js",
+    "description": "Compute or draw on the phone. Supply the body of async function(canvas, ctx, value) with OffscreenCanvas and its 2D context. The slider value is 0–100 (default 50). Canvas defaults to 512×512. Each run has 5 s. Return a JSON-serializable value (up to 16384 characters). No network, files or DOM. An optional output basename ending in .png saves the canvas locally under Pictures/Clonoth; it does not upload it. Requires confirmation on the phone.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "maxLength": 32768
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2048
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2048
+        },
+        "output": {
+          "type": "string",
+          "description": "PNG filename only, e.g. palette.png"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "additionalProperties": false
+    },
+    "timeout_sec": 120,
+    "stateful": true
+  },
+  {
+    "name": "transfer",
+    "description": "Upload one phone file up to 1 MiB as a server attachment, or save_text to create a new UTF-8 file on the phone (requires text up to 64 KiB, no overwrite). Requires a time-limited session grant and an unlocked foreground phone.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "upload",
+            "save_text"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Path relative to shared storage on the phone, e.g. Pictures/Clonoth."
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "timeout_sec": 120,
+    "stateful": true
+  },
+  {
+    "name": "intent",
+    "description": "Open the phone's system share chooser for text. The user selects the destination. Requires confirmation on the phone.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "share_text"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384
+        }
+      },
+      "required": [
+        "action",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "timeout_sec": 120,
+    "stateful": true
+  }
+]

@@ -1,0 +1,13 @@
+{
+  "name": "clonoth-pair-relay",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local --ip 127.0.0.1 --port 8791 --log-level error --show-interactive-dev-session=false",
+    "test": "node --test relay.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "4.175.0",
+    "ws": "8.23.3"
+  }
+}

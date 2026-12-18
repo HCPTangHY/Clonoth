@@ -16,6 +16,9 @@ from pydantic import BaseModel
 class RawContent(BaseModel):
     content: str
 
+class RuntimeContent(RawContent):
+    previous: str | None = None
+
 class NodeCreate(BaseModel):
     id: str
     content: str
@@ -416,9 +419,12 @@ def create_admin_router(workspace_root: Path) -> APIRouter:
         return _read_text(p)
         
     @router.put("/runtime/raw")
-    def update_runtime(payload: RawContent) -> dict[str, Any]:
-        from .runtime_config import write_raw
-        write_raw(workspace_root, payload.content)
+    def update_runtime(payload: RuntimeContent) -> dict[str, Any]:
+        from .runtime_config import WRITE_LOCK, read_raw, write_raw
+        with WRITE_LOCK:
+            if payload.previous is not None and read_raw(workspace_root) != payload.previous:
+                raise HTTPException(status_code=409, detail='运行参数已被其他窗口或程序修改。请重新读取后再保存。')
+            write_raw(workspace_root, payload.content)
         return {"ok": True}
 
     # ----- Policy -----

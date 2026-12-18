@@ -1329,19 +1329,35 @@ async def _fire_task_end_hook_if_finish(ls: _LoopState, action: TaskAction, step
     return action
 
 
+def _remote_group(name: str, epoch: str) -> str:
+    # Session-selected workers form one routing snapshot. Managed plugins grant
+    # access independently, so connecting a phone never depends on desktop consent.
+    return "rw:" if epoch.startswith("rw:") else name.removeprefix("remote_").partition("_")[0]
+
+
 async def _refresh_remote_tools(ls: _LoopState, base_tools: list[dict], base_prompt: str) -> None:
-    """Allow first consent during a task, then only remove tools from that grant."""
+    """Each grant group can first appear mid-task, then only lose tools."""
     from toolbox.remote_runtime import remote_scope
 
-    current = await remote_scope(ls.rctx)
-    if ls.remote_scope:
-        current = {k: epoch for k, epoch in ls.remote_scope.items() if current.get(k) == epoch}
+    grants = await remote_scope(ls.rctx)
+    if grants == ls.remote_scope:
+        return
+    ls.bound_remote_groups.update(_remote_group(name, epoch) for name, epoch in ls.remote_scope.items())
+    current = {name: epoch for name, epoch in grants.items()
+               if ls.remote_scope.get(name) == epoch or _remote_group(name, epoch) not in ls.bound_remote_groups}
     if current == ls.remote_scope:
         return
 
-    # The device can connect before the engine's periodic registry reload.
-    if any(ls.registry.get_spec(name) is None for name in current):
-        await ls.registry.load_remote_tools(ls.rctx.supervisor_url, ls.rctx.http)
+    # A reconnect can change the schema without changing the tool name, before
+    # the engine polls its reload sequence. Never activate a stale cached schema.
+    new = current.keys() - ls.remote_scope.keys()
+    if any(current[name].startswith("rw:") or ls.registry.get_spec(name) is None for name in new):
+        fresh = await ls.registry.refresh_remote_tools(ls.rctx.supervisor_url, ls.rctx.http)
+        for name in new - fresh:
+            del current[name]
+    # Mark confirmed grants even for tools denied by the node, so we do not
+    # poll the full registry again on every model step for those names.
+    ls.bound_remote_groups.update(_remote_group(name, current[name]) for name in new if name in current)
     tools = build_scoped_tool_specs(ls.registry, ls.node, current)
     visible = {tool["function"]["name"] for tool in tools}
     ls.allowed_real_tools.difference_update(ls.remote_scope)
@@ -1652,13 +1668,13 @@ async def run_ai_node(
         openai_tools = _node_openai_tools
         _allowed_pseudo_tools = allowed_pseudo_names(openai_tools, node)
         # ---- 工具定义注入（formatter 统一处理 native/json 差异）----
-        if openai_tools:
-            for msg in messages:
-                if msg.get("role") == "system":
-                    base_prompt = msg.get("content", "")
+        for msg in messages:
+            if msg.get("role") == "system":
+                base_prompt = msg.get("content", "")
+                if openai_tools:
                     msg["content"], _api_tools = formatter.inject_tool_definitions(openai_tools, base_prompt)
                     openai_tools = _api_tools or []
-                    break
+                break
 
     # ---- 构造循环状态 ----
     # [AutoC 2026-08-20] Why: config-plumbing defaults (compact thresholds,
@@ -1720,11 +1736,7 @@ async def run_ai_node(
         # 由 PreemptChecker 与 CompactChecker 按优先级执行。目的：减少 ai_step.py
         # 中的硬编码控制流，同时保持旧行为顺序不变。
         if watch_scope:
-            had_grant = bool(ls.remote_scope)
             await _refresh_remote_tools(ls, _node_openai_tools, base_prompt)
-            # An old plan must never follow a later grant to a different device.
-            if had_grant and not ls.remote_scope:
-                watch_scope = False
         _step_ctx = HookContext(
             messages=ls.messages,
             tools=ls.openai_tools,
