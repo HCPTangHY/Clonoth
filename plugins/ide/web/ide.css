@@ -117,7 +117,7 @@ body {
 .node .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node .sz { margin-left: auto; flex-shrink: 0; font-size: 9px; color: var(--tertiary); }
 .node .tw { flex-shrink: 0; width: 12px; text-align: center; color: var(--tertiary); }
-.tree-root { padding: 6px 0; }
+.tree-root { flex: 1 0 auto; padding: 6px 0; }
 .tree-path {
   display: flex;
   align-items: center;

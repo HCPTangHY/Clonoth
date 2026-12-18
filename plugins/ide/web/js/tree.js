@@ -15,6 +15,8 @@ async function fetchTree(subPath) {
 //           setExpanded(n), childPaths }
 const nodeIndex = new Map();
 let rootBox = null;          // 根层子节点容器（路径栏之下）
+let treeRevision = 0;
+const refreshItem = { label: '刷新', action: refreshRoot };
 
 function parentDirOf(path) {
   const i = String(path).lastIndexOf('/');
@@ -113,6 +115,7 @@ function renderNode(node, depth, container) {
       items.push({ label: '固定打开', action: () => openFileTab(node.path, true) });
       items.push({ label: '下载', action: () => downloadFile(node.path, node.name) });
     }
+    items.push(refreshItem);
     items.push({ label: '剪切（移动）', action: () => { cutPath = node.path; } });
     items.push({ label: '重命名', action: () => opRename(node) });
     items.push({ label: '删除', danger: true, action: () => opDelete(node) });
@@ -125,11 +128,10 @@ function renderNode(node, depth, container) {
 }
 
 // ── 局部刷新 ──────────────────────────────────────────────────────────
-// 目录刷新只重建该目录的子节点容器（保留其他展开状态）；根刷新重建根层。
-// 刷新后目录强制展开，让操作结果（新建/删除/移入）直接可见。
-
+// 文件操作后展开目标目录；手动刷新则保留原有视图。
 async function refreshDir(dirPath) {
   if (!dirPath || dirPath === '.') return refreshRoot();
+  ++treeRevision;
   const rec = nodeIndex.get(dirPath);
   if (!rec || !rec.isDir) return;
   try {
@@ -142,16 +144,49 @@ async function refreshDir(dirPath) {
   } catch (e) { /* 静默：下次展开会重试 */ }
 }
 
+function renderRoot(children) {
+  nodeIndex.clear();
+  rootBox.innerHTML = '';
+  children.forEach((c) => renderNode(c, 0, rootBox));
+  if (!children.length) rootBox.innerHTML = '<div class="status">空目录或未设置工作区</div>';
+}
+
 async function refreshRoot() {
+  const revision = ++treeRevision;
+  const expanded = new Map();
+  // 接口一次返回两层。只为展开路径上被截断的目录补请求，全部成功后再替换旧树。
+  async function collect(children) {
+    for (const node of children) {
+      if (revision !== treeRevision) return;
+      if (node.type !== 'directory' || !nodeIndex.get(node.path)?.expanded) continue;
+      const dir = node.truncated ? (await fetchTree(node.path)).tree : node;
+      if (!Array.isArray(dir.children)) throw new Error(dir.error || node.path);
+      expanded.set(node.path, dir.children);
+      await collect(dir.children);
+    }
+  }
   try {
-    const data = await fetchTree('');
-    if (!rootBox) return;
-    const children = (data.tree && data.tree.children) || [];
-    nodeIndex.clear();
-    rootBox.innerHTML = '';
-    children.forEach((c) => renderNode(c, 0, rootBox));
-    if (children.length === 0) rootBox.innerHTML = '<div class="status">空目录或未设置工作区</div>';
-  } catch (e) { /* 静默 */ }
+    const { tree } = await fetchTree('');
+    await collect(tree.children);
+    if (revision !== treeRevision || !rootBox) return;
+    const selected = treeRootEl.querySelector('.node.active')?.title;
+    const scroll = viewEl.scrollTop;
+    for (const path of expanded.keys()) {
+      if (!nodeIndex.get(path)?.expanded) expanded.delete(path);
+    }
+    renderRoot(tree.children);
+    for (const [path, children] of expanded) {
+      const rec = nodeIndex.get(path);
+      if (!rec) continue;
+      rebuildChildren(rec, children);
+      rec.loaded = true;
+      rec.setExpanded(true);
+    }
+    nodeIndex.get(selected)?.btn.classList.add('active');
+    if (treeRootEl.isConnected) viewEl.scrollTop = scroll;
+  } catch (e) {
+    if (revision === treeRevision) await bridge.alert('刷新文件列表失败：' + e.message);
+  }
 }
 
 // ── 文件操作 ──────────────────────────────────────────────────────────
@@ -245,6 +280,7 @@ function showRootMenu(x, y) {
   const items = [
     { label: '新建文件', action: () => opNew('', true) },
     { label: '新建目录', action: () => opNew('', false) },
+    refreshItem,
   ];
   if (cutPath) items.push({ label: '粘贴（移动 ' + baseName(cutPath) + '）', action: () => opPaste('') });
   showContextMenu(x, y, items);
@@ -276,10 +312,7 @@ async function bootTree() {
     }
     rootBox = document.createElement('div');
     treeRootEl.appendChild(rootBox);
-    nodeIndex.clear();
-    const children = (data.tree && data.tree.children) || [];
-    children.forEach((c) => renderNode(c, 0, rootBox));
-    if (children.length === 0) rootBox.innerHTML = '<div class="status">空目录或未设置工作区</div>';
+    renderRoot(data.tree?.children || []);
     // 根背景右键：节点与路径栏之外的区域提供根层操作
     treeRootEl.addEventListener('contextmenu', (e) => {
       if (e.target.closest('.node') || e.target.closest('.tree-path')) return;
