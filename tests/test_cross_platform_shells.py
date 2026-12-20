@@ -12,7 +12,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -206,6 +206,17 @@ class ProcessHelperTests(unittest.TestCase):
         self.assertFalse(kill_process_tree(1))
         self.assertFalse(kill_process_tree("bad"))  # type: ignore[arg-type]
         self.assertFalse(kill_process_tree(os.getpid()))  # own process group is never killed
+
+    def test_windows_never_targets_own_pid(self) -> None:
+        import toolbox._common as common
+
+        with patch.object(common, 'os', SimpleNamespace(name='nt', getpid=lambda: 4567)), \
+                patch.object(common.subprocess, 'run') as run:
+            proc = SimpleNamespace(pid=4567, kill=Mock())
+            self.assertFalse(kill_process_tree(proc.pid))
+            common.kill_process_group(proc)
+            run.assert_not_called()
+            proc.kill.assert_not_called()
 
     def test_kill_process_group_tolerates_missing_posix_apis(self) -> None:
         import toolbox._common as common

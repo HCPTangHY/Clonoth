@@ -92,6 +92,9 @@ class FakeWindows:
             self.registered = None
 
     def send(self, hwnd, message, wp, lp):
+        # An inactive native button can receive the press without sending BN_CLICKED.
+        if hwnd == 1002 and message == self.c.WM_LBUTTONDOWN:
+            return 0
         if message != self.c.WM_SETFONT:
             return self.windows[hwnd][message](hwnd, message, wp, lp)
 
@@ -112,6 +115,7 @@ class FakeWindows:
             "no_button": (2, c.WM_COMMAND, c.IDYES, 0),
             "hotkey": (1, c.WM_HOTKEY, 1, 0),
             "stop": (1, c.WM_COMMAND, c.IDCANCEL, 1002),
+            "stop_press": (1002, c.WM_LBUTTONDOWN, 1, 0),
         }[event]
         return 1, (hwnd, message, wp, lp, 0, (0, 0))
 
@@ -137,7 +141,7 @@ def windows(monkeypatch):
     assert w.gui.DeleteObject.call_count == w.gui.CreateSolidBrush.call_count + w.gui.CreateFontIndirect.call_count
 
 
-@pytest.mark.parametrize("action", ["hotkey", "stop", "window_loss", "off_screen"])
+@pytest.mark.parametrize("action", ["hotkey", "stop", "stop_press", "window_loss", "off_screen"])
 def test_emergency_stop_runs_while_asyncio_is_blocked(windows, action):
     stopped = threading.Event()
     callbacks = []

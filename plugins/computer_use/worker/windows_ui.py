@@ -256,8 +256,13 @@ class WindowsUI:
             ready, msg = gui.PeekMessage(0, 0, 0, c.PM_REMOVE)
             if not ready:
                 break
-            _, kind, key, *_ = msg
+            target, kind, key, *_ = msg
             if kind == c.WM_QUIT:
+                return False
+            # The non-activating bar can miss BN_CLICKED. Revoke on press, before
+            # the button needs focus or mouse capture. Never do this for approval.
+            if hwnd == self.bar and kind == c.WM_LBUTTONDOWN and target == gui.GetDlgItem(hwnd, c.IDCANCEL):
+                gui.SendMessage(hwnd, c.WM_COMMAND, c.IDCANCEL, target)
                 return False
             if kind == c.WM_KEYDOWN and hwnd != self.bar:
                 if key in (c.VK_ESCAPE, c.VK_RETURN):

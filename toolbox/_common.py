@@ -28,7 +28,7 @@ def kill_process_tree(pid: int) -> bool:
         pid = int(pid or 0)
     except (TypeError, ValueError):
         return False
-    if pid <= 1:
+    if pid <= 1 or pid == os.getpid():
         return False
     if os.name == "nt":
         try:
@@ -64,7 +64,8 @@ def kill_process_group(proc: "asyncio.subprocess.Process") -> None:
     forever. How: POSIX kills the session created by start_new_session, Windows
     uses taskkill /T. Purpose: one call covers both platforms.
     """
-    if kill_process_tree(getattr(proc, "pid", 0) or 0):
+    pid = getattr(proc, "pid", 0) or 0
+    if pid == os.getpid() or kill_process_tree(pid):
         return
     with contextlib.suppress(Exception):
         proc.kill()
