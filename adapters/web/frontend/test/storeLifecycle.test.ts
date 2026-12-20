@@ -543,6 +543,60 @@ check('new chats validate preferences, ignore list order and never reuse another
   resetEnvironment();
 });
 
+check('temporary sends wait for acceptance, keep navigation and reject an unsuccessful preempt', async () => {
+  resetEnvironment();
+  const chat = useChatStore.getState;
+  useChatStore.setState({ viewingChildSessionId: 'child', viewingChildConversationKey: 'external:child' });
+  const gate = deferred();
+  handler = async (url, init) => {
+    if (url === '/v1/inbound') {
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.session_id, 'child');
+      assert.equal(body.conversation_key, 'external:child');
+      await gate.promise;
+      return json({ accepted: true, session_id: 'child', inbound_seq: 101 });
+    }
+    if (url === '/v1/tasks/t1/preempt') return json({ ok: false });
+    return defaultHandler(url);
+  };
+  const sending = chat().sendMessage('child message');
+  await flush();
+  assert.equal(chat().isGenerating, false);
+  assert.equal(chat().generatingBySession.child, undefined);
+  assert.equal(chat().childSessionMessages.child, undefined);
+  useChatStore.setState({ viewingChildSessionId: 'other', viewingChildConversationKey: 'external:other' });
+  gate.resolve();
+  await sending;
+  assert.equal(chat().viewingChildSessionId, 'other');
+  assert.equal(chat().childSessionMessages.child.length, 1);
+  assert.equal(chat().conversations.length, 0);
+  assert.equal(chat().isGenerating, false);
+  await assert.rejects(chat().preemptCurrentTask('no task'), /任务不可用/);
+  useChatStore.setState({ activeTaskBySession: { other: 't1' } });
+  await assert.rejects(chat().preemptCurrentTask('not accepted'), /未确认/);
+  resetEnvironment();
+});
+
+check('logout discards late message receipts without reopening the conversation or socket', async () => {
+  resetEnvironment();
+  const gate = deferred();
+  handler = async url => {
+    if (url !== '/v1/inbound') return defaultHandler(url);
+    await gate.promise;
+    return json({ accepted: true, session_id: 'old', inbound_seq: 123 });
+  };
+  const sending = useChatStore.getState().sendMessage('old account');
+  await flush();
+  assert.equal(useChatStore.getState().activeConversationId, null);
+  assert.equal(useChatStore.getState().conversations.length, 0);
+  useChatStore.getState().resetState();
+  gate.resolve();
+  await sending;
+  assert.equal(useChatStore.getState().conversations.length, 0);
+  assert.equal(FakeWebSocket.live.length, 0);
+  resetEnvironment();
+});
+
 check('first inbound includes sparse defaults but later messages never overwrite session rules', async () => {
   resetEnvironment();
   const { useClientPrefsStore } = await import('../src/store/clientPrefsStore');

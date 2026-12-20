@@ -9,6 +9,7 @@ import stat
 import sys
 import threading
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -66,6 +67,8 @@ def _child_expired(entry: dict, now: datetime, cfg: dict) -> bool:
 class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
     """Supervisor 核心状态。管理会话、inbound 队列、task 队列与审批。"""
 
+    RECENT_APPROVAL_LIMIT = 1000
+
     def __init__(self, *, workspace_root: Path, eventlog: EventLog, policy: PolicyEngine,
                  desktop_url: str | None = None) -> None:
         self.desktop_url = desktop_url
@@ -80,7 +83,10 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         self.conversation_map: dict[str, str] = {}
         self.session_generations: dict[str, int] = {}
 
+        # Only pending requests participate in authorization, leases and notifications.
         self.approvals: dict[str, Approval] = {}
+        self.recent_approvals: OrderedDict[str, Approval] = OrderedDict()
+        self.approval_counts = {ApprovalStatus.allowed.value: 0, ApprovalStatus.denied.value: 0}
 
         self.tasks: dict[str, Task] = {}
         self._task_order: list[str] = []
@@ -107,10 +113,8 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         self._tools_reload_seq: int = 0
         self.session_entry_overrides: dict[str, str] = {}  # session_id -> node_id (AI switch)
         self.session_last_entry_node: dict[str, str] = {}  # session_id -> last used entry node
-        # [2026-06-07] Keyed by (session_id, node_id) tuple so each node's
-        # usage is stored independently. get_session_context_usage aggregates
-        # by selecting the non-system entry with the highest prompt_tokens.
-        self._session_context_usage: dict[tuple[str, str], dict[str, Any]] = {}
+        # Session -> node -> latest live usage. A request only visits its own branches.
+        self._session_context_usage: dict[str, dict[str, dict[str, Any]]] = {}
         self._engine_generations: dict[str, str] = {}  # worker_id -> generation_id (Direction 2)
 
         # [AutoC 2026-09-02] 异步工具登记处：engine 在启动/完成/失败时上报，
@@ -131,9 +135,7 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
 
     def _purge_context_usage_for_session(self, session_id: str) -> None:
         """Remove all context usage entries keyed under the given session_id."""
-        keys_to_remove = [k for k in self._session_context_usage if k[0] == session_id]
-        for k in keys_to_remove:
-            del self._session_context_usage[k]
+        self._session_context_usage.pop(session_id, None)
 
     def _init_hooks_and_sessions(self, workspace_root: Path) -> None:
         """Initialise hook registry, plugins, and session persistence (called from __init__)."""
@@ -1566,17 +1568,30 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
             a = Approval.model_validate(payload)
         except Exception:
             return
-        self.approvals[a.approval_id] = a
+        if a.status == ApprovalStatus.pending and not self.get_approval(a.approval_id):
+            self.approvals[a.approval_id] = a
 
     def _apply_approval_decided(self, payload: dict[str, Any]) -> None:
-        approval_id = payload.get("approval_id")
-        if approval_id in self.approvals:
-            a = self.approvals[approval_id]
-            decision = payload.get("decision")
-            a.status = ApprovalStatus.allowed if decision == "allow" else ApprovalStatus.denied
-            a.decision = decision
-            a.comment = payload.get("comment")
-            a.decided_at = _now()
+        approval_id = payload.get('approval_id')
+        a = self.approvals.get(approval_id)
+        if a is None:
+            return
+        decision = payload.get('decision')
+        done = Approval.model_validate({**a.model_dump(), 'decision': decision, 'comment': payload.get('comment'),
+                                        'status': 'allowed' if decision == 'allow' else 'denied',
+                                        'decided_at': payload.get('ts') or _now()})
+        self._remember_decision_locked(done)
+
+    def _remember_decision_locked(self, done: Approval) -> None:
+        self.approvals.pop(done.approval_id, None)
+        self.approval_counts[done.status.value] += 1
+        self.recent_approvals[done.approval_id] = done
+        if len(self.recent_approvals) > self.RECENT_APPROVAL_LIMIT:
+            self.recent_approvals.popitem(last=False)
+
+    def get_approval(self, approval_id: str) -> Approval | None:
+        with self._lock:
+            return self.approvals.get(approval_id) or self.recent_approvals.get(approval_id)
 
     def create_approval(
         self,
@@ -1624,48 +1639,39 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         with self._lock:
             # 同指纹的 pending 审批不再重复创建
             for a in self.approvals.values():
-                if a.fingerprint == fingerprint and a.status == ApprovalStatus.pending:
+                if a.session_id == session_id and a.fingerprint == fingerprint:
                     return a
 
-            self.approvals[approval.approval_id] = approval
             self.eventlog.append(
                 session_id=session_id,
                 component="supervisor",
                 type_="approval_requested",
                 payload=approval.model_dump(mode="json"),
             )
+            self.approvals[approval.approval_id] = approval
             notifications.changed(self, self._route_session_id_for_session_locked(session_id), "approval")
         return approval
 
     def decide_approval(self, *, approval_id: str, decision: str, comment: str | None = None) -> Approval | None:
+        if decision not in ('allow', 'deny'):
+            raise ValueError('Invalid approval decision')
         with self._lock:
-            a = self.approvals.get(approval_id)
-            if a is None or a.status != ApprovalStatus.pending:
-                return a
-            a.status = ApprovalStatus.allowed if decision == "allow" else ApprovalStatus.denied
-            a.decision = decision
-            a.comment = comment
-            a.decided_at = _now()
+            pending = self.approvals.get(approval_id)
+            if pending is None:
+                return self.recent_approvals.get(approval_id)
+            done = pending.model_copy(update={
+                'status': ApprovalStatus.allowed if decision == 'allow' else ApprovalStatus.denied,
+                'decision': decision, 'comment': comment, 'decided_at': _now(),
+            })
             self.eventlog.append(
-                session_id=a.session_id,
-                component="supervisor",
-                type_="approval_decided",
-                payload={
-                    "approval_id": a.approval_id,
-                    "decision": decision,
-                    "comment": comment,
-                    "ts": a.decided_at.isoformat(),
-                    # [AutoC 2026-05-31] Why: approval_decided must find the same
-                    # ToolExecution that approval_requested updated. How: mirror
-                    # the stored execution identity into the decision event. Purpose:
-                    # the frontend does not need a separate lookup endpoint.
-                    "tool_call_id": a.tool_call_id,
-                    "node_id": a.node_id,
-                    "task_id": a.task_id,
-                },
+                session_id=done.session_id, component='supervisor', type_='approval_decided',
+                payload={'approval_id': approval_id, 'decision': decision, 'comment': comment,
+                         'ts': done.decided_at.isoformat(), 'tool_call_id': done.tool_call_id,
+                         'node_id': done.node_id, 'task_id': done.task_id},
             )
-            notifications.changed(self, self._route_session_id_for_session_locked(a.session_id), "decided")
-            return a
+            self._remember_decision_locked(done)
+            notifications.changed(self, self._route_session_id_for_session_locked(done.session_id), 'decided')
+            return done
 
     def _is_subagent_operation_locked(self, session_id: str, task_id: str | None) -> bool:
         """Identify delegated agents from stored ancestry, excluding entry branches.
@@ -1817,28 +1823,30 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         return self.eventlog.list_events(session_id=session_id, after_seq=after_seq)
 
     def admin_state(self) -> AdminStateOut:
-        approval_counts = {s.value: 0 for s in ApprovalStatus}
-        pending: list[Approval] = []
-        for a in self.approvals.values():
-            approval_counts[a.status.value] = approval_counts.get(a.status.value, 0) + 1
-            if a.status == ApprovalStatus.pending:
-                pending.append(a)
+        with self._lock:
+            pending = list(self.approvals.values())
+            approval_counts = dict(self.approval_counts)
+            approval_counts[ApprovalStatus.pending.value] = len(pending)
+            tasks = list(self.tasks.values())
+            sessions = len(self.sessions)
+            engine_last_seen_at, engine_worker_id = self.engine_seen_snapshot()
 
         task_counts = {s.value: 0 for s in TaskStatus}
-        for t in self.tasks.values():
-            task_counts[t.status.value] = task_counts.get(t.status.value, 0) + 1
-
-        engine_last_seen_at, engine_worker_id = self.engine_seen_snapshot()
+        workers = set()
+        for task in tasks:
+            task_counts[task.status.value] += 1
+            if task.worker_id:
+                workers.add(task.worker_id)
 
         return AdminStateOut(
-            sessions=len(self.sessions),
+            sessions=sessions,
             approvals=approval_counts,
             tasks=task_counts,
             pending_approvals=pending,
             engine_runtime={
                 "worker_id": engine_worker_id,
                 "last_seen_at": engine_last_seen_at,
-                "workers": sorted({t.worker_id for t in self.tasks.values() if t.worker_id}),
+                "workers": sorted(workers),
             },
         )
 

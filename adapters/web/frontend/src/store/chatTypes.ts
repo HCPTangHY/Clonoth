@@ -104,10 +104,10 @@ export interface ChatStoreState extends ChatState {
   createConversation: () => string;
   deleteConversation: (id: string) => void;
   renameConversation: (id: string, newTitle: string) => void;
-  sendMessage: (text: string, attachments?: any[], entryNodeId?: string, providerOverride?: Record<string, unknown> | null) => Promise<void>;
+  sendMessage: (text: string, attachments?: Attachment[], entryNodeId?: string, providerOverride?: Record<string, unknown> | null, onUploaded?: () => void) => Promise<void>;
   retryMessage: (messageId: string, newText?: string) => Promise<void>;
   cancelCurrentTask: () => Promise<void>;
-  preemptCurrentTask: (message: string, attachments?: Attachment[]) => Promise<void>;
+  preemptCurrentTask: (message: string, attachments?: Attachment[], onUploaded?: () => void) => Promise<void>;
   resetState: () => void;
   viewChildSession: (sessionId: string, taskId?: string, conversationKey?: string) => void;
   exitChildSession: () => void;

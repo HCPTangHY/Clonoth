@@ -2553,14 +2553,11 @@ class TaskRouterMixin:
             caller_branch_task.input.setdefault("orig_base_last_id", str(caller_branch_task.input.get("base_last_id") or ""))
             caller_branch_task.input["base_count"] = _b_base + len(_flushed)
             caller_branch_task.input["base_last_id"] = str(getattr(_flushed[-1], "id", "") or "")
-        # Clear stale _session_context_usage entries for target_session_id and its branches
-        try:
-            for _ukey in list(getattr(self, "_session_context_usage", {}).keys()):
-                _usid = _ukey[0] if isinstance(_ukey, tuple) else ""
-                if _usid == target_session_id or self._route_session_id_for_session_locked(_usid) == target_session_id:
-                    self._session_context_usage.pop(_ukey, None)
-        except Exception:
-            pass
+        # A successful rewrite invalidates live usage for the parent and its branches.
+        usage = getattr(self, '_session_context_usage', {})
+        for sid in list(usage):
+            if sid == target_session_id or self._route_session_id_for_session_locked(sid) == target_session_id:
+                usage.pop(sid, None)
         # [AutoC 2026-05-13] Why: active branches forked before parent compact
         # keep their own old prefix and would otherwise resume or merge from an
         # uncompressed copy. How: after the parent rewrite succeeds, mirror a

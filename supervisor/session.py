@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from contextlib import ExitStack
 from datetime import datetime, timedelta
@@ -124,6 +125,70 @@ def _history_index(
     if len(files) > 1:
         rows.sort(key=lambda item: item[0])
     return tuple(ref for _, ref in rows), hidden, replies
+
+
+class _ContextStats:
+    """One file's counters. Never retain message bodies or the full provider payload."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.signature: tuple[int, int, int] | None = None
+        self.count = self.characters = 0
+        self.usage: dict[str, int] = {}
+
+    def read(self, path: Path) -> tuple[int, int, dict[str, int]]:
+        from engine.conversation_store import ConversationStore
+
+        # Concurrent requests for the same file share a scan without holding the
+        # supervisor lock. Only appends preserve the inode and grow the file;
+        # compaction, rollback and edits replace the file atomically.
+        with self.lock:
+            for _ in range(3):
+                try:
+                    stat = path.stat()
+                    sig = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+                    if sig == self.signature:
+                        return self.count, self.characters // 3, self.usage.copy()
+                    start = count = chars = 0
+                    usage = {}
+                    old = self.signature
+                    if old and old[2] == sig[2] and 0 < old[1] < sig[1]:
+                        # A partial tail must be parsed again once completed.
+                        with path.open('rb') as stream:
+                            stream.seek(old[1] - 1)
+                            if stream.read(1) == b'\n':
+                                start, count, chars = old[1], self.count, self.characters
+                                usage = self.usage
+                    for _, msg in ConversationStore.history_records(path, sig[1], start=start):
+                        count += 1
+                        if isinstance(msg.content, str):
+                            chars += len(msg.content)
+                        elif isinstance(msg.content, list):
+                            chars += sum(len(p['text']) for p in msg.content
+                                         if isinstance(p, dict) and isinstance(p.get('text'), str))
+                        if msg.role != 'assistant' or not isinstance(msg.meta, dict):
+                            continue
+                        raw = msg.meta.get('usage')
+                        if isinstance(raw, dict) and raw.get('prompt_tokens') and not raw.get('_compacted_stale'):
+                            usage = {key: raw[key] for key in ('prompt_tokens', 'completion_tokens', 'total_tokens',
+                                                             'cached_prompt_tokens', 'cache_write_prompt_tokens')
+                                     if isinstance(raw.get(key), (int, float))}
+                    after = path.stat()
+                except FileNotFoundError:
+                    self.signature = None
+                    return 0, 0, {}
+                if (after.st_mtime_ns, after.st_size, after.st_ino) != sig:
+                    continue
+                self.signature = sig
+                self.count, self.characters, self.usage = count, chars, usage
+                return count, chars // 3, usage.copy()
+            # Do not cache a snapshot if the file kept changing during the scan.
+            return count, chars // 3, usage.copy()
+
+
+@lru_cache(maxsize=128)
+def _context_stats(path: Path) -> _ContextStats:
+    return _ContextStats()
 
 
 class SessionMixin:
@@ -1673,19 +1738,11 @@ class SessionMixin:
     # ---- 上下文窗口用量 ----
 
     def update_context_usage(self, session_id: str, payload: dict[str, Any]) -> None:
-        """更新 session 的上下文窗口用量（由 engine 上报）。
-
-        [2026-06-07] 缓存按 (session_id, node_id) 双 key 存储。
-        每个 session 上的每个 node 各自维护独立的 usage 条目。
-        查询时 get_session_context_usage 聚合所有 resolve 到目标
-        session 的条目，选择非 system 节点中 prompt_tokens 最大的。
-        这样系统节点的 usage 天然不会覆盖主对话节点的 usage。
-        """
+        """只保存每个会话、每个节点最新上报的用量。"""
         usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
         if not session_id or not usage:
             return
         node_id = str(payload.get("node_id") or "")
-        cache_key = (session_id, node_id)
         with self._lock:
             # [AutoC 2026-08-24] usage 全量存储，不再按白名单过滤。
             # 原因：provider 层已把各渠道字段归一化为 Clonoth 内部格式，
@@ -1696,73 +1753,29 @@ class SessionMixin:
             entry["node_id"] = node_id
             entry["task_id"] = str(payload.get("task_id") or "")
             entry["updated_at"] = _now().isoformat()
-            self._session_context_usage[cache_key] = entry
+            self._session_context_usage.setdefault(session_id, {})[node_id] = entry
 
     def get_session_context_usage(self, session_id: str) -> dict[str, Any]:
-        """获取 session 的上下文窗口用量，包含实际值、估算值和利用率。
-
-        [2026-06-07] 缓存按 (session_id, node_id) 双 key 存储。
-        查找策略：遍历所有缓存条目，找到 session_id 直接命中或
-        resolve 到 session_id 的条目中，排除 system.* 节点后，
-        取 prompt_tokens 最大的作为该 session 的代表 usage。
-        """
-        from pathlib import Path
-
+        """按入口节点和更新时间选择实时用量，缺失时回退到文件统计。"""
         from clonoth_runtime import get_int, load_runtime_config
-        from engine.conversation_store import ConversationStore
 
         with self._lock:
-            si_obj = self.sessions.get(session_id)
-            entry_nid = str(getattr(si_obj, "entry_node_id", "") or "")
-            candidates: list[dict[str, Any]] = []
-            for (sid, nid), entry in self._session_context_usage.items():
-                entry_node = str(entry.get("node_id") or nid or "")
-                if entry_node.startswith("system.") or (hasattr(self, "_is_switchable_entry_node") and not self._is_switchable_entry_node(entry_node)):
-                    continue
-                if sid == session_id or self._route_session_id_for_session_locked(sid) == session_id:
-                    if (entry.get("prompt_tokens") or 0) > 0:
-                        candidates.append(dict(entry))
+            entry_nid = getattr(self.sessions.get(session_id), 'entry_node_id', '') or ''
+            sources = [session_id, *self._entry_branch_ids_for_parent_locked(session_id)]
+            candidates = [entry for sid in sources for entry in self._session_context_usage.get(sid, {}).values()
+                          if (entry.get('prompt_tokens') or 0) > 0 and not entry['node_id'].startswith('system.')]
 
-            # Prefer the session's entry_node_id, then pick the most recently updated entry (not historical max)
-            if candidates:
-                entry_matches = [c for c in candidates if entry_nid and c.get("node_id") == entry_nid]
-                pool = entry_matches if entry_matches else candidates
-                pool.sort(key=lambda c: str(c.get("updated_at") or ""), reverse=True)
-                usage = dict(pool[0])
-            else:
-                usage = {}
-
-        # [2026-06-06] Read from ConversationStore (persistent JSONL), not EventLog.
-        # Priority: 1) in-memory usage from context_usage WS event
-        #           2) last assistant message's meta.usage from ConversationStore
-        #           3) character-based estimate as last resort
-        stored_msgs = []
+        # Node metadata and history reads may touch disk; never do this under _lock.
+        candidates.sort(key=lambda e: (bool(entry_nid and e['node_id'] == entry_nid), e['updated_at']), reverse=True)
+        usage = next((dict(e) for e in candidates if self._is_switchable_entry_node(e['node_id'])), {})
+        path = self.workspace_root / 'data' / 'conversations' / f'{session_id}.jsonl'
         try:
-            store = ConversationStore(Path(self.workspace_root) / "data" / "conversations")
-            stored_msgs = store.load(session_id)
-        except Exception:
-            pass
-
-        # Try to recover real prompt_tokens from the last assistant message's meta.usage
-        # if in-memory usage is empty (e.g. after restart)
-        prompt_tokens = usage.get("prompt_tokens")
-        if prompt_tokens is None and stored_msgs:
-            for msg in reversed(stored_msgs):
-                if msg.role == "assistant" and isinstance(msg.meta, dict):
-                    msg_usage = msg.meta.get("usage")
-                    if isinstance(msg_usage, dict) and not msg_usage.get("_compacted_stale") and msg_usage.get("prompt_tokens"):
-                        prompt_tokens = msg_usage["prompt_tokens"]
-                        usage["completion_tokens"] = msg_usage.get("completion_tokens")
-                        usage["total_tokens"] = msg_usage.get("total_tokens")
-                        # [AutoC 2026-08-24] 缓存字段一并恢复，供快照响应里的
-                        # usage 子字典携带，前端仪表重载后缓存率不丢。
-                        for _ck in ("cached_prompt_tokens", "cache_write_prompt_tokens"):
-                            if msg_usage.get(_ck):
-                                usage[_ck] = msg_usage[_ck]
-                        break
-
-        msgs = [{"content": m.content, "role": m.role} for m in stored_msgs]
-        estimated = self._estimate_tokens_from_messages(msgs)
+            message_count, estimated, stored = _context_stats(path).read(path)
+        except OSError:
+            message_count, estimated, stored = 0, 0, {}
+        if not usage:
+            usage = stored
+        prompt_tokens = usage.get('prompt_tokens')
 
         runtime_cfg = load_runtime_config(self.workspace_root)
         compact_threshold = get_int(
@@ -1790,23 +1803,9 @@ class SessionMixin:
             "compact_threshold": compact_threshold,
             "utilization": utilization,
             "updated_at": usage.get("updated_at"),
-            "message_count": len(msgs),
+            "message_count": message_count,
             # [AutoC 2026-08-24] 完整 usage 子字典：前端 updateContextUsage 的
             # 缓存命中率 EMA 读 payload.usage.cached_prompt_tokens；快照路径
             # 此前不携带 usage，重载后缓存率指标消失。
             "usage": dict(usage) if usage else None,
         }
-
-    @staticmethod
-    def _estimate_tokens_from_messages(messages: list[dict[str, Any]]) -> int:
-        """从消息列表估算 token 数（约 3 字符/token，适用于中英混合内容）。"""
-        total_chars = 0
-        for m in messages:
-            content = m.get("content", "")
-            if isinstance(content, str):
-                total_chars += len(content)
-            elif isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str):
-                        total_chars += len(part["text"])
-        return total_chars // 3

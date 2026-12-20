@@ -161,14 +161,14 @@ const MainApp = () => {
     };
   }, [setConnected]);
 
-  const handleSend = async (text: string, attachments?: Attachment[]) => {
+  const handleSend = async (text: string, attachments?: Attachment[], onUploaded?: () => void) => {
     // [2026-06-16] Pass the welcome-page model selection so the backend applies it
     // during session creation, before the first task runs.
     const override = pendingProviderOverride && Object.keys(pendingProviderOverride).length > 0
       ? pendingProviderOverride
       : null;
-    await sendMessage(text, attachments, undefined, override);
-    if (override) setPendingProviderOverride(null);
+    await sendMessage(text, attachments, undefined, override, onUploaded);
+    if (override && useSettingsStore.getState().pendingProviderOverride === override) setPendingProviderOverride(null);
   };
 
   const handleReset = async () => {

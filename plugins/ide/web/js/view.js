@@ -47,6 +47,7 @@ function renderView() {
     if (treeBooted) {
       viewEl.innerHTML = '';
       viewEl.appendChild(treeRootEl);
+      checkTree();
       // [2026-09-13] 切回时恢复文件树滚动：treeRootEl 重新挂载后内容高度
       // 立即有效，同步设置即可；叠一帧 rAF 校正偶发的布局未完成。
       viewEl.scrollTop = treeScrollTop;

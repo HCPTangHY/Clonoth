@@ -180,6 +180,179 @@ test('Session remote devices preserve offline choices, replace namespace peers a
   assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
 });
 
+test('IDE checks visible file references in batches and searches only on @ input', async t => {
+  const script = name => readFile(path.resolve(__dirname, '../../../../plugins/ide/web', name), 'utf8');
+  const web = {
+    annotators: [{ id: 'file', script: await script('annotator.js') }],
+    slots: [{ slot_id: 'ide.completer', slot: 'input_above', script: await script('completer.js') }],
+  };
+  const requests = [];
+  const { page } = await open(t, [user(1), { ...user(2), role: 'assistant', content: '`src/app.py` `src/app.py` `missing.py` `ordinary`' }], async (route, url) => {
+    if (url.pathname === '/v1/plugins') await route.fulfill({ json: { plugins: [{ name: 'ide', web }] } });
+    else if (url.pathname.startsWith('/v1/workspace/')) {
+      const post = route.request().method() === 'POST';
+      requests.push([url.pathname, url.searchParams.get('session_id'), post ? route.request().postDataJSON() : url.searchParams.get('q')]);
+      await route.fulfill({ json: { files: ['src/app.py'] } });
+    } else return false;
+    return true;
+  });
+  const links = page.locator('button.msg-annotation');
+  await links.nth(1).waitFor();
+  assert.deepEqual(await links.allTextContents(), ['src/app.py', 'src/app.py']);
+  const input = page.locator('[data-composer-textarea]');
+  await input.fill('ordinary text');
+  await input.fill('@ap');
+  await input.fill('@app');
+  await page.locator('.ide-completer-row').click();
+  assert.equal(await input.inputValue(), '@src/app.py ');
+  assert.deepEqual(requests, [
+    ['/v1/workspace/files', 'a', ['src/app.py', 'missing.py']],
+    ['/v1/workspace/files', 'a', 'app'],
+  ]);
+  await page.getByRole('navigation', { name: '对话' }).getByText('b', { exact: true }).click();
+  await links.nth(1).waitFor();
+  assert.equal(requests.at(-1)[1], 'b');
+  assert.equal(requests.length, 3);
+});
+
+test('composer keeps the draft through upload, rejection and retry until the server accepts it', async t => {
+  let uploads = 0, sends = 0;
+  let releaseUpload, releasePost;
+  const upload = new Promise(resolve => { releaseUpload = resolve; });
+  const post = new Promise(resolve => { releasePost = resolve; });
+  const file = { name: 'draft.txt', type: 'file', path: 'data/attachments/a/draft.txt', size: 3 };
+  const { page } = await open(t, [user(1)], async (route, url) => {
+    if (url.pathname === '/v1/attachments/upload') {
+      assert.equal(url.searchParams.get('conversation_key'), 'web:a');
+      if (++uploads === 1) {
+        await upload;
+        await route.fulfill({ status: 413, json: { detail: '文件过大' } });
+      } else await route.fulfill({ json: file });
+    } else if (url.pathname === '/v1/inbound') {
+      const body = route.request().postDataJSON();
+      assert.equal(body.text, 'unsent draft');
+      assert.equal(body.attachments[0].path, file.path);
+      if (++sends === 1) await post;
+      await route.fulfill({ json: { session_id: 'a', inbound_seq: 102, accepted: sends === 2 } });
+    } else return false;
+    return true;
+  });
+  const draft = page.locator('[data-composer-textarea]');
+  const submit = page.getByRole('button', { name: '发送消息', exact: true });
+  const remove = page.getByRole('button', { name: '移除附件 draft.txt' });
+  const message = page.locator('[data-message-id]').filter({ hasText: 'unsent draft' });
+  await draft.fill('unsent draft');
+  await page.locator('input[type=file]').first().setInputFiles({ name: file.name, mimeType: 'text/plain', buffer: Buffer.from('abc') });
+  await remove.waitFor();
+  await draft.press('Enter');
+  await page.getByRole('button', { name: '上传中' }).waitFor();
+  assert.ok(await draft.isDisabled());
+  assert.equal(await draft.inputValue(), 'unsent draft');
+  assert.equal(await message.count(), 0);
+  await draft.evaluate(el => el.form.requestSubmit());
+  releaseUpload();
+  await page.getByRole('alert').filter({ hasText: '附件上传失败' }).waitFor();
+  assert.equal(uploads, 1);
+  assert.equal(sends, 0);
+  assert.equal(await draft.inputValue(), 'unsent draft');
+  assert.ok(await remove.isVisible());
+  await submit.click();
+  await page.getByRole('button', { name: '发送中' }).waitFor();
+  assert.equal(await draft.inputValue(), 'unsent draft');
+  assert.ok(await page.getByText(file.name, { exact: true }).isVisible());
+  assert.equal(await message.count(), 0);
+  releasePost();
+  await page.getByRole('alert').filter({ hasText: '未确认消息是否发送成功' }).waitFor();
+  assert.equal(await draft.inputValue(), 'unsent draft');
+  assert.ok(await remove.isVisible());
+  assert.equal(await message.count(), 0);
+  await submit.click();
+  await message.waitFor();
+  assert.equal(await draft.inputValue(), '');
+  assert.equal(await remove.count(), 0);
+  assert.equal(await message.count(), 1);
+  assert.equal(sends, 2);
+});
+
+test('a rejected attachment-only preempt keeps the file and the current task', async t => {
+  const file = { name: 'append.txt', type: 'file', path: 'data/attachments/a/append.txt', size: 3 };
+  const { page, send } = await open(t, [user(1)], async (route, url) => {
+    if (url.pathname === '/v1/attachments/upload') await route.fulfill({ json: file });
+    else if (url.pathname === '/v1/tasks/task-a/preempt') {
+      const body = route.request().postDataJSON();
+      assert.equal(body.attachments[0].path, file.path);
+      assert.equal(body.session_id, 'a');
+      await route.fulfill({ status: 409, json: { detail: '任务状态已变化' } });
+    } else return false;
+    return true;
+  });
+  send('task_started', {});
+  await page.getByRole('button', { name: '停止当前任务' }).waitFor();
+  await page.locator('input[type=file]').first().setInputFiles({ name: file.name, mimeType: 'text/plain', buffer: Buffer.from('abc') });
+  await page.getByRole('button', { name: '发送消息' }).click();
+  await page.getByRole('alert').filter({ hasText: '任务状态已变化' }).waitFor();
+  assert.equal(await page.locator('[data-message-id]').filter({ hasText: file.name }).count(), 0);
+  await page.getByRole('button', { name: '移除附件 append.txt' }).click();
+  await page.getByRole('button', { name: '停止当前任务' }).waitFor();
+});
+
+test('a pending plain text send only locks and clears its own draft', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { page } = await open(t, [user(1)], async (route, url) => {
+    if (url.pathname !== '/v1/inbound') return false;
+    assert.equal(route.request().postDataJSON().conversation_key, 'web:a');
+    await gate;
+    await route.fulfill({ json: { accepted: true, session_id: 'a', inbound_seq: 21, handled: true } });
+    return true;
+  });
+  const nav = page.getByRole('navigation', { name: '对话' });
+  const select = id => nav.getByText(id, { exact: true }).click();
+  const draft = page.locator('[data-composer-textarea]');
+  await draft.fill('from A');
+  await draft.press('Enter');
+  await page.getByRole('button', { name: '发送中' }).waitFor();
+  await select('b');
+  await draft.fill('draft B');
+  await select('a');
+  assert.equal(await draft.inputValue(), 'from A');
+  assert.ok(await draft.isDisabled());
+  await select('b');
+  const response = page.waitForResponse('**/v1/inbound');
+  release();
+  await response;
+  await nav.getByText('a', { exact: true }).waitFor();
+  assert.equal(await draft.inputValue(), 'draft B');
+  await select('a');
+  assert.equal(await draft.inputValue(), '');
+  assert.ok(await draft.isEnabled());
+});
+
+test('welcome keeps the first draft and creates no conversation until acceptance', async t => {
+  let sends = 0;
+  const { page } = await open(t, [user(1)], async (route, url) => {
+    if (url.pathname !== '/v1/inbound') return false;
+    if (++sends === 1) await route.fulfill({ status: 503, json: { detail: '稍后重试' } });
+    else await route.fulfill({ json: { accepted: true, session_id: 'new', inbound_seq: 32 } });
+    return true;
+  });
+  await page.getByRole('button', { name: '新对话', exact: true }).click();
+  const draft = page.locator('[data-composer-textarea]');
+  const before = page.url();
+  await draft.fill('first message');
+  await draft.press('Enter');
+  await page.getByRole('alert').filter({ hasText: '503' }).waitFor();
+  assert.equal(page.url(), before);
+  assert.equal(await draft.inputValue(), 'first message');
+  assert.equal(await page.locator('[data-message-id]').count(), 0);
+  assert.equal(await page.getByRole('navigation', { name: '对话' }).getByText('first message').count(), 0);
+  await draft.press('Enter');
+  await page.locator('[data-message-id]').filter({ hasText: 'first message' }).waitFor();
+  assert.equal(await draft.inputValue(), '');
+  await page.getByRole('button', { name: '新对话', exact: true }).click();
+  assert.equal(await draft.inputValue(), '');
+});
+
 test('desktop alerts on blur and minimize with browser notifications off', async t => {
   const { page, send } = await open(t, [user(1)], null, { desktop: true, windowId: 'flash' });
   await page.waitForFunction(() => window.calls.some(([key,,, sid]) => key === 'context' && sid === 'a'));

@@ -90,6 +90,79 @@ class AdminConfigRouteTests(unittest.TestCase):
         self._env_patch.stop()
         self._tmp.cleanup()
 
+    def test_workspace_listings_and_file_discovery(self) -> None:
+        root = self.ws / 'project'
+        (root / 'src' / 'nested').mkdir(parents=True)
+        (root / 'src' / 'nested' / 'hello.py').write_text('ok')
+        (root / 'node_modules').mkdir()
+        (root / 'node_modules' / 'hidden.py').touch()
+        for i in range(20):
+            (root / f'demo{i}.py').touch()
+        try:
+            (root / 'loop').symlink_to(root, target_is_directory=True)
+        except OSError:
+            pass  # Windows hosts may not allow creating symlinks.
+        sid = self.client.post('/v1/sessions/get_or_create', headers=self.jwt_hdr,
+                               json={'channel': 'web', 'conversation_key': 'web:tree'}).json()['session_id']
+        self.st.set_session_workspace(sid, {'path': str(root)})
+        tree = '/v1/workspace/tree?session_id=' + sid
+        files = '/v1/workspace/files?session_id=' + sid
+        self.assertIn(self.client.post(tree, json=['']).status_code, (401, 403))
+        self.assertIn(self.client.post(files, json=['demo0.py']).status_code, (401, 403))
+        with patch('supervisor.workspace_tree.os.scandir', wraps=os.scandir) as scan:
+            listing = self.client.get(tree + '&depth=1', headers=self.jwt_hdr).json()['tree']
+            self.assertEqual([c.args[0] for c in scan.call_args_list if isinstance(c.args[0], Path)
+                              and c.args[0].is_relative_to(root)], [root])
+        self.assertEqual(len(listing['children']), 21)
+        self.assertTrue(listing['children'][0]['truncated'])
+        self.assertNotIn('childFiles', listing['children'][0])
+        batch = self.client.post(tree, headers=self.jwt_hdr, json=['', 'src', 'src', '../', 'loop']).json()['trees']
+        self.assertEqual(batch['']['children'], listing['children'])
+        self.assertEqual(batch['src']['children'][0]['path'], 'src/nested')
+        self.assertEqual(batch['../']['type'], 'error')
+        self.assertEqual(batch['loop']['type'], 'error')
+        candidates = ['src/nested/hello.py', 'src', '../data/config.yaml', 'loop/demo0.py', 'node_modules/hidden.py']
+        found = self.client.post(files, headers=self.jwt_hdr, json=candidates)
+        self.assertEqual(found.json()['files'], ['src/nested/hello.py'])
+        matches = self.client.get(files + '&q=HELLO', headers=self.jwt_hdr).json()
+        self.assertEqual(matches, found.json())
+        self.assertEqual(len(self.client.get(files + '&q=demo', headers=self.jwt_hdr).json()['files']), 12)
+        self.assertEqual(self.client.post(tree, headers=self.jwt_hdr, json=['src'] * 129).status_code, 422)
+
+    def test_workspace_scan_shares_requests_without_blocking_health(self) -> None:
+        import asyncio
+        import threading
+        import httpx
+        from supervisor import workspace_tree
+
+        original = workspace_tree._entries
+        started, resume = threading.Event(), threading.Event()
+        calls = []
+
+        def slow_directory(*args):
+            calls.append(threading.get_ident())
+            started.set()
+            if not resume.wait(3):
+                raise AssertionError('health check blocked by tree scan')
+            return original(*args)
+
+        async def exercise():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url='http://testserver',
+                                         headers=self.jwt_hdr) as client:
+                reads = asyncio.gather(*(client.get(f'/v1/workspace/tree?session_id=s{i}&depth=1') for i in range(13)))
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                    health = await asyncio.wait_for(client.get('/v1/health'), 1)
+                    self.assertEqual(health.status_code, 200)
+                finally:
+                    resume.set()
+                self.assertTrue(all(response.status_code == 200 for response in await reads))
+                self.assertEqual(len(calls), 1)
+                self.assertNotEqual(calls[0], threading.get_ident())
+
+        with patch.object(workspace_tree, '_entries', slow_directory):
+            asyncio.run(exercise())
+
     def test_uploaded_image_reaches_responses_as_image(self) -> None:
         from io import BytesIO
         from PIL import Image

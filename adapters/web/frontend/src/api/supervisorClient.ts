@@ -1455,8 +1455,6 @@ export interface FileTreeNode {
   type: 'directory' | 'file' | 'error';
   children?: FileTreeNode[];
   truncated?: boolean;
-  childDirs?: number;
-  childFiles?: number;
   size?: number;
   error?: string;
 }

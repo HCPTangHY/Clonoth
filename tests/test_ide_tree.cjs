@@ -19,17 +19,23 @@ test('IDE context refresh preserves expanded folders, selection, scroll and edit
     const dir = (path, children) => ({ ...file(path), type: 'directory', truncated: !children, children: children || [] });
     window.__CLONOTH_PANEL__ = {
       sessionId: 'test', alert: message => alerts.push(message),
-      async request(url) {
+      async request(url, init = {}) {
         if (url.startsWith('/plugins/ide/git/status')) return { is_repo: false };
         if (url.startsWith('/sessions/test/file?')) return new Blob(['hello']);
         const params = new URL(url, location.href).searchParams;
         const sub = params.get('sub_path') || '';
-        calls.push(sub);
-        if (sub && window.fail) throw Error('offline');
         const rows = Array.from({ length: window.count || 0 }, (_, i) => file(`file${i}`));
-        return { workspace_path: '/project', tree: sub
-          ? dir(sub, [file('src/ui/edit.txt'), file('src/ui/' + (window.changed ? 'new' : 'old'))])
-          : dir('.', [dir('src', [dir('src/ui'), dir('src/closed')]), ...rows]) };
+        const list = path => dir(path || '.', path === '' ? [dir('src'), ...rows]
+          : path === 'src' ? [dir('src/ui'), dir('src/closed')]
+          : [file('src/ui/edit.txt'), file('src/ui/' + (window.changed ? 'new' : 'old'))]);
+        if (init.method === 'POST') {
+          const paths = JSON.parse(init.body);
+          calls.push(paths);
+          if (window.fail) throw Error('offline');
+          return { trees: Object.fromEntries(paths.map(p => [p, list(p)])) };
+        }
+        calls.push([sub, params.get('depth')]);
+        return { workspace_path: '/project', tree: list(sub) };
       },
     };
   });
@@ -42,6 +48,10 @@ test('IDE context refresh preserves expanded folders, selection, scroll and edit
   await row('src').click();
   await row('src/ui').click();
   await row('src/ui/edit.txt').click();
+  assert.deepEqual(await page.evaluate(() => calls), [['', '1'], ['src', '1'], ['src/ui', '1']]);
+  await page.evaluate(() => { calls.length = 0; lastRefresh = 0; checkTree(); });
+  assert.deepEqual(await page.evaluate(() => calls), [], 'file editor must not poll the tree');
+  await page.evaluate(() => { lastRefresh = Date.now(); });
   await page.locator('.cm-content').press('End');
   await page.keyboard.type(' unsaved');
   await page.locator('.tab.dirty').waitFor();
@@ -50,7 +60,7 @@ test('IDE context refresh preserves expanded folders, selection, scroll and edit
   await refresh(page.locator('#view'), { x: 80, y: 420 });
   await row('src/ui/new').waitFor();
   assert.equal(await row('src/ui/old').count(), 0);
-  assert.deepEqual(await page.evaluate(() => calls), ['', 'src/ui']);
+  assert.deepEqual(await page.evaluate(() => calls), [['', 'src', 'src/ui']]);
   assert.equal(await page.locator('.node.active').getAttribute('title'), 'src/ui/edit.txt');
   await page.evaluate(() => { window.fail = true; });
   await refresh(row('src'));
@@ -64,6 +74,25 @@ test('IDE context refresh preserves expanded folders, selection, scroll and edit
   await refresh(row('file40'));
   await row('src/ui/old').waitFor();
   assert.equal(await scroll(), before);
+  await row('src').click();
+  await page.evaluate(() => { calls.length = 0; lastRefresh = 0; checkTree(); });
+  assert.deepEqual(await page.evaluate(() => calls), [['']], 'folded descendants are not read');
+  await page.evaluate(() => {
+    calls.length = 0;
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    lastRefresh = 0;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  assert.deepEqual(await page.evaluate(() => calls), []);
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  assert.deepEqual(await page.evaluate(() => calls), [['']]);
+  await page.evaluate(() => { calls.length = 0; });
+  await row('src').click();
+  await row('src/ui').waitFor();
+  assert.deepEqual(await page.evaluate(() => calls), [['src', '1']], 'reopen discovers changes one level at a time');
   await page.locator('.tab.dirty').click();
   assert.equal(await page.locator('.cm-content').innerText(), 'hello unsaved');
   assert.deepEqual(errors, []);

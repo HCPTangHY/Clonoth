@@ -3,13 +3,13 @@
 // RenderBlock objects instead of the old split message/preview fields. How: render
 // Markdown through ReactMarkdown and add small visual markers only from the block's
 // delivery metadata. Purpose: keep all text output in the unified MessageCard path.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
 import type { TextBlock } from '../../types/message';
 import { INLINE_BLOCK_BODY_TEXT_CLASS, INLINE_BLOCK_INDENT_CLASS, INLINE_TEXT_BORDER_BASE_CLASS, type MessageRenderContext } from './renderingConstants';
-import { annotateText, getAnnotatorVersion, type AnnotatorMatch } from '../../store/annotators';
+import { annotateText, getAnnotatorVersion, subscribeAnnotators, type AnnotatorMatch } from '../../store/annotators';
 import { callHostAction } from '../../store/hostActions';
 import { ImageViewer } from './ImageViewer';
 
@@ -110,6 +110,39 @@ function renderCodeSpan(
   );
 }
 
+// One observer and one visibility listener for all mounted code spans.
+const visibleCode = new Set<Element>();
+const checks = new Map<Element, () => void>();
+let codeObserver: IntersectionObserver | undefined;
+function recheckVisible() {
+  if (!document.hidden) visibleCode.forEach(el => checks.get(el)?.());
+}
+function observeCode(el: HTMLElement, check: () => void) {
+  if (!codeObserver) {
+    codeObserver = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting && checks.has(entry.target)) {
+          visibleCode.add(entry.target);
+          if (!document.hidden) checks.get(entry.target)?.();
+        } else visibleCode.delete(entry.target);
+      }
+    });
+    document.addEventListener('visibilitychange', recheckVisible);
+  }
+  checks.set(el, check);
+  codeObserver.observe(el);
+  return () => {
+    codeObserver?.unobserve(el);
+    checks.delete(el);
+    visibleCode.delete(el);
+    if (!checks.size) {
+      codeObserver?.disconnect();
+      codeObserver = undefined;
+      document.removeEventListener('visibilitychange', recheckVisible);
+    }
+  };
+}
+
 /**
  * [AutoC 2026-08-25] Build a per-render ReactMarkdown components map whose code
  * renderer queries the annotator registry with the current message context.
@@ -130,14 +163,22 @@ function buildMarkdownComponents(
   const sessionId = messageContext?.sessionId || '';
 
   const annotated: Components = { ...markdownComponents };
-  annotated.code = ({ node: _node, className, children, ...props }) => {
-    if (isDiffFence(className)) {
-      return renderCodeSpan(className, children, props);
-    }
+  annotated.code = function AnnotatedCode({ node: _node, className, children, ...props }) {
     const text = String(children ?? '');
-    const matches = annotateText(text, { role, sessionId });
+    const ref = useRef<HTMLElement>(null);
+    const [matches, setMatches] = useState<AnnotatorMatch[]>([]);
+    useEffect(() => {
+      if (!ref.current) return;
+      const controller = new AbortController();
+      const invalidate = Object.assign(() => {
+        if (!controller.signal.aborted) setMatches(annotateText(text, { role, sessionId, invalidate }));
+      }, { signal: controller.signal });
+      const stop = observeCode(ref.current, invalidate);
+      return () => { controller.abort(); stop(); };
+    }, [text, className]);
+    if (isDiffFence(className)) return renderCodeSpan(className, children, props);
     if (matches.length === 0) {
-      return <code className={className} {...props}>{text}</code>;
+      return <code ref={ref} className={className} {...props}>{text}</code>;
     }
     const parts: Array<{ t: string; m?: AnnotatorMatch; key: string }> = [];
     let cursor = 0;
@@ -148,7 +189,7 @@ function buildMarkdownComponents(
     });
     if (cursor < text.length) parts.push({ t: text.slice(cursor), key: 'tail' });
     return (
-      <code className={className} {...props}>
+      <code ref={ref} className={className} {...props}>
         {parts.map((p) =>
           p.m ? (
             <button
@@ -204,10 +245,11 @@ export const TextBlockView = ({ block, messageContext }: TextBlockViewProps) => 
 
   // [AutoC 2026-08-25] Per-render components with annotation context. Memoized on
   // the streaming flag and annotator version so identical re-renders reuse the map.
+  const annotatorVersion = useSyncExternalStore(subscribeAnnotators, getAnnotatorVersion, getAnnotatorVersion);
   const components = useMemo(
     () => buildMarkdownComponents(messageContext, !!isActivelyStreaming),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [isActivelyStreaming, messageContext?.role, messageContext?.sessionId, getAnnotatorVersion()],
+    [isActivelyStreaming, messageContext?.role, messageContext?.sessionId, annotatorVersion],
   );
 
   if (!displayText && !showCursor) return null;

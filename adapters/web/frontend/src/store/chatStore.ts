@@ -15,7 +15,6 @@ import { useSessionApprovalStore } from './sessionApprovalStore';
 
 import {
   cancelActiveTasks,
-  createClientRequestId,
   deleteSession,
   listAllSessions,
   postInbound,
@@ -30,6 +29,8 @@ import {
 } from '../api/supervisorClient';
 import type { Attachment } from '../types/message';
 import { createInitialChatState } from './eventReducer';
+import { getUserMessageId } from './eventReducerPayload';
+import { upsertMessage } from './eventReducerState';
 
 // ── Re-exports from chatTypes (public API surface) ─────────────────────────
 export type {
@@ -46,6 +47,7 @@ export type {
 } from './chatTypes';
 import type { ChatStoreState, StoreSetter, StoreGetter } from './chatTypes';
 import {
+  createConversationId,
   createConversationMeta,
   createStoreBase,
   getActiveConversation,
@@ -178,6 +180,7 @@ async function uploadMessageAttachments(
     attachments.map(async (attachment: Attachment) => {
       if (attachment.file) {
         const result = await uploadAttachment(attachment.file, conversationKey);
+        if (!result?.path) throw new Error('服务器未返回附件路径。');
         return {
           name: result.name,
           size: result.size,
@@ -538,282 +541,76 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     saveTitleCache(cache);
   },
 
-  sendMessage: async (text, attachments, entryNodeId, providerOverride) => {
+  sendMessage: async (text, attachments, entryNodeId, providerOverride, onUploaded) => {
     const trimmed = text.trim();
-    if (!trimmed && (!attachments || attachments.length === 0)) return;
+    if (!trimmed && !attachments?.length) return;
 
+    // Reserve a destination without navigating away from the welcome draft.
     const state = get();
-    const requestId = createClientRequestId();
-    const temporarySessionId = state.viewingChildSessionId?.trim() || '';
-    const temporaryConversationKey = state.viewingChildConversationKey?.trim() || temporarySessionId;
-
-    if (temporarySessionId && temporaryConversationKey) {
-      const conversationId = getChildConversationId(temporarySessionId);
-      set((current) => ({
-        isGenerating: true,
-        connectionStatus: current.connectionStatus === 'open' ? 'open' : 'connecting',
-        generatingBySession: {
-          ...current.generatingBySession,
-          [temporarySessionId]: true,
-        },
-        conversationIdsBySession: {
-          ...current.conversationIdsBySession,
-          [temporarySessionId]: conversationId,
-        },
-      }));
-
-      let sessionId = temporarySessionId;
-      let handled = false;
-      try {
-        const uploadedAttachments = await uploadMessageAttachments(attachments, temporaryConversationKey);
-        const result = await postInbound({
-          conversation_key: temporaryConversationKey,
-          message_id: requestId,
-          text: trimmed,
-          attachments: uploadedAttachments,
-          use_context: true,
-          entry_node_id: entryNodeId,
-          provider_override: providerOverride ?? undefined,
-          session_id: temporarySessionId,
-        });
-        sessionId = result.session_id || temporarySessionId;
-        handled = Boolean(result.handled);
-        const inboundSeq = result.inbound_seq;
-        if (inboundSeq > 0) {
-          const targetConversationId = getChildConversationId(sessionId);
-          const optimisticId = `message:${targetConversationId}:user:inbound:${inboundSeq}`;
-          const now = new Date().toISOString();
-          set((current) => {
-            if (current.messagesById[optimisticId]) return current;
-            const nextState = {
-              ...current,
-              viewingChildSessionId: sessionId,
-              viewingChildConversationKey: temporaryConversationKey,
-              messagesById: {
-                ...current.messagesById,
-                [optimisticId]: {
-                  id: optimisticId,
-                  conversationId: targetConversationId,
-                  sessionId,
-                  role: 'user' as const,
-                  status: 'completed' as const,
-                  createdAt: now,
-                  updatedAt: now,
-                  source: { inboundSeq },
-                  blocks: [{
-                    id: `${optimisticId}|block:text:optimistic`,
-                    kind: 'text' as const,
-                    text: trimmed,
-                    delivery: 'final' as const,
-                    streaming: false,
-                    createdAt: now,
-                    updatedAt: now,
-                    eventIds: [],
-                  }],
-                  attachments: (uploadedAttachments || []).map((attachment) => ({
-                    name: attachment.name,
-                    size: attachment.size,
-                    type: attachment.type,
-                    path: attachment.path,
-                    url: attachment.url,
-                    mime_type: attachment.mime_type,
-                  })),
-                  eventIds: [],
-                },
-              },
-              messageOrderByConversation: {
-                ...current.messageOrderByConversation,
-                [targetConversationId]: [
-                  ...(current.messageOrderByConversation[targetConversationId] || []),
-                  optimisticId,
-                ],
-              },
-              userMessageByInboundSeq: {
-                ...current.userMessageByInboundSeq,
-                [String(inboundSeq)]: optimisticId,
-              },
-              conversationIdsBySession: {
-                ...current.conversationIdsBySession,
-                [sessionId]: targetConversationId,
-              },
-              generatingBySession: {
-                ...current.generatingBySession,
-                [sessionId]: result.handled ? Boolean(current.activeTaskBySession[sessionId]) : true,
-              },
-              lastSeqBySession: {
-                ...current.lastSeqBySession,
-                [sessionId]: current.lastSeqBySession[sessionId] || 0,
-              },
-            };
-            return {
-              ...nextState,
-              childSessionMessages: {
-                ...current.childSessionMessages,
-                [sessionId]: selectOrderedMessagesFromState(nextState, targetConversationId),
-              },
-            };
-          });
-        }
-      } catch (error) {
-        console.error(`[input] 消息提交未确认成功：${error instanceof Error ? error.message : String(error)}`);
-        set((current) => ({
-          isGenerating: false,
-          connectionStatus: current.connectionStatus === 'open' ? 'open' : 'closed',
-          generatingBySession: {
-            ...current.generatingBySession,
-            [temporarySessionId]: false,
-          },
-        }));
-        return;
-      }
-
-      if (handled) {
-        set((current) => {
-          const generatingBySession = { ...current.generatingBySession, [sessionId]: Boolean(current.activeTaskBySession[sessionId]) };
-          return {
-            generatingBySession,
-            isGenerating: isConversationGenerating(current.conversations, current.activeConversationId, generatingBySession, false, current.viewingChildSessionId),
-          };
-        });
-      }
-      startEventPump(set, get);
-      return;
-    }
-
-    const conversationId = state.activeConversationId || state.createConversation();
-    saveLastActiveConversationId(conversationId);
-    const conversationKey = `web:${conversationId}`;
-    const existingConversation = get().conversations.find((conversation) => conversation.id === conversationId);
+    const generation = captureStoreGeneration();
+    const temporary = state.viewingChildSessionId;
+    const conversationId = temporary ? getChildConversationId(temporary) : state.activeConversationId || createConversationId();
+    const conversationKey = temporary ? state.viewingChildConversationKey || temporary : `web:${conversationId}`;
+    const first = !temporary && !getActiveConversation(state)?.sessionId;
+    const entry = entryNodeId ?? (first ? newConversationEntry() : undefined);
     const defaults = useClientPrefsStore.getState();
-    const initialEntry = existingConversation?.sessionId ? undefined : newConversationEntry();
-    const initialApprovalRules = existingConversation?.sessionId ? undefined
-      : compileApprovalPreset(defaults.approvalLevel, defaults.autoApproveTools);
-
-    set((current) => ({
-      conversations: upsertConversationMeta(current.conversations, {
-        id: conversationId,
-        sessionId: existingConversation?.sessionId || '',
-        title: (existingConversation?.title === '新对话' || existingConversation?.title === 'New conversation') && trimmed
-          ? getInitialTitleFromClientPrefs(trimmed, existingConversation?.title)
-          : existingConversation?.title,
-        updatedAt: new Date().toISOString(),
-      }),
-      activeConversationId: conversationId,
-      isGenerating: true,
-      connectionStatus: current.connectionStatus === 'open' ? 'open' : 'connecting',
-    }));
-
-    let sessionId = '';
-    let handled = false;
-    try {
-      const uploadedAttachments = await uploadMessageAttachments(attachments, conversationKey);
-
-      const result = await postInbound({
-        conversation_key: conversationKey,
-        message_id: requestId,
-        text: trimmed,
-        attachments: uploadedAttachments,
-        use_context: true,
-        entry_node_id: entryNodeId ?? initialEntry,
-        provider_override: providerOverride ?? undefined,
-        approval_rules: initialApprovalRules,
+    const rules = first ? compileApprovalPreset(defaults.approvalLevel, defaults.autoApproveTools) : undefined;
+    const uploaded = await uploadMessageAttachments(attachments, conversationKey);
+    if (!isCurrentStoreGeneration(generation)) return;
+    onUploaded?.();
+    const result = await postInbound({
+      conversation_key: conversationKey, text: trimmed, attachments: uploaded, use_context: true,
+      entry_node_id: entry, provider_override: providerOverride ?? undefined,
+      approval_rules: rules, session_id: temporary || undefined,
+    });
+    if (!isCurrentStoreGeneration(generation)) return;
+    if (result?.accepted !== true || !result.session_id) throw new Error('服务器未确认接收消息。');
+    const { session_id: sessionId, inbound_seq: inboundSeq } = result;
+    const now = new Date().toISOString();
+    const visible = !get().viewingChildSessionId && get().activeConversationId === state.activeConversationId;
+    const activate = !temporary && !state.activeConversationId && visible;
+    set(current => {
+      // The WebSocket may have already delivered this inbound before the POST returned.
+      const id = getUserMessageId(conversationId, inboundSeq);
+      const insert = inboundSeq > 0 && !current.messagesById[id];
+      const messages = insert ? upsertMessage(current, {
+        id, conversationId, sessionId, role: 'user', status: 'completed', createdAt: now, updatedAt: now,
+        source: { inboundSeq }, attachments: uploaded || [], eventIds: [],
+        blocks: [{ id: `${id}|block:text:optimistic`, kind: 'text', text: trimmed, delivery: 'final',
+          streaming: false, createdAt: now, updatedAt: now, eventIds: [] }],
+      }) : current;
+      const title = current.conversations.find(item => item.id === conversationId)?.title;
+      const conversations = temporary ? current.conversations : upsertConversationMeta(current.conversations, {
+        id: conversationId, sessionId, updatedAt: now,
+        title: trimmed && (!title || title === '新对话' || title === 'New conversation')
+          ? getInitialTitleFromClientPrefs(trimmed, title) : title,
       });
-      sessionId = result.session_id;
-      if (!existingConversation?.sessionId && get().activeConversationId === conversationId) {
-        useSettingsStore.getState().setPendingEntryNodeId('');
-      }
-      handled = Boolean(result.handled);
-      if (providerOverride) {
-        useSettingsStore.getState().setSessionProviderOverride(providerOverride);
-      }
-      void useSessionApprovalStore.getState().load(sessionId);
-      const inboundSeq = result.inbound_seq;
-      if (inboundSeq > 0) {
-        const optimisticId = `message:${conversationId}:user:inbound:${inboundSeq}`;
-        const now = new Date().toISOString();
-        set((current) => {
-          if (current.messagesById[optimisticId]) return current;
-          return {
-            ...current,
-            messagesById: {
-              ...current.messagesById,
-              [optimisticId]: {
-                id: optimisticId,
-                conversationId,
-                sessionId,
-                role: 'user' as const,
-                status: 'completed' as const,
-                createdAt: now,
-                updatedAt: now,
-                source: { inboundSeq },
-                blocks: [{
-                  id: `${optimisticId}|block:text:optimistic`,
-                  kind: 'text' as const,
-                  text: trimmed,
-                  delivery: 'final' as const,
-                  streaming: false,
-                  createdAt: now,
-                  updatedAt: now,
-                  eventIds: [],
-                }],
-                attachments: (uploadedAttachments || []).map((attachment) => ({
-                  name: attachment.name,
-                  size: attachment.size,
-                  type: attachment.type,
-                  path: attachment.path,
-                  url: attachment.url,
-                  mime_type: attachment.mime_type,
-                })),
-                eventIds: [],
-              },
-            },
-            messageOrderByConversation: {
-              ...current.messageOrderByConversation,
-              [conversationId]: [
-                ...(current.messageOrderByConversation[conversationId] || []),
-                optimisticId,
-              ],
-            },
-            userMessageByInboundSeq: {
-              ...current.userMessageByInboundSeq,
-              [String(inboundSeq)]: optimisticId,
-            },
-          };
-        });
-      }
-    } catch (error) {
-      console.error(`[input] 消息提交未确认成功：${error instanceof Error ? error.message : String(error)}`);
-      set((current) => ({
-        isGenerating: false,
-        connectionStatus: current.connectionStatus === 'open' ? 'open' : 'closed',
-      }));
-      return;
-    }
-
-    set((current) => ({
-      conversations: upsertConversationMeta(current.conversations, {
-        id: conversationId,
-        sessionId,
-        updatedAt: new Date().toISOString(),
-      }),
-      conversationIdsBySession: {
-        ...current.conversationIdsBySession,
-        [sessionId]: conversationId,
-      },
-      lastSeqBySession: {
-        ...current.lastSeqBySession,
-        [sessionId]: current.lastSeqBySession[sessionId] || 0,
-      },
-      // A direct control reply does not start a task. Do not leave an optimistic
-      // spinner, or clear a task that started independently while the POST ran.
-      isGenerating: handled && !current.viewingChildSessionId && current.activeConversationId === conversationId
-        ? Boolean(current.activeTaskBySession[sessionId]) : current.isGenerating,
-      generatingBySession: {
+      const activeConversationId = activate ? conversationId : current.activeConversationId;
+      const generatingBySession = {
         ...current.generatingBySession,
-        [sessionId]: handled ? Boolean(current.activeTaskBySession[sessionId]) : true,
-      },
-    }));
-
+        [sessionId]: result.handled ? Boolean(current.activeTaskBySession[sessionId]) : true,
+      };
+      return {
+        ...messages, conversations, activeConversationId, generatingBySession,
+        ...(activate ? resetHistoryPagination() : {}),
+        userMessageByInboundSeq: insert ? { ...current.userMessageByInboundSeq, [inboundSeq]: id } : current.userMessageByInboundSeq,
+        childSessionMessages: temporary ? {
+          ...current.childSessionMessages, [sessionId]: selectOrderedMessagesFromState(messages, conversationId),
+        } : current.childSessionMessages,
+        conversationIdsBySession: { ...current.conversationIdsBySession, [sessionId]: conversationId },
+        lastSeqBySession: { ...current.lastSeqBySession, [sessionId]: current.lastSeqBySession[sessionId] || 0 },
+        isGenerating: isConversationGenerating(conversations, activeConversationId, generatingBySession, false, current.viewingChildSessionId),
+      };
+    });
+    if (activate) {
+      setHashForConversation(conversationId);
+      saveLastActiveConversationId(conversationId);
+    }
+    if (!temporary && visible) {
+      if (first) useSettingsStore.getState().setPendingEntryNodeId('');
+      if (providerOverride) useSettingsStore.getState().setSessionProviderOverride(providerOverride);
+      void useSessionApprovalStore.getState().load(sessionId);
+    }
     startEventPump(set, get);
   },
 
@@ -909,22 +706,18 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     });
   },
 
-  preemptCurrentTask: async (message: string, attachments?: Attachment[]) => {
+  preemptCurrentTask: async (message, attachments, onUploaded) => {
     const state = get();
-    const activeConversation = getActiveConversation(state);
-    const sessionId = state.viewingChildSessionId || activeConversation?.sessionId || '';
-    if (!sessionId) return;
-    const taskId = state.activeTaskBySession[sessionId];
-    if (!taskId) return;
-    const conversationKey = state.viewingChildConversationKey || (state.activeConversationId ? `web:${state.activeConversationId}` : activeConversation?.id || sessionId);
-    try {
-      const uploadedAttachments = await uploadMessageAttachments(attachments, conversationKey);
-      await preemptTask(taskId, message, uploadedAttachments, sessionId);
-      // A handled command is answered using a separate inbound. The active task
-      // remains owned by its original lifecycle events, including its spinner.
-    } catch (error) {
-      console.error(`[input] 追加消息未确认成功：${error instanceof Error ? error.message : String(error)}`);
-    }
+    const generation = captureStoreGeneration();
+    const sessionId = state.viewingChildSessionId || getActiveConversation(state)?.sessionId;
+    const taskId = sessionId && state.activeTaskBySession[sessionId];
+    if (!sessionId || !taskId) throw new Error('当前任务不可用，请稍后重试。');
+    const conversationKey = state.viewingChildSessionId ? state.viewingChildConversationKey || sessionId : `web:${state.activeConversationId}`;
+    const uploaded = await uploadMessageAttachments(attachments, conversationKey);
+    if (!isCurrentStoreGeneration(generation)) return;
+    onUploaded?.();
+    const result = await preemptTask(taskId, message, uploaded, sessionId);
+    if (result?.ok !== true) throw new Error('服务器未确认接收追加消息。');
   },
 
   updateContextUsage: (data) => {

@@ -219,10 +219,11 @@ class ConversationStore:
         )
 
     @staticmethod
-    def history_records(path: Path, size: int) -> Iterator[tuple[int, Message]]:
-        """Scan at most the captured extent, skipping damaged rows like load()."""
+    def history_records(path: Path, size: int, *, start: int = 0) -> Iterator[tuple[int, Message]]:
+        """Scan complete rows from a known boundary up to a captured file size."""
         with path.open("rb") as stream:
-            offset = 0
+            stream.seek(start)
+            offset = start
             while offset < size and (line := stream.readline(size - offset)):
                 try:
                     yield offset, Message.from_dict(json.loads(line))

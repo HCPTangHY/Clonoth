@@ -35,7 +35,7 @@ export interface AppViewContext {
   onCreateConversation: () => void;
   onSelectConversation: (conversationId: string) => void;
   onDeleteConversation: (conversationId: string) => void;
-  onSendMessage: (text: string, attachments?: Attachment[]) => Promise<void> | void;
+  onSendMessage: (text: string, attachments?: Attachment[], onUploaded?: () => void) => Promise<void>;
   onTitleChange?: (newTitle: string) => void;
 }
 

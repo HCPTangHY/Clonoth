@@ -1,9 +1,9 @@
 // ide.completer — 输入框 @ 文件补全（input_above 槽位）。
 // 数据流：监听宿主锚定的 textarea（data-composer-textarea）原生 input 事件，
-// 检测光标前未闭合的 @token，过滤 /v1/workspace/tree 扁平化文件列表，
+// 检测光标前未闭合的 @token，按需查询最多 12 个匹配的文件路径，
 // 渲染下拉；键盘导航走 document 级 capture（仅下拉打开时拦截）；
 // 选中后先选中 token 区间，再经宿主 insertComposerText action 写回路径。
-// 无宿主 DOM 结构假设之外的依赖；session 切换时重取文件树。
+// 会话切换或关闭补全时取消查询，丢弃迟到的结果。
 
 const MAX_ITEMS = 12;
 
@@ -13,11 +13,9 @@ export default {
     S.open = false;
     S.items = [];
     S.hl = 0;
-    S.filter = '';
     S.tokenStart = -1;
     S.tokenEnd = -1;
-    S.files = null;          // flat path list, per sessionId
-    S.treeSession = '';
+    S.loading = false;
     this._ctx = ctx;
 
     this._ta = document.querySelector('[data-composer-textarea]');
@@ -28,7 +26,7 @@ export default {
 
     // capture 阶段先于 React 合成事件；仅下拉打开时拦截导航键。
     this._onKey = (e) => {
-      if (!S.open) return;
+      if (!S.open || (!S.items.length && e.key !== 'Escape')) return;
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         e.stopPropagation();
@@ -67,15 +65,11 @@ export default {
     const prevSession = this._ctx?.data?.sessionId;
     this._ctx = ctx;
     const nextSession = ctx.data?.sessionId;
-    if (prevSession !== nextSession) {
-      // 会话切换：文件树属于工作区，重取。
-      ctx.state.files = null;
-      ctx.state.treeSession = '';
-      this._close();
-    }
+    if (prevSession !== nextSession) this._close();
   },
 
   destroy() {
+    this._close();
     if (this._ta) {
       this._ta.removeEventListener('input', this._onInput);
       this._ta = null;
@@ -89,27 +83,21 @@ export default {
     this._ctx = null;
   },
 
-  async _ensureTree() {
+  async _search(filter) {
     const S = this._ctx.state;
-    const sid = String(this._ctx.data?.sessionId || '');
-    if (S.files && S.treeSession === sid) return;
+    const controller = this._request = new AbortController();
+    const params = new URLSearchParams({ session_id: this._ctx.data?.sessionId || '', q: filter });
     try {
-      const q = sid ? `session_id=${encodeURIComponent(sid)}&` : '';
-      const resp = await this._ctx.api.request(`/workspace/tree?${q}depth=8`);
-      const flat = [];
-      const walk = (n) => {
-        if (!n || !Array.isArray(n.children)) return;
-        for (const c of n.children) {
-          if (c.type === 'file') flat.push(String(c.path || ''));
-          else if (c.type === 'directory') walk(c);
-        }
-      };
-      // 响应结构是 { tree: <node> }，不是裸根节点。error 节点无 children，walk 自行跳过。
-      walk(resp && resp.tree);
-      S.files = flat;
-      S.treeSession = sid;
+      const result = await this._ctx.api.request('/workspace/files?' + params, { signal: controller.signal });
+      if (!controller.signal.aborted) S.items = result.files.slice(0, MAX_ITEMS);
     } catch {
-      if (!S.files) S.files = [];
+      if (!controller.signal.aborted) S.failed = true;
+    } finally {
+      if (this._request === controller) {
+        this._request = null;
+        S.loading = false;
+        this._render();
+      }
     }
   },
 
@@ -125,33 +113,19 @@ export default {
       const filter = v.slice(i + 1, cur);
       S.tokenStart = i;
       S.tokenEnd = cur;
-      if (!S.open) {
-        S.open = true;
-        S.hl = 0;
-      }
-      S.filter = filter;
-      void this._ensureTree().then(() => {
-        this._refresh();
-        this._render();
-      });
-      this._refresh();
+      clearTimeout(this._timer);
+      this._request?.abort();
+      this._request = null;
+      S.open = true;
+      S.hl = 0;
+      S.items = [];
+      S.loading = true;
+      S.failed = false;
+      this._timer = setTimeout(() => this._search(filter), 160);
       this._render();
     } else {
       this._close();
     }
-  },
-
-  _refresh() {
-    const S = this._ctx.state;
-    if (!S.open) return;
-    const f = S.filter.toLowerCase();
-    const files = S.files || [];
-    const items = (f
-      ? files.filter((p) => p.toLowerCase().includes(f))
-      : files
-    ).slice(0, MAX_ITEMS);
-    S.items = items;
-    if (S.hl >= items.length) S.hl = Math.max(0, items.length - 1);
   },
 
   async _pick(path) {
@@ -167,6 +141,9 @@ export default {
   },
 
   _close() {
+    clearTimeout(this._timer);
+    this._request?.abort();
+    this._request = null;
     const S = this._ctx?.state;
     if (!S) return;
     S.open = false;
@@ -205,7 +182,7 @@ export default {
       : [(() => {
           const empty = document.createElement('div');
           empty.className = 'ide-completer-empty';
-          empty.textContent = S.files ? '无匹配文件' : '加载文件列表…';
+          empty.textContent = S.loading ? '加载文件列表…' : S.failed ? '查询文件失败' : '无匹配文件';
           return empty;
         })()];
     this._ui.innerHTML = '';

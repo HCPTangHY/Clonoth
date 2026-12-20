@@ -22,75 +22,95 @@ _IGNORE_FILES = frozenset({
 })
 
 
-def _build_tree_node(
-    base: Path,
-    rel: str,
-    current_depth: int,
-    max_depth: int,
-) -> dict[str, Any]:
-    """Recursively build a tree node dict.
-
-    Returns:
-        {
-            "name": str,
-            "path": str,          # relative to workspace root
-            "type": "directory" | "file",
-            "children": [...],    # only for directories within depth
-            "truncated": bool,    # True if children were cut off by depth
-            "size": int,          # file size in bytes (files only)
-        }
-    """
-    full = base / rel if rel else base
-    name = full.name or str(full)
-    node: dict[str, Any] = {
-        "name": name,
-        "path": rel or ".",
-        "type": "directory" if full.is_dir() else "file",
-    }
-
-    if full.is_file():
-        try:
-            node["size"] = full.stat().st_size
-        except OSError:
-            node["size"] = 0
-        return node
-
-    if not full.is_dir():
-        return node
-
-    if current_depth >= max_depth:
-        node["truncated"] = True
-        # Still count immediate children for the badge
-        try:
-            items = list(full.iterdir())
-            dirs = sum(1 for c in items if c.is_dir() and c.name not in _IGNORE_DIRS)
-            files = sum(1 for c in items if c.is_file() and c.name not in _IGNORE_FILES)
-            node["childDirs"] = dirs
-            node["childFiles"] = files
-        except OSError:
-            node["childDirs"] = 0
-            node["childFiles"] = 0
-        node["children"] = []
-        return node
-
-    children: list[dict[str, Any]] = []
+def _workspace_path(root: Path, rel: str) -> Path | None:
+    # Paths from the browser are workspace-relative. Do not traverse symlinks,
+    # including a link in a parent directory of a directly requested path.
+    path = Path(rel)
+    if path.anchor or '..' in path.parts or '\x00' in rel:
+        return None
+    target = root
     try:
-        entries = sorted(full.iterdir(), key=lambda e: (not e.is_dir(), e.name.lower()))
+        for part in path.parts:
+            target /= part
+            if target.is_symlink() or getattr(target, 'is_junction', lambda: False)():
+                return None
+        target.resolve().relative_to(root)
+    except (ValueError, RuntimeError, OSError):
+        return None
+    return target
+
+
+def _entries(folder: Path):
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name not in _IGNORE_DIRS and not getattr(entry, 'is_junction', lambda: False)():
+                        yield entry, True
+                elif entry.name not in _IGNORE_FILES and entry.is_file(follow_symlinks=False):
+                    yield entry, False
+            except OSError:
+                continue  # An entry can disappear while the directory is being listed.
+
+
+def _directory(folder: Path, rel: str, depth: int) -> dict[str, Any]:
+    children: list[dict[str, Any]] = []
+    node = {"name": folder.name or str(folder), "path": rel or ".", "type": "directory",
+            "truncated": depth == 0, "children": children}
+    if depth == 0:
+        return node  # A collapsed folder must not even be opened for counts.
+    try:
+        entries = sorted(_entries(folder), key=lambda item: (not item[1], item[0].name.lower()))
     except OSError:
-        entries = []
-
-    for entry in entries:
-        if entry.is_dir() and entry.name in _IGNORE_DIRS:
-            continue
-        if entry.is_file() and entry.name in _IGNORE_FILES:
-            continue
-
-        child_rel = f"{rel}/{entry.name}" if rel else entry.name
-        children.append(_build_tree_node(base, child_rel, current_depth + 1, max_depth))
-
-    node["children"] = children
-    node["truncated"] = False
+        return {"name": folder.name, "path": rel or ".", "type": "error", "error": "cannot read directory"}
+    for entry, is_dir in entries:
+        child = f"{rel}/{entry.name}" if rel else entry.name
+        if is_dir:
+            children.append(_directory(Path(entry.path), child, depth - 1))
+        else:
+            try:
+                size = entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+            children.append({"name": entry.name, "path": child, "type": "file", "size": size})
     return node
+
+
+def existing_files(root: Path, paths: tuple[str, ...]) -> list[str]:
+    """Check literal message references without enumerating any directory."""
+    found = []
+    for rel in paths:
+        path = Path(rel)
+        if path.name in _IGNORE_FILES or _IGNORE_DIRS.intersection(path.parts[:-1]):
+            continue
+        target = _workspace_path(root, rel)
+        if target and target.is_file():
+            found.append(rel)
+    return found
+
+
+def complete_files(root: Path, query: str) -> list[str]:
+    """Return only the first page of @ matches, without stat'ing every file."""
+    needle = query.casefold()
+    matches: list[str] = []
+    pending = [(root, '', 1)]
+    while pending:
+        folder, prefix, depth = pending.pop()
+        directories = []
+        try:
+            for entry, is_dir in _entries(folder):
+                rel = prefix + entry.name
+                if is_dir:
+                    if depth < 8:
+                        directories.append((Path(entry.path), rel + '/', depth + 1))
+                elif needle in rel.casefold():
+                    matches.append(rel)
+                    if len(matches) == 12:
+                        return matches
+        except OSError:
+            continue
+        pending.extend(reversed(directories))
+    return matches
 
 
 def build_workspace_tree(
@@ -107,15 +127,12 @@ def build_workspace_tree(
         max_depth: How many levels deep to recurse (1 = immediate children only).
 
     Returns:
-        A nested tree dict. See _build_tree_node for structure.
+        A depth of one reads only this directory, never the contents of child directories.
     """
     root = workspace_path.resolve()
     if sub_path:
-        target = (root / sub_path).resolve()
-        # Prevent path traversal
-        try:
-            target.relative_to(root)
-        except ValueError:
+        target = _workspace_path(root, sub_path)
+        if target is None:
             return {
                 "name": sub_path,
                 "path": sub_path,
@@ -129,9 +146,11 @@ def build_workspace_tree(
                 "type": "error",
                 "error": "path not found",
             }
-        rel = sub_path
+        rel = target.relative_to(root).as_posix()
     else:
         target = root
         rel = ""
 
-    return _build_tree_node(root, rel, 0, max_depth)
+    if target.is_file():
+        return {"name": target.name, "path": rel, "type": "file", "size": target.stat().st_size}
+    return _directory(target, '' if rel == '.' else rel, max_depth)

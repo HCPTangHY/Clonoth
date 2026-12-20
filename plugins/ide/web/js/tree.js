@@ -6,16 +6,50 @@ async function fetchTree(subPath) {
   const params = new URLSearchParams();
   if (SESSION_ID) params.set('session_id', SESSION_ID);
   if (subPath) params.set('sub_path', subPath);
-  params.set('depth', '2');
+  params.set('depth', '1');
   return api('/workspace/tree?' + params);
 }
 
 // ── 节点注册表：path -> record，供局部刷新与文件操作定位 ──
-// record: { node, isDir, depth, btn, childBox, parentPath, loaded, expanded,
+// record: { node, isDir, depth, btn, childBox, parentPath, loading, expanded,
 //           setExpanded(n), childPaths }
 const nodeIndex = new Map();
 let rootBox = null;          // 根层子节点容器（路径栏之下）
 let treeRevision = 0;
+let rootPaths = [];
+let treeVisible = false;
+let treeLoading = false;
+let refreshing = false;
+let lastRefresh = 0;
+let treeTimer;
+const TREE_INTERVAL = 15_000;
+
+function treeInView() {
+  return treeVisible && !document.hidden && activePath === TREE_TAB && !gitViewActive && !searchViewActive
+    && viewEl.clientWidth > 0 && viewEl.clientHeight > 0;
+}
+function checkTree() {
+  clearTimeout(treeTimer);
+  if (!treeVisible || document.hidden) lastRefresh = 0;
+  if (!treeInView() || !SESSION_ID || treeLoading || refreshing) return;
+  const remaining = lastRefresh + TREE_INTERVAL - Date.now();
+  if (remaining > 0) treeTimer = setTimeout(checkTree, remaining);
+  else if (!treeBooted) void bootTree();
+  else void refreshRoot(true);
+}
+
+// 折叠侧栏时 iframe 仍然挂载，不能只依赖 document.hidden。
+const treeObserver = new IntersectionObserver(entries => {
+  const entry = entries[entries.length - 1];
+  treeVisible = entry.isIntersecting && entry.intersectionRatio >= 0.01;
+  checkTree();
+}, { threshold: 0.01 });
+// view.js and the Git/search modules must be initialized before the first callback.
+window.addEventListener('DOMContentLoaded', () => {
+  treeObserver.observe(viewEl);
+  window.addEventListener('resize', checkTree);
+  document.addEventListener('visibilitychange', checkTree);
+}, { once: true });
 const refreshItem = { label: '刷新', action: refreshRoot };
 
 function parentDirOf(path) {
@@ -47,10 +81,9 @@ function renderNode(node, depth, container) {
   btn.className = 'node';
   btn.style.paddingLeft = (depth * 14 + 10) + 'px';
   btn.title = node.path;
-  const badge = node.truncated ? ' (' + (node.childDirs || 0) + 'd ' + (node.childFiles || 0) + 'f)' : '';
   btn.innerHTML =
     '<span class="tw">' + (isDir ? '▸' : '') + '</span>' +
-    '<span class="nm">' + esc(node.name) + (badge ? '<span style="color:var(--tertiary)">' + esc(badge) + '</span>' : '') + '</span>' +
+    '<span class="nm">' + esc(node.name) + '</span>' +
     (isDir ? '' : '<span class="sz">' + esc(fmtSize(node.size)) + '</span>');
   container.appendChild(btn);
 
@@ -61,7 +94,7 @@ function renderNode(node, depth, container) {
   const rec = {
     node, isDir, depth, btn, childBox,
     parentPath: parentDirOf(node.path),
-    loaded: false, expanded: false, childPaths: [],
+    loading: false, expanded: false, childPaths: [],
   };
   nodeIndex.set(node.path, rec);
 
@@ -78,23 +111,20 @@ function renderNode(node, depth, container) {
       openFileTab(node.path, false);
       return;
     }
+    ++treeRevision;
     if (rec.expanded) { rec.setExpanded(false); return; }
-    if (!rec.loaded) {
-      rec.loaded = true;
-      let children = node.children || [];
-      if (node.truncated || children.length === 0) {
-        try {
-          const data = await fetchTree(node.path === '.' ? '' : node.path);
-          children = (data.tree && data.tree.children) || [];
-        } catch (e) {
-          children = [];
-        }
-      }
-      // 加载期间该节点可能已被局部刷新替换，过期结果丢弃
+    if (rec.loading) return;
+    rec.loading = true;
+    try {
+      const { tree } = await fetchTree(node.path);
       if (nodeIndex.get(node.path) !== rec) return;
-      rebuildChildren(rec, children);
-    }
-    rec.setExpanded(true);
+      if (!Array.isArray(tree?.children)) throw new Error(tree?.error || node.path);
+      ++treeRevision;
+      rebuildChildren(rec, tree.children);
+      rec.setExpanded(true);
+    } catch (err) {
+      if (nodeIndex.get(node.path) === rec) await bridge.alert('加载目录失败：' + err.message);
+    } finally { rec.loading = false; }
   });
 
   btn.addEventListener('dblclick', () => {
@@ -137,55 +167,81 @@ async function refreshDir(dirPath) {
   try {
     const data = await fetchTree(dirPath);
     if (nodeIndex.get(dirPath) !== rec) return;
-    const children = (data.tree && data.tree.children) || [];
-    rec.loaded = true;
+    if (!Array.isArray(data.tree?.children)) return;
+    const children = data.tree.children;
     rebuildChildren(rec, children);
     if (!rec.expanded) rec.setExpanded(true);
   } catch (e) { /* 静默：下次展开会重试 */ }
 }
 
 function renderRoot(children) {
+  rootPaths = children.map(child => child.path);
   nodeIndex.clear();
   rootBox.innerHTML = '';
   children.forEach((c) => renderNode(c, 0, rootBox));
   if (!children.length) rootBox.innerHTML = '<div class="status">空目录或未设置工作区</div>';
 }
 
-async function refreshRoot() {
+async function refreshRoot(background = false) {
   const revision = ++treeRevision;
-  const expanded = new Map();
-  // 接口一次返回两层。只为展开路径上被截断的目录补请求，全部成功后再替换旧树。
-  async function collect(children) {
-    for (const node of children) {
-      if (revision !== treeRevision) return;
-      if (node.type !== 'directory' || !nodeIndex.get(node.path)?.expanded) continue;
-      const dir = node.truncated ? (await fetchTree(node.path)).tree : node;
-      if (!Array.isArray(dir.children)) throw new Error(dir.error || node.path);
-      expanded.set(node.path, dir.children);
-      await collect(dir.children);
+  refreshing = true;
+  const paths = [''];
+  // A folded ancestor hides its whole subtree, including any expanded descendants.
+  function includeExpanded(children) {
+    for (const path of children) {
+      const rec = nodeIndex.get(path);
+      if (!rec?.expanded) continue;
+      paths.push(path);
+      includeExpanded(rec.childPaths);
     }
   }
+  includeExpanded(rootPaths);
   try {
-    const { tree } = await fetchTree('');
-    await collect(tree.children);
-    if (revision !== treeRevision || !rootBox) return;
+    const trees = new Map();
+    for (let i = 0; i < paths.length; i += 128) {
+      const batch = paths.slice(i, i + 128);
+      const data = await api('/workspace/tree?session_id=' + encodeURIComponent(SESSION_ID), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(batch),
+      });
+      if (revision !== treeRevision || (background && !treeInView())) return;
+      for (const path of batch) trees.set(path, data.trees?.[path]);
+    }
+    const expanded = new Map();
+    function collect(path) {
+      const dir = trees.get(path);
+      if (!Array.isArray(dir?.children)) throw new Error(dir?.error || path || '目录不可用');
+      if (path) expanded.set(path, dir.children);
+      for (const child of dir.children) {
+        if (child.type === 'directory' && trees.has(child.path)) collect(child.path);
+      }
+    }
+    collect('');
+    const tree = trees.get('');
+    if (background && paths.every(path => {
+      const children = trees.get(path)?.children;
+      const previous = path ? nodeIndex.get(path)?.childPaths : rootPaths;
+      return children && previous?.length === children.length && children.every((child, i) => {
+        const old = nodeIndex.get(previous[i])?.node;
+        return old?.path === child.path && old.type === child.type && old.size === child.size;
+      });
+    })) return;
     const selected = treeRootEl.querySelector('.node.active')?.title;
     const scroll = viewEl.scrollTop;
-    for (const path of expanded.keys()) {
-      if (!nodeIndex.get(path)?.expanded) expanded.delete(path);
-    }
     renderRoot(tree.children);
     for (const [path, children] of expanded) {
       const rec = nodeIndex.get(path);
       if (!rec) continue;
       rebuildChildren(rec, children);
-      rec.loaded = true;
       rec.setExpanded(true);
     }
     nodeIndex.get(selected)?.btn.classList.add('active');
     if (treeRootEl.isConnected) viewEl.scrollTop = scroll;
   } catch (e) {
-    if (revision === treeRevision) await bridge.alert('刷新文件列表失败：' + e.message);
+    if (!background && revision === treeRevision) await bridge.alert('刷新文件列表失败：' + e.message);
+  } finally {
+    refreshing = false;
+    lastRefresh = Date.now();
+    checkTree();
   }
 }
 
@@ -293,6 +349,8 @@ async function bootTree() {
     if (activePath === TREE_TAB) viewEl.innerHTML = '<div class="status">缺少会话上下文</div>';
     return;
   }
+  if (treeLoading || !treeInView()) return;
+  treeLoading = true;
   if (activePath === TREE_TAB) viewEl.innerHTML = '<div class="status">加载中…</div>';
   try {
     const data = await fetchTree('');
@@ -312,7 +370,8 @@ async function bootTree() {
     }
     rootBox = document.createElement('div');
     treeRootEl.appendChild(rootBox);
-    renderRoot(data.tree?.children || []);
+    if (!Array.isArray(data.tree?.children)) throw new Error(data.tree?.error || '目录不可用');
+    renderRoot(data.tree.children);
     // 根背景右键：节点与路径栏之外的区域提供根层操作
     treeRootEl.addEventListener('contextmenu', (e) => {
       if (e.target.closest('.node') || e.target.closest('.tree-path')) return;
@@ -330,6 +389,10 @@ async function bootTree() {
     }
   } catch (err) {
     if (activePath === TREE_TAB) viewEl.innerHTML = '<div class="status">加载失败：' + esc(err.message) + '</div>';
+  } finally {
+    treeLoading = false;
+    lastRefresh = Date.now();
+    checkTree();
   }
 }
 

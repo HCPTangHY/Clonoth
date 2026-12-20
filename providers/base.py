@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import errno
+import json
 import re
 import socket
 import ssl
@@ -37,6 +38,8 @@ def merge_extra_body(
 # [AutoC 2026-07-28] Anthropic 要求 tool_call id 匹配 ^[a-zA-Z0-9_-]+$。
 # 某些上游 OpenAI 兼容端点返回 "grep:9"、"shell:0" 等含冒号的 id。
 _TOOL_ID_CLEAN_RE = re.compile(r'[^a-zA-Z0-9_-]')
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_ESCAPED_SURROGATE_RE = re.compile(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}")
 
 
 def sanitize_tool_call_id(raw_id: str) -> str:
@@ -44,6 +47,52 @@ def sanitize_tool_call_id(raw_id: str) -> str:
     if not raw_id:
         return raw_id
     return _TOOL_ID_CLEAN_RE.sub('_', raw_id)
+
+
+def replace_lone_surrogates(value: Any) -> Any:
+    """Replace lone UTF-16 surrogate code points with U+FFFD recursively."""
+    if isinstance(value, str):
+        return _LONE_SURROGATE_RE.sub("\ufffd", value) if _LONE_SURROGATE_RE.search(value) else value
+    if isinstance(value, dict):
+        changed = False
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            nk = replace_lone_surrogates(k)
+            nv = replace_lone_surrogates(v)
+            if nk is not k or nv is not v:
+                changed = True
+            out[nk] = nv
+        return out if changed else value
+    if isinstance(value, list):
+        changed = False
+        out_list = []
+        for v in value:
+            nv = replace_lone_surrogates(v)
+            if nv is not v:
+                changed = True
+            out_list.append(nv)
+        return out_list if changed else value
+    if isinstance(value, tuple):
+        items = tuple(replace_lone_surrogates(v) for v in value)
+        return items if any(a is not b for a, b in zip(items, value)) else value
+    return value
+
+
+def sanitize_json_surrogates(text: str) -> str:
+    """Replace lone surrogates directly or inside JSON-escaped text with U+FFFD."""
+    if not isinstance(text, str) or not text:
+        return text
+    cleaned = replace_lone_surrogates(text)
+    if not _ESCAPED_SURROGATE_RE.search(cleaned):
+        return cleaned
+    try:
+        parsed = json.loads(cleaned)
+    except (ValueError, TypeError):
+        return cleaned
+    sanitized = replace_lone_surrogates(parsed)
+    if sanitized is parsed:
+        return cleaned
+    return json.dumps(sanitized, ensure_ascii=False)
 
 
 @dataclass

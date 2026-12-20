@@ -39,7 +39,7 @@ function TreeNode({ node, sessionId, token, depth, onSelectFile }: TreeNodeProps
       try {
         const resp = await getWorkspaceTree(sessionId, token, {
           subPath: node.path === '.' ? '' : node.path,
-          depth: 2,
+          depth: 1,
         });
         setChildren(resp.tree.children || []);
       } catch {
@@ -53,9 +53,6 @@ function TreeNode({ node, sessionId, token, depth, onSelectFile }: TreeNodeProps
   }, [isDir, expanded, node, children, sessionId, token]);
 
   const indent = depth * 16;
-  const badge = node.truncated && !expanded
-    ? ` (${node.childDirs || 0}d ${node.childFiles || 0}f)`
-    : '';
 
   const iconName = isDir
     ? (expanded ? 'folder_open' : 'folder')
@@ -83,7 +80,6 @@ function TreeNode({ node, sessionId, token, depth, onSelectFile }: TreeNodeProps
         <Icon name={iconName} size={14} className="flex-shrink-0" />
         <span className="truncate">
           {node.name}
-          {badge && <span className="text-[var(--duties-tertiary)]">{badge}</span>}
         </span>
         {!isDir && node.size != null && (
           <span className="ml-auto flex-shrink-0 text-[0.6rem] text-[var(--duties-tertiary)]">
@@ -142,7 +138,7 @@ export function WorkspaceFileTree({ sessionId, onClose }: WorkspaceFileTreeProps
     if (!sessionId || !adminToken) return;
     setLoading(true);
     setError('');
-    getWorkspaceTree(sessionId, adminToken, { depth: 2 })
+    getWorkspaceTree(sessionId, adminToken, { depth: 1 })
       .then((resp) => {
         setTree(resp.tree);
         setWorkspacePath(resp.workspace_path);

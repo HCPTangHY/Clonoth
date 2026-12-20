@@ -185,6 +185,12 @@ async def retry_session_inbound(session_id: str, body: dict[str, Any], request: 
     truncated_count = len(main_messages) - main_truncate_idx
     if main_truncate_idx < len(main_messages):
         store.replace_all(route_session_id, main_messages[:main_truncate_idx])
+        # The last live model report describes the discarded turn, not the
+        # retained history. Fall back to the remaining rows until the next report.
+        with st._lock:
+            st._purge_context_usage_for_session(route_session_id)
+            for bid in branch_ids:
+                st._purge_context_usage_for_session(bid)
 
     for bid in branch_ids:
         try:

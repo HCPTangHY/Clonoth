@@ -21,6 +21,7 @@ export interface AnnotatorCtx {
   role: string;
   sessionId: string;
   request?: typeof pluginApiRequest;
+  invalidate?: (() => void) & { signal: AbortSignal };
 }
 
 export type AnnotatorMatchFn = (text: string, ctx: AnnotatorCtx) => AnnotatorMatch[];
@@ -39,6 +40,11 @@ interface AnnotatorHandle {
 
 const active = new Map<string, AnnotatorHandle>();
 let loading: Promise<void> | null = null;
+const listeners = new Set<() => void>();
+export function subscribeAnnotators(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
 let version = 0;
 let epoch = 0;
 
@@ -109,6 +115,7 @@ export function refreshAnnotators(plugins: PluginListItem[]): Promise<void> {
     }
   })().finally(() => {
     loading = null;
+    for (const listener of listeners) listener();
   });
   return loading;
 }

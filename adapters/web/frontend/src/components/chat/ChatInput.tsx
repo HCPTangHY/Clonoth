@@ -26,7 +26,10 @@ import { Icon } from '../common';
 import { AttachmentList } from './AttachmentList';
 import { ContextPopover } from './ContextPopover';
 import { PluginSlotHost } from '../plugins/PluginSlotHost';
-import { composerDrafts, getComposerModeState, type ComposerApi, type ComposerMode, resolveComposerSubmission, uploadComposerAttachments } from '../../store/composerModes';
+import {
+  composerDrafts, pendingSends, getComposerModeState, resolveComposerSubmission, uploadComposerAttachments,
+  type ComposerApi, type ComposerMode, type PendingSend, type SendPhase,
+} from '../../store/composerModes';
 import { ensureComposerSession, bindComposerSession } from '../../store/chatStore';
 import { createConversationId } from '../../store/chatTypes';
 import { createClientRequestId, uploadAttachment } from '../../api/supervisorClient';
@@ -74,7 +77,7 @@ const resizeTextareaToContent = (textarea: HTMLTextAreaElement) => {
 
 interface ChatInputProps {
   disabled?: boolean;
-  onSend: (text: string, attachments?: Attachment[]) => Promise<void> | void;
+  onSend: (text: string, attachments?: Attachment[], onUploaded?: () => void) => Promise<void>;
 }
 
 const formatTokenCount = (tokens: number): string => {
@@ -111,7 +114,7 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [inputMode, setInputMode] = useState(() => composerDrafts.get(initialScope)?.mode || '');
   const [submitBusy, setSubmitBusy] = useState(false);
-  const [submitError, setSubmitError] = useState('');
+  const [submitError, setSubmitError] = useState(() => composerDrafts.get(initialScope)?.error || '');
   const [preparedSessionId, setPreparedSessionId] = useState('');
   const preparedSessionRef = useRef('');
   const [modeRevision, setModeRevision] = useState(0);
@@ -123,7 +126,7 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
   const [isContextPopoverOpen, setIsContextPopoverOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const attachmentsRef = useRef<Attachment[]>([]);
+  const [uploading, setUploading] = useState(false);
   const approval = useSessionApproval();
   const approvalLevel = approval.level;
   const approvalDisplay = APPROVAL_LEVEL_DISPLAY[approvalLevel];
@@ -255,15 +258,15 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
     setDraft(saved?.text || '');
     setAttachments(saved?.attachments || []);
     setInputMode(saved?.mode || '');
-    setSubmitError('');
+    setSubmitError(saved?.error || '');
     setSubmitBusy(false);
     busyRef.current = false;
   }, [scope]);
   useLayoutEffect(() => {
-    if (!skipDraftSave.current) composerDrafts.set(scope, { text: draft, attachments, mode: inputMode });
+    if (!skipDraftSave.current) composerDrafts.set(scope, { text: draft, attachments, mode: inputMode, error: submitError });
     skipDraftSave.current = false;
     reportWindowContext();
-  }, [scope, draft, attachments, inputMode]);
+  }, [scope, draft, attachments, inputMode, submitError]);
   useEffect(() => {
     alive.current = true;
     return () => { alive.current = false; submission.current?.abort(); };
@@ -309,6 +312,7 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
   // generating and draft is empty, show stop; when generating with draft, show send
   // (preempt semantics); when idle, normal send. Purpose: cancel and preempt are
   // reachable from the same button position without a separate header control.
+  const busyLabel = submitBusy ? (modeIntent ? '提交中' : uploading ? '上传中' : '发送中') : '';
   const showStop = isGenerating && !hasDraft && !modeIntent;
   const contextUsagePercent = contextUsage ? Math.round(contextUsage.utilization * 100) : 0;
   const contextUsageTitle = contextUsage
@@ -322,11 +326,31 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
     if (textareaRef.current) resizeTextareaToContent(textareaRef.current);
   }, [draft]);
 
-  useEffect(() => {
-    attachmentsRef.current = attachments;
-  }, [attachments]);
+  const showSendState = useCallback((phase: SendPhase | 'sent' | 'failed', error = '') => {
+    const pending = phase === 'uploading' || phase === 'sending';
+    busyRef.current = pending;
+    setSubmitBusy(pending);
+    setUploading(phase === 'uploading');
+    setSubmitError(error);
+    if (phase === 'sent') {
+      draftRef.current = { text: '', attachments: [], mode: '' };
+      setDraft('');
+      setAttachments([]);
+    }
+  }, []);
 
-  // Keep attachment previews with their session draft on composer remount.
+  // Reattach when returning to a conversation while its request is still pending.
+  useLayoutEffect(() => {
+    const send = pendingSends.get(scope);
+    if (send) {
+      send.notify = showSendState;
+      showSendState(send.phase);
+    } else setUploading(false);
+    return () => {
+      const current = pendingSends.get(scope);
+      if (current?.notify === showSendState) delete current.notify;
+    };
+  }, [scope, showSendState]);
 
   // The panel and form share one transaction, including uploads and session creation.
   const submitDraft = async (modeOnly = false): Promise<boolean> => {
@@ -402,20 +426,40 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
       }
     }
 
-    const text = draft.trim();
-    const currentAttachments = [...attachments];
-    // Sending from the welcome screen can change the scope before the next render.
-    composerDrafts.delete(scopeRef.current);
-    draftRef.current = { ...draftRef.current, text: '', attachments: [] };
-    setDraft('');
-    setAttachments([]);
-    revokeLocalAttachmentUrls(currentAttachments);
-    if (isGenerating) {
-      await preemptCurrentTask(text, currentAttachments.length > 0 ? currentAttachments : undefined);
-    } else {
-      await onSend(text, currentAttachments.length > 0 ? currentAttachments : undefined);
+    const target = scopeRef.current;
+    if (pendingSends.has(target)) return false;
+    const pending: PendingSend = {
+      phase: attachments.some(item => item.file) ? 'uploading' : 'sending', notify: showSendState,
+    };
+    pendingSends.set(target, pending);
+    showSendState(pending.phase);
+    const uploaded = () => {
+      if (pendingSends.get(target) !== pending || pending.phase === 'sending') return;
+      pending.phase = 'sending';
+      pending.notify?.('sending');
+    };
+    try {
+      const send = isGenerating ? preemptCurrentTask : onSend;
+      await send(draft.trim(), attachments.length ? attachments : undefined, uploaded);
+      if (pendingSends.get(target) !== pending) return false;
+      composerDrafts.delete(target);
+      revokeLocalAttachmentUrls(attachments);
+      pending.notify?.('sent');
+      reportWindowContext();
+      return true;
+    } catch (error) {
+      if (pendingSends.get(target) === pending) {
+        const reason = error instanceof Error ? error.message : String(error);
+        const message = pending.phase === 'uploading' ? '附件上传失败' : '未确认消息是否发送成功';
+        const detail = `${message}，草稿已保留。${reason}`;
+        const saved = composerDrafts.get(target);
+        if (saved) saved.error = detail;
+        pending.notify?.('failed', detail);
+      }
+      return false;
+    } finally {
+      if (pendingSends.get(target) === pending) pendingSends.delete(target);
     }
-    return true;
   };
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -555,7 +599,7 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
       {/* [2026-06-05] Why: previews should not consume the bordered composer body.
           How: keep the existing preview list above the form container. Purpose:
           attachments remain visible while the textarea and toolbar share one border. */}
-      <AttachmentList attachments={attachments} onRemove={submitBusy ? () => {} : removeAttachment} variant="composer" />
+      <AttachmentList attachments={attachments} onRemove={submitBusy ? undefined : removeAttachment} variant="composer" />
       {/* Content-width controls; match the attachment row's 8px inset plus the form's 1px border. */}
       <PluginSlotHost slot="input_controls" data={inputSlotData} composer={composer}
         className="mx-[calc(0.5rem+1px)] mb-1 flex w-fit min-w-0 flex-wrap items-center gap-1" />
@@ -747,13 +791,14 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
               className="inline-flex h-8 items-center border border-[var(--duties-border)] px-2 text-xs text-[var(--duties-secondary)] transition-colors hover:border-[var(--duties-text)] focus-visible:outline-2 focus-visible:outline-offset-1"
               onClick={() => void cancelCurrentTask()}><Icon name="stop" size={20} /></button>}
             <button
-              aria-label={modeIntent ? '提交目标并开始' : showStop ? '停止当前任务' : '发送消息'}
-              className={`inline-flex h-8 items-center justify-center px-2 text-xs leading-relaxed transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 disabled:cursor-not-allowed disabled:opacity-30 ${modeIntent ? 'border border-[var(--duties-text)] bg-[var(--duties-text)] font-mono text-[var(--duties-bg)] hover:bg-[var(--duties-accent)] hover:text-[var(--duties-text)]' : 'text-[var(--duties-secondary)] hover:bg-[var(--duties-panel)]'}`}
-              disabled={!showStop && (composerDisabled || !canSend)}
-              title={modeIntent ? '提交目标并立即开始' : showStop ? '停止' : isGenerating ? '追加指令' : '发送'}
+              aria-label={busyLabel || (modeIntent ? '提交目标并开始' : showStop ? '停止当前任务' : '发送消息')}
+              className={`inline-flex h-8 items-center justify-center px-2 text-xs leading-relaxed transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 disabled:cursor-not-allowed ${submitBusy ? 'whitespace-nowrap' : 'disabled:opacity-30'} ${modeIntent ? 'border border-[var(--duties-text)] bg-[var(--duties-text)] font-mono text-[var(--duties-bg)] hover:bg-[var(--duties-accent)] hover:text-[var(--duties-text)]' : 'text-[var(--duties-secondary)] hover:bg-[var(--duties-panel)]'}`}
+              disabled={submitBusy || (!showStop && (composerDisabled || !canSend))}
+              title={busyLabel || (modeIntent ? '提交目标并立即开始' : showStop ? '停止' : isGenerating ? '追加指令' : '发送')}
               type="submit"
             >
-              {modeIntent ? (submitBusy ? '提交中…' : activeMode?.label || commandMode?.label || '开始目标') : <Icon name={showStop ? 'stop' : isGenerating ? 'quick_phrases' : 'send'} size={20} />}
+              {submitBusy ? <span role="status">{busyLabel}…</span>
+                : modeIntent ? activeMode?.label || commandMode?.label || '开始目标' : <Icon name={showStop ? 'stop' : isGenerating ? 'quick_phrases' : 'send'} size={20} />}
             </button>
           </div>
         </div>

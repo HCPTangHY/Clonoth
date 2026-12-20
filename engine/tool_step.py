@@ -5,6 +5,8 @@ import shutil
 from pathlib import Path
 from typing import Any, Mapping
 
+from providers.base import sanitize_json_surrogates
+
 from .tool_result_formatters import (
     ToolResultFormatContext,
     format_tool_result_by_structure,
@@ -243,7 +245,7 @@ def result_to_raw(
     if isinstance(result, dict):
         data = result.get("data")
         if isinstance(data, dict) and isinstance(data.get("result"), str):
-            return "text", data["result"]
+            return "text", sanitize_json_surrogates(data["result"])
 
     # [AutoC 2026-05-31] Why: result formatting previously depended on hard-coded
     # tool-name branches, so compatible tools with the same return structure could
@@ -254,5 +256,7 @@ def result_to_raw(
     ctx = ToolResultFormatContext(tool_name=tool_name, tool_spec=tool_spec)
     formatted = format_tool_result_by_structure(result, ctx)
     if formatted is not None:
-        return formatted
-    return json_fallback(result)
+        fmt, raw = formatted
+        return fmt, sanitize_json_surrogates(raw)
+    fmt, raw = json_fallback(result)
+    return fmt, sanitize_json_surrogates(raw)

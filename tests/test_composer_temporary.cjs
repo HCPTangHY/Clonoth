@@ -14,6 +14,7 @@ const modesSource = fs.readFileSync('adapters/web/frontend/src/store/composerMod
 const resolver = modesSource.slice(modesSource.indexOf('export function resolveComposerSubmission'), modesSource.indexOf('export const composerDrafts')).replace('export function', 'function');
 const executable = stripTypeScriptTypes(resolver
   + between('  const setMode = useCallback(', '  const registerMode = useCallback(')
+  + between('  const showSendState = useCallback(', '  // Reattach')
   + between('  // The panel and form share one transaction', '  const handleDraftChange')
   + '\nglobalThis.api={submitDraft,handleSubmit};', { mode: 'strip' });
 
@@ -45,9 +46,9 @@ function harness({ temporary = false, welcome = false, noParent = false } = {}) 
     bindComposerSession: (...args) => writes.push(['bind', ...args]), revokeLocalAttachmentUrls: () => {},
     requestAnimationFrame: fn => fn(), textareaRef: { current: { focus: () => {} } }, window: { confirm: () => true },
     cancelCurrentTask: async () => writes.push(['cancel']), preemptCurrentTask: async () => writes.push(['preempt']),
-    onSend: async () => writes.push(['normal-send']),
+    reportWindowContext: () => {}, pendingSends: new Map(), onSend: async () => writes.push(['normal-send']),
   };
-  for (const key of ['setInputMode', 'setDraft', 'setAttachments', 'setSubmitError', 'setSubmitBusy', 'setPreparedSessionId']) {
+  for (const key of ['setInputMode', 'setDraft', 'setAttachments', 'setSubmitError', 'setSubmitBusy', 'setUploading', 'setPreparedSessionId']) {
     c[key] = value => writes.push([key, value]);
   }
   let submitted;

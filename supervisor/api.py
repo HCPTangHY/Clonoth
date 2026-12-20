@@ -2074,6 +2074,54 @@ def create_app(
             raise HTTPException(status_code=404, detail="session not found")
         return result
 
+    from .workspace_tree import build_workspace_tree, complete_files, existing_files
+
+    # Identical simultaneous queries share the scan and the encoded response, not a stale cache.
+    scan_slots = asyncio.Semaphore(2)
+    scans: dict[tuple, asyncio.Task[bytes]] = {}
+
+    def scan_workspace(raw: str, kind: str, paths: tuple[str, ...], depth: int) -> bytes:
+        try:
+            root = Path(state._validate_session_workspace_path(raw)) if raw else state.workspace_root.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not root.is_dir():
+            raise HTTPException(404, 'workspace path not found')
+        if kind == 'check':
+            payload = {'files': existing_files(root, paths)}
+        elif kind == 'complete':
+            payload = {'files': complete_files(root, paths[0])}
+        elif kind == 'batch':
+            payload = {'workspace_path': str(root), 'trees': {
+                rel: build_workspace_tree(root, sub_path=rel, max_depth=1) for rel in paths
+            }}
+        else:
+            payload = {'workspace_path': str(root), 'sub_path': paths[0], 'depth': depth,
+                       'tree': build_workspace_tree(root, sub_path=paths[0], max_depth=depth)}
+        return json.dumps(payload, separators=(',', ':')).encode()
+
+    async def workspace_response(request: Request, session_id: str, kind: str, paths: tuple[str, ...],
+                                 depth: int = 1, path: str = '') -> Response:
+        verify_admin_token(request)
+        if any(len(item) > 4096 for item in paths):
+            raise HTTPException(422, 'workspace path too long')
+        if not path and session_id:
+            path = (state.get_session_workspace(session_id) or {}).get('path') or ''
+        key = (path, kind, paths, depth)
+
+        async def run() -> bytes:
+            try:
+                async with scan_slots:
+                    return await asyncio.to_thread(scan_workspace, path, kind, paths, depth)
+            finally:
+                scans.pop(key, None)
+
+        if key not in scans:
+            scans[key] = asyncio.create_task(run())
+        # A closed panel must not cancel another caller's shared scan.
+        data = await asyncio.shield(scans[key])
+        return Response(content=data, media_type='application/json')
+
     @app.get("/v1/workspace/tree")
     async def workspace_tree(
         request: Request,
@@ -2081,41 +2129,23 @@ def create_app(
         path: str = Query("", description="Workspace path override (admin only)"),
         sub_path: str = Query("", description="Subdirectory within workspace"),
         depth: int = Query(2, ge=1, le=10, description="Max depth (1-10)"),
-    ) -> dict[str, Any]:
-        """Get workspace file tree. Resolves workspace from session or explicit path."""
-        verify_admin_token(request)
-        st: SupervisorState = app.state.state
-        from .workspace_tree import build_workspace_tree
+    ) -> Response:
+        return await workspace_response(request, session_id, 'tree', (sub_path,), depth, path)
 
-        # Resolve workspace path
-        ws_path: Path | None = None
-        if path:
-            try:
-                ws_path = Path(st._validate_session_workspace_path(path))
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-        elif session_id:
-            ws = st.get_session_workspace(session_id)
-            if ws and isinstance(ws, dict) and ws.get("path"):
-                try:
-                    ws_path = Path(st._validate_session_workspace_path(str(ws["path"])))
-                except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+    @app.post("/v1/workspace/tree")
+    async def workspace_directories(request: Request, session_id: str = '',
+                                    directories: list[str] = Body(..., min_length=1, max_length=128)) -> Response:
+        return await workspace_response(request, session_id, 'batch', tuple(sorted(set(directories))))
 
-        if not ws_path:
-            # Fall back to workspace_root
-            ws_path = st.workspace_root
+    @app.post("/v1/workspace/files")
+    async def workspace_files(request: Request, session_id: str,
+                              paths: list[str] = Body(..., min_length=1, max_length=128)) -> Response:
+        return await workspace_response(request, session_id, 'check', tuple(sorted(set(paths))))
 
-        if not ws_path.is_dir():
-            raise HTTPException(status_code=404, detail=f"workspace path not found: {ws_path}")
-
-        tree = build_workspace_tree(ws_path, sub_path=sub_path, max_depth=depth)
-        return {
-            "workspace_path": str(ws_path),
-            "sub_path": sub_path or "",
-            "depth": depth,
-            "tree": tree,
-        }
+    @app.get("/v1/workspace/files")
+    async def workspace_completion(request: Request, session_id: str = '',
+                                   q: str = Query('', max_length=512)) -> Response:
+        return await workspace_response(request, session_id, 'complete', (q,))
 
     @app.get("/v1/sessions/{session_id}/context_window")
     async def session_context_window(session_id: str) -> dict[str, Any]:
@@ -2129,7 +2159,7 @@ def create_app(
             route_session_id = st._route_session_id_for_session_locked(session_id)
             if route_session_id not in st.sessions:
                 raise HTTPException(status_code=404, detail="session not found")
-        return st.get_session_context_usage(route_session_id)
+        return await asyncio.to_thread(st.get_session_context_usage, route_session_id)
 
     @app.post("/v1/sessions/{session_id}/compact")
     async def session_compact(session_id: str, request: Request, body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
@@ -2233,9 +2263,10 @@ def create_app(
     @app.get("/v1/approvals/{approval_id}", response_model=Approval)
     async def approval_get(approval_id: str) -> Approval:
         st: SupervisorState = app.state.state
-        if approval_id not in st.approvals:
+        item = st.get_approval(approval_id)
+        if item is None:
             raise HTTPException(status_code=404, detail="approval not found")
-        return st.approvals[approval_id]
+        return item
 
     @app.post("/v1/approvals/{approval_id}", response_model=Approval)
     async def approval_decide(approval_id: str, body: ApprovalDecisionIn, request: Request) -> Approval:
@@ -2245,7 +2276,8 @@ def create_app(
         # Purpose: ensure only authenticated admins can decide web approvals.
         verify_admin_token(request)
         st: SupervisorState = app.state.state
-        a = st.decide_approval(approval_id=approval_id, decision=body.decision, comment=body.comment)
+        a = await asyncio.to_thread(st.decide_approval, approval_id=approval_id,
+                                    decision=body.decision, comment=body.comment)
         if a is None:
             raise HTTPException(status_code=404, detail="approval not found")
         return a

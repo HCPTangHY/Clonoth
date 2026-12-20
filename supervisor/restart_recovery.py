@@ -6,6 +6,7 @@ Task history stays in ConversationStore; this record keeps scheduling identities
 from __future__ import annotations
 
 import copy
+import heapq
 import json
 import os
 import tempfile
@@ -17,7 +18,7 @@ from typing import Any
 from clonoth_runtime import sync_parent_directory
 
 from ._helpers import _now
-from .types import Approval, Task, TaskKind, TaskStatus
+from .types import Approval, ApprovalStatus, Task, TaskKind, TaskStatus
 
 
 class RestartRecovery:
@@ -118,7 +119,10 @@ class RestartRecovery:
         self.plan["inbound_cursor"] = st._inbound_cursor
         self.plan["session_generations"] = dict(st.session_generations)
         self.plan["cancelled_sessions"] = sorted(st._cancelled_sessions)
-        self.plan["approvals"] = {aid: a.model_dump(mode="json") for aid, a in st.approvals.items()}
+        # One bounded handoff, not a persistent history. Preserve decision order.
+        self.plan['approvals'] = {aid: a.model_dump(mode='json') for aid, a in st.approvals.items()}
+        self.plan['approvals'].update((aid, a.model_dump(mode='json')) for aid, a in st.recent_approvals.items())
+        self.plan['approval_counts'] = dict(st.approval_counts)
         runtime = st.execution_runtime
         self.plan["paused_roots"] = sorted(runtime._paused)
         self.plan["async_tools"] = copy.deepcopy(st._async_tools)
@@ -245,7 +249,27 @@ class RestartRecovery:
         for tid, task in tasks.items():
             if task.task_id != tid:
                 raise ValueError("Restart task identity mismatch")
-        approvals = {aid: Approval.model_validate(raw) for aid, raw in data.get("approvals", {}).items()}
+        approvals = data.pop('approvals', {})
+        pending = {}
+        counts = dict(st.approval_counts)
+        for aid, raw in approvals.items():
+            if raw.get('approval_id') != aid:
+                raise ValueError('Restart approval identity mismatch')
+            if raw['status'] == ApprovalStatus.pending:
+                pending[aid] = Approval.model_validate(raw)
+            else:
+                counts[raw['status']] += 1
+        decisions = (raw for raw in approvals.values() if raw['status'] != ApprovalStatus.pending)
+        if 'approval_counts' in data:
+            counts = {key: int(data['approval_counts'][key]) for key in counts}
+            recent = list(decisions)[-st.RECENT_APPROVAL_LIMIT:]
+        else:
+            # Legacy plans contain the entire history in request order. Only
+            # materialize the newest 1,000 decisions, not every Approval object.
+            recent = heapq.nlargest(st.RECENT_APPROVAL_LIMIT, decisions, key=lambda row: row.get('decided_at') or '')
+            recent.reverse()
+        recent = {raw['approval_id']: Approval.model_validate(raw) for raw in recent}
+        del approvals
         restored: list[str] = []
         cancelled_sessions = set(data.get("cancelled_sessions", []))
         def _is_stateless_system_task(t: Task) -> bool:
@@ -339,7 +363,9 @@ class RestartRecovery:
             st._inbound_cursor = int(data.get("inbound_cursor", 0))
             st.session_generations.update(data.get("session_generations", {}))
             st._cancelled_sessions.update(cancelled_sessions)
-            st.approvals.update(approvals)
+            st.approvals.update(pending)
+            st.recent_approvals.update(recent)
+            st.approval_counts.update(counts)
             for task in tasks.values():
                 if not st._task_terminal(task):
                     self.protected_sessions.add(task.session_id)

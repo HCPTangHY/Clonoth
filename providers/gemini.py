@@ -28,7 +28,7 @@ from typing import Any, Awaitable, Callable
 import httpx
 import yaml
 
-from .base import BaseProvider, ProviderResponse, ToolCall, merge_extra_body, transport_error_kind
+from .base import BaseProvider, ProviderResponse, ToolCall, merge_extra_body, replace_lone_surrogates, transport_error_kind
 
 log = logging.getLogger(__name__)
 
@@ -270,7 +270,7 @@ class GeminiProvider(BaseProvider):
                         raw_args = fn.get("arguments", tc.get("arguments", {}))
                         if isinstance(raw_args, str):
                             try:
-                                raw_args = json.loads(raw_args)
+                                raw_args = replace_lone_surrogates(json.loads(raw_args))
                             except (json.JSONDecodeError, TypeError):
                                 raw_args = {}
                         parts.append({"functionCall": {"name": name, "args": raw_args}})
@@ -294,8 +294,9 @@ class GeminiProvider(BaseProvider):
                     resp_obj = json.loads(raw_content) if isinstance(raw_content, str) else raw_content
                     if not isinstance(resp_obj, dict):
                         resp_obj = {"result": resp_obj}
+                    resp_obj = replace_lone_surrogates(resp_obj)
                 except (json.JSONDecodeError, TypeError):
-                    resp_obj = {"result": raw_content}
+                    resp_obj = {"result": replace_lone_surrogates(raw_content)}
 
                 is_binary = _is_binary_tool_response(msg, resp_obj)
                 if wrap_fr_cer and not is_binary:
@@ -303,7 +304,7 @@ class GeminiProvider(BaseProvider):
                     escaped_id = html.escape(logical_id, quote=True)
                     escaped_name = html.escape(str(name), quote=True)
                     if isinstance(raw_content, str):
-                        raw_text = raw_content
+                        raw_text = replace_lone_surrogates(raw_content)
                     else:
                         raw_text = json.dumps(resp_obj, ensure_ascii=False)
                     safe_text = _sanitize_nonce_literal(raw_text, nonce)

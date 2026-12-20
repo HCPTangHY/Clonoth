@@ -42,7 +42,15 @@ export function resolveComposerSubmission(text: string, selected: string, modes:
   return { mode, text: body };
 }
 
-export const composerDrafts = new Map<string, { text: string; attachments: Attachment[]; mode: string }>();
+export const composerDrafts = new Map<string, { text: string; attachments: Attachment[]; mode: string; error?: string }>();
+
+// A send belongs to the draft, not to a particular mount of the input component.
+export type SendPhase = 'uploading' | 'sending';
+export interface PendingSend {
+  phase: SendPhase;
+  notify?: (phase: SendPhase | 'sent' | 'failed', error?: string) => void;
+}
+export const pendingSends = new Map<string, PendingSend>();
 export function hasComposerDrafts(): boolean {
   for (const draft of composerDrafts.values()) {
     if (draft.text.length || draft.attachments.length) return true;
@@ -63,6 +71,7 @@ export function clearComposerDrafts(): void {
     if (attachment.url?.startsWith('blob:')) URL.revokeObjectURL(attachment.url);
   }
   composerDrafts.clear();
+  pendingSends.clear();
   for (const state of modeStates.values()) for (const key of Object.keys(state)) delete state[key];
   modeStates.clear();
   uploadedPaths = new WeakMap();
