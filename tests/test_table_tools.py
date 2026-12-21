@@ -1,0 +1,138 @@
+"""Offline Engine tools -> authenticated ASGI -> live execution, with a recording Table service."""
+import asyncio
+import json
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from engine.builtin import agent_table
+from engine.context import EngineContext
+from engine.faces.nodes import PluginNodesFace
+from engine.faces.routes import PluginRoutesFace
+from engine.hooks.loader import register_meta_handler
+from engine.hooks.registry import HookRegistry
+from engine.inference.pseudo_tools import build_node_tool_specs
+from engine.node import load_node
+from supervisor import admin_api
+from supervisor.eventlog import EventLog
+from supervisor.state import SupervisorState
+from toolbox.registry import ToolRegistry
+
+
+@pytest.fixture
+def table(tmp_path, monkeypatch):
+    monkeypatch.setattr(admin_api, "_admin_token", "local-table-test")
+    monkeypatch.setattr(admin_api, "_web_auth", None)
+    nodes = tmp_path / "config" / "nodes"
+    nodes.mkdir(parents=True)
+    config = nodes / "main.yaml"
+    config.write_text("type: ai\ntool_access: all\n")
+    with patch("supervisor.state.auto_discover_and_register", return_value={}), \
+            patch("engine.hooks.loader.load_external_plugins", return_value=0):
+        state = SupervisorState(workspace_root=tmp_path, policy=SimpleNamespace(),
+                                eventlog=EventLog(tmp_path / "data/events.jsonl", run_id="table"))
+    state._default_entry_node = lambda: "main"
+    runtime = state.execution_runtime
+    sid = state.get_or_create_session(channel="web", conversation_key="web:test")
+    tid = runtime.submit_input(sid, "work", "first")["task_id"]
+    claim = state.assign_next_task(worker_id="engine")
+    assert claim["task_id"] == tid
+    task = state.tasks[tid]
+    auth = dict(task_id=tid, worker_id="engine", generation=task.session_generation,
+                execution_id=claim["execution_id"], tool_call_id="call-1")
+    hooks = HookRegistry()
+    ctx = EngineContext(hooks=hooks)
+    tools = ToolRegistry(workspace_root=tmp_path, tools_dir=tmp_path / "tools")
+    routes = PluginRoutesFace()
+    ctx.contributions.mount("tools", tools)
+    ctx.contributions.mount("nodes", PluginNodesFace())
+    ctx.contributions.mount("routes", routes)
+    ctx.contributions.mount("execution", runtime)
+    service = Mock()
+    service.operate.return_value = {"id": "table_1"}
+    factory = Mock(return_value=service)
+    monkeypatch.setitem(sys.modules, agent_table.__name__ + ".service", SimpleNamespace(TableService=factory))
+    register_meta_handler(hooks, agent_table, agent_table.PLUGIN_META, ledger_name="agent_table",
+                          context=ctx, tool_registry=tools)
+    factory.assert_called_once_with(runtime, tmp_path)
+    app = FastAPI()
+    routes.attach(app)
+    try:
+        with TestClient(app) as client:
+            yield SimpleNamespace(app=app, tools=tools, auth=auth, config=config, service=service,
+                                  task=task, root=tmp_path, client=client, sid=sid)
+    finally:
+        hooks.unload_plugin("agent_table")
+        service.close.assert_called_once_with()
+        assert not routes.list_routes("agent_table")
+        assert not any(spec["name"] == "spawn_table" for spec in tools.list_specs())
+
+
+HEADER = {"Authorization": "Bearer local-table-test"}
+BASE = "/v1/plugins/agent_table/tools/"
+
+
+def test_member_tools_and_post(table):
+    node = load_node(table.root, "agent_table.member")
+    assert node.persistent
+    allowed, specs = build_node_tool_specs(node=node, registry=table.tools)
+    assert {"table_read", "table_post", "table_todo", "table_result", "spawn_table", "manage_table"} <= allowed
+    functions = {s["function"]["name"]: s["function"] for s in specs}
+    assert "spawn_worker" in functions
+    assert functions["spawn_table"]["parameters"]["required"] == ["objective"]
+    assert functions["table_read"]["parameters"]["required"] == []
+
+    async def send():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=table.app),
+                                     base_url="http://offline", headers=HEADER) as http:
+            ctx = SimpleNamespace(http=http, supervisor_url="http://offline", **table.auth)
+            ctx.session_generation = ctx.generation
+            post = next(t["func"] for t in agent_table.PLUGIN_META["tools"] if t["name"] == "table_post")
+            for call_id in ("one", "one", "two"):
+                ctx.tool_call_id = call_id
+                res = await post({"text": "hello", "mentions": ["B"]}, ctx)
+                assert res["ok"] and json.loads(res["data"]["result"]) == {"id": "table_1"}
+
+    asyncio.run(send())
+    calls = table.service.operate.call_args_list
+    actor, tool, args, request_id = calls[0].args
+    assert actor["session_id"] == table.sid
+    assert actor["runtime_session_id"] == table.task.session_id != table.sid
+    assert tool == "table_post" and args == {"text": "hello", "mentions": ["B"]}
+    assert request_id == calls[1].args[-1] != calls[2].args[-1]
+
+
+def test_requires_real_execution_and_task_permissions(table):
+    path = BASE + "table_read"
+    assert table.client.post(path, params=table.auth, json={}).status_code == 401
+    table.client.headers.update(HEADER)
+    for key, value in [("worker_id", "other"), ("execution_id", "stale"), ("generation", 99)]:
+        assert table.client.post(path, params={**table.auth, key: value}, json={}).status_code == 409
+    assert table.client.post(path, params=table.auth, json={"session_id": "other"}).status_code == 422
+    table.task.input["_system_task"] = True
+    assert table.client.post(path, params=table.auth, json={}).status_code == 403
+    table.task.input.pop("_system_task")
+    table.config.write_text("type: ai\ntool_access: {mode: all, deny: [table_read, spawn_worker]}\n")
+    assert table.client.post(path, params=table.auth, json={}).status_code == 403
+    for deny in ("tool_access: {mode: all, deny: [spawn_worker]}",
+                 "tool_access: all\ncontrol_tools: [finish]", "tool_access: none"):
+        table.config.write_text("type: ai\n" + deny + "\n")
+        assert table.client.post(BASE + "spawn_table", params=table.auth, json={"objective": "x"}).status_code == 403
+    table.service.operate.assert_not_called()
+
+
+def test_action_rules_and_service_errors(table):
+    table.client.headers.update(HEADER)
+    table.config.write_text('type: ai\ntool_access: {mode: allowlist, allow: ["table_todo:list,claim"], deny: ["table_todo:claim"]}\n')
+    path = BASE + "table_todo"
+    for action in ("claim", "create"):
+        assert table.client.post(path, params=table.auth, json={"action": action}).status_code == 403
+    table.service.operate.assert_not_called()
+    for error, status in [(PermissionError("no membership"), 403), (ValueError("invalid"), 422)]:
+        table.service.operate.side_effect = error
+        assert table.client.post(path, params=table.auth, json={"action": "list"}).status_code == status

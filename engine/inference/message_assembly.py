@@ -202,7 +202,7 @@ def conversational_history(history: list[dict[str, Any]]) -> list[dict[str, Any]
             _m_meta = {}
         excluded = {
             "summary", "tool_result", "tool_result_attachment", "retry_hint",
-            "output_rejected", "dispatch_result", "async_tool_result", "system_notice",
+            "output_rejected", "dispatch_result", "async_tool_result", "agent_message", "system_notice",
         }
         if m.get("message_type") in excluded or _m_meta.get("message_type") in excluded:
             continue

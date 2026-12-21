@@ -1390,7 +1390,7 @@ async def _run_node_task(
     if isinstance(resume_data_raw, dict) and resume_data_raw.get('type') == 'restart_interrupted':
         initial_sid = str(input_data.get('child_session_id') or '') or session_id
         has_initial_input = any(m.source_task_id == task_id and m.role == 'user'
-                                and m.message_type in ('', MessageType.USER_INPUT, 'dispatch_result', 'async_tool_result')
+                                and m.message_type in ('', MessageType.USER_INPUT, 'dispatch_result', 'async_tool_result', 'agent_message')
                                 and not m.meta.get('preempt') for m in _conv_store.load(initial_sid))
         if not has_initial_input:
             # A claim cancelled during provider/workspace setup has not admitted
@@ -1663,7 +1663,7 @@ async def _run_node_task(
             _row = _rows[_tail]
             if (
                 task_id and _row.source_task_id == task_id and _row.role == "user"
-                and _row.message_type in ("", MessageType.USER_INPUT, "dispatch_result", "async_tool_result")
+                and _row.message_type in ("", MessageType.USER_INPUT, "dispatch_result", "async_tool_result", "agent_message")
                 and not (_row.meta or {}).get("preempt")
             ):
                 _dropped_ids = {row.id for row in _rows[_tail:] if row.id}

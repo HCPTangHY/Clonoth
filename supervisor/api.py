@@ -713,6 +713,12 @@ def create_app(
         else:
             session_id = st.get_or_create_session(channel=msg.channel, conversation_key=msg.conversation_key)
 
+        # An ordinary inbound could reparent an internal member or start a second
+        # branch on its history. Only the owning service may schedule that session.
+        with st._lock:
+            if st._session_store.is_member(session_id):
+                raise HTTPException(409, "internal member session requires addressed delivery")
+
         # [2026-06-06] Why: engine dispatch creates agent sessions via /v1/inbound
         # as independent top-level sessions, so session_children() cannot find them
         # and the frontend sidebar loses child nodes after refresh. How: when

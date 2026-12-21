@@ -380,6 +380,8 @@ class TaskStoreMixin:
         # task's own child_session_id routing fields. Purpose: dispatch_result history
         # rows can keep message_type and child-session navigation metadata.
         inbound_metadata: dict[str, Any] = {}
+        if payload.get("_member_entry"):
+            inbound_metadata["_member_entry"] = True
         _inbound_message_type = str(payload.get("message_type") or "").strip()
         if _inbound_message_type:
             inbound_metadata["inbound_message_type"] = _inbound_message_type

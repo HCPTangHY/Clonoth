@@ -40,20 +40,22 @@ def test_admission_requires_real_confirmation(tmp_path):
     asyncio.run(run())
 
 
-def test_preempt_persists_identity_before_ack_and_deduplicates(tmp_path):
+@pytest.mark.parametrize('delivery_id,kind', [('delivery', 'user_input'), ('agent:peer', 'agent_message')])
+def test_preempt_persists_identity_before_ack_and_deduplicates(tmp_path, delivery_id, kind):
     async def run():
         store = ConversationStore(tmp_path / 'conversations')
         http = SimpleNamespace(post=AsyncMock(return_value=response(ok=True)))
         ctx = context(tmp_path, http)
         ctx.conversation_store = store
         ctx.emit_event = AsyncMock()
-        info = {'message': 'a result', 'attachments': [], 'delivery_ids': ['delivery']}
+        info = {'message': 'a result', 'attachments': [], 'delivery_ids': [delivery_id]}
         ls = SimpleNamespace(rctx=ctx, messages=[], preempt_inject_info=dict(info),
                              node=SimpleNamespace(id='entry'), runtime_cfg={}, history=[],
                              is_block_mode=False, system_prompt='')
         async def confirm(*args, **kwargs):
             row = store.load('main')[0]
-            assert row.meta['delivery_ids'] == ['delivery']
+            assert row.meta['delivery_ids'] == [delivery_id]
+            assert row.message_type == row.meta['message_type'] == kind
             assert kwargs['json']['message_id'] == row.id
             return response(ok=True)
         http.post.side_effect = confirm

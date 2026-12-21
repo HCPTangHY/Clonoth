@@ -110,7 +110,7 @@ class MemoryExtractHandler:
             log.debug("memory_extract gate: blocked by _system_task")
             return
         inbound_mtype = str(task_input.get("inbound_message_type") or "").strip()
-        if inbound_mtype in ("dispatch_result", "async_tool_result"):
+        if inbound_mtype in ("dispatch_result", "async_tool_result", "agent_message"):
             log.debug("memory_extract gate: blocked by inbound_message_type=%s", inbound_mtype)
             return
         # [2026-06-04] Why: fresh child tasks are short-lived and disposable (session

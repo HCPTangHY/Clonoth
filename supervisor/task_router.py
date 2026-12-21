@@ -712,6 +712,8 @@ class TaskRouterMixin:
         result = action.get("result") if isinstance(action.get("result"), dict) else {}
         action_type = str(action.get("action") or "finish").strip() or "finish"
         if action_type == "ask":
+            if task.input.get("_member_entry") and self._try_resume_entry_with_unconsumed_preempt_locked(task, result):
+                return
             return self._route_ask_to_caller_locked(task, result)
         if action_type == "reject":
             return self._route_reject_to_source_locked(task, result)
@@ -907,7 +909,7 @@ class TaskRouterMixin:
         route_sid = self._route_session_id_for_task_locked(entry)
         text = str((result or {}).get("text") or "").strip() if isinstance(result, dict) else ""
         atts = self._result_attachments(result) if isinstance(result, dict) else []
-        if text or atts:
+        if (text or atts) and not entry.input.get("_member_entry"):
             self.eventlog.append(
                 session_id=route_sid,
                 component="engine",
@@ -958,6 +960,10 @@ class TaskRouterMixin:
         runtime = getattr(self, "execution_runtime", None)
         if runtime is not None:
             runtime.candidate(entry, result, task)
+        if entry.input.get("_member_entry"):
+            # Internal consumers observe the entry's routed result, not a user
+            # outbound. Expose the final output instead of the first draft.
+            entry.result["result"] = result
         self._complete_output_chain_waiters_locked(final_task=task, entry_task=entry)
         resume_data = self._output_chain_resume_data(task, result, action_type="finish")
         source_task_id = str(task.output_chain_source_task_id or entry.caller_task_id or "").strip()
@@ -1348,6 +1354,11 @@ class TaskRouterMixin:
                 self._event_task_snapshot("task_resumed", caller)
                 return
 
+        # Plugin-owned member output goes to ExecutionRuntime.routed, not to
+        # the user or the creator of this child session.
+        if task.input.get("_member_entry"):
+            return
+
         # 没有 suspended caller
         # [2026-05-28] 新路径：通过 inbound dispatch_origin 回调。
         # 为什么：异步 dispatch 统一走 inbound 后，子任务完成时通过 _dispatch_origin
@@ -1461,7 +1472,7 @@ class TaskRouterMixin:
 
         runtime = getattr(self, "execution_runtime", None)
         origin_task_id = str(task.input.get("_execution_origin_task_id") or "")
-        if runtime is not None and origin_task_id:
+        if runtime is not None and (origin_task_id or self._session_store.is_member(route_session_id)):
             runtime.queue_result(
                 delivery_id=f"dispatch:{task.task_id}:{task.execution_id}", work_id=task.task_id,
                 origin_task_id=origin_task_id, session_id=route_session_id,
@@ -1595,7 +1606,7 @@ class TaskRouterMixin:
         )
 
         runtime = getattr(self, "execution_runtime", None)
-        if runtime is not None and origin_task_id:
+        if runtime is not None and (origin_task_id or self._session_store.is_member(target_session_id)):
             runtime.queue_result(
                 delivery_id=f"dispatch:{task.task_id}:{task.execution_id}", work_id=task.task_id,
                 origin_task_id=origin_task_id, session_id=target_session_id,
@@ -1852,12 +1863,14 @@ class TaskRouterMixin:
             runtime = getattr(self, "execution_runtime", None)
             if runtime is not None:
                 tracked = runtime._related(runtime._watched | runtime._closed)
-                if source_task_id and source_task_id in tracked:
+                if source_task_id and (source_task_id in tracked or self._session_store.is_member(session_id)):
                     return runtime.queue_result(
                         delivery_id="legacy:" + str(uuid.uuid4()), work_id="",
                         origin_task_id=source_task_id, session_id=session_id, text=text,
                         attachments=[{"path": p} if isinstance(p, str) else p for p in result_atts],
                         metadata={"identity_unverified": True})
+                if self._session_store.is_member(session_id):
+                    return {"ok": False, "error": "member callback requires source task identity"}
                 roots = [tid for tid in runtime._watched
                          if runtime._tasks.get(tid, {}).get("session_id") == session_id
                          and not runtime._tasks[tid].get("is_system_task")]

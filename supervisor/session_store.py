@@ -232,6 +232,26 @@ class SessionStore:
         self._registry[info.session_id] = _session_info_to_entry(info)
         self._flush()
 
+    def is_member(self, sid: str) -> bool:
+        return self._registry.get(sid, {}).get("member_session") is True
+
+    def register_member(self, info: SessionInfo, parent_sid: str, context_key: str) -> None:
+        """Persist the full session and child binding in a single registry write."""
+        sid = info.session_id
+        if sid in self._registry:
+            raise ValueError("member session identity conflict")
+        self._registry[sid] = {
+            **_session_info_to_entry(info), "parent_session_id": parent_sid,
+            "is_child": True, "member_session": True, "node_id": info.entry_node_id,
+            "context_mode": "accumulate", "context_key": context_key,
+            "last_active_at": info.created_at.isoformat(),
+        }
+        try:
+            self._flush(raise_errors=True)
+        except Exception:
+            self._registry.pop(sid, None)
+            raise
+
     @staticmethod
     def _worker_override(value: dict[str, Any]) -> dict[str, Any]:
         mode = value.get("mode") if isinstance(value, dict) else None

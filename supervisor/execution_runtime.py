@@ -127,7 +127,9 @@ class ExecutionRuntime:
         temp.mkdir(parents=True, exist_ok=True)
         selected = self._related(self._watched)
         # Keep all unsettled work, but bound completed unrelated bookkeeping.
-        removable = [did for did, row in self._receipts.items() if row.get("status") == "processed" and row.get("origin_task_id") not in selected]
+        removable = [did for did, row in self._receipts.items() if row.get("status") == "processed"
+                     and row.get("origin_task_id") not in selected
+                     and not (row.get("message_type") == "agent_message" and row.get("carrier_task_id") in selected)]
         for did in removable[:-200]:
             evicted = self._receipts.pop(did, None)
             if evicted:
@@ -221,6 +223,75 @@ class ExecutionRuntime:
                         "node_id": info.entry_node_id, "boot_id": self.boot_id}
             raise ValueError("invalid session ancestry")
 
+    def ensure_member_session(self, parent_sid: str, node_id: str, key: str, *, fork_from: str = "") -> dict:
+        """Get a durable, independently addressable child without scheduling work."""
+        from engine.conversation_store import ConversationStore
+        from engine.node import load_node
+        from ._helpers import SessionInfo, _now
+
+        if not all(isinstance(v, str) and v.strip() and len(v) <= 300 for v in (key, node_id)):
+            raise ValueError("node_id and member key required")
+        with self.transaction():
+            state = self.state
+            parent = self.session_info(parent_sid)
+            parent_sid = parent["session_id"]
+            if state.restart_recovery.preparing or parent_sid in state._cancelled_sessions:
+                raise ValueError("member creation is stopped")
+            context_key = "member:" + key
+            binding = (parent_sid, node_id, context_key)
+            existing = state.child_session_map.get(binding)
+            if existing:
+                if not state._session_store.is_member(existing):
+                    raise ValueError("member identity conflict")
+                return self.session_info(existing)
+            if node_id.startswith("system.") or load_node(self.workspace_root, node_id) is None:
+                raise ValueError("unknown member node")
+            if fork_from and self.session_info(fork_from)["session_id"] != parent_sid:
+                raise ValueError("member fork must originate in the parent session")
+            sid = str(uuid.uuid4())
+            now = _now()
+            info = SessionInfo(session_id=sid, channel="internal", conversation_key=f"agent:{node_id}:{sid}",
+                               created_at=now, updated_at=now, entry_node_id=node_id, workspace=parent["workspace"])
+            history = ConversationStore(self.workspace_root / "data" / "conversations") if fork_from else None
+            try:
+                if history is not None:
+                    history.fork(fork_from, sid)
+                state._session_store.register_member(info, parent_sid, context_key)
+            except Exception:
+                if history is not None:
+                    history.delete(sid)
+                raise
+            state.sessions[sid] = info
+            state.conversation_map[info.conversation_key] = sid
+            state.child_session_map[binding] = sid
+            state.parent_children.setdefault(parent_sid, set()).add(sid)
+            state.session_generations[sid] = 1
+            return self.session_info(sid)
+
+    def deliver_member(self, sid: str, text: str, delivery_id: str, *, generation: int) -> dict:
+        """Post one addressed input. A member has at most one active entry."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("member text is required")
+        if not isinstance(delivery_id, str) or not delivery_id.strip() or len(delivery_id) > 300:
+            raise ValueError("member delivery identity required")
+        if not delivery_id.startswith("agent:"):
+            delivery_id = "agent:" + delivery_id
+        with self.transaction():
+            info = self.session_info(sid)
+            if not self.state._session_store.is_member(sid):
+                raise ValueError("not a member session")
+            if type(generation) is not int or info["generation"] != generation:
+                raise ValueError("member generation changed")
+            if self.state.restart_recovery.preparing or sid in self.state._cancelled_sessions:
+                raise ValueError("member delivery is stopped")
+            result = self.queue_result(delivery_id=delivery_id, work_id="", origin_task_id="",
+                                       session_id=sid, target_generation=generation, text=text,
+                                       message_type="agent_message")
+            if not result.get("ok") or result.get("strategy") == "lost":
+                raise ValueError("member delivery was lost")
+            result.setdefault("deduped", False)
+            return result
+
     def task_info(self, task_id: str, worker_id: str, generation: int, execution_id: str = "") -> dict:
         with self.transaction():
             task = self.state.tasks.get(task_id)
@@ -228,9 +299,10 @@ class ExecutionRuntime:
                     or task.status != TaskStatus.running or task.cancel_requested
                     or (task.execution_id and task.execution_id != execution_id)):
                 raise ValueError("task is not active on this execution")
-            info = self.session_info(task.input.get("child_session_id") or task.session_id)
+            runtime_session_id = task.input.get("child_session_id") or task.session_id
+            info = self.session_info(runtime_session_id)
             return {**info, "task_id": task_id, "is_system_task": bool(task.input.get("_system_task")),
-                    "node_id": task.node_id, "execution_id": task.execution_id}
+                    "runtime_session_id": runtime_session_id, "node_id": task.node_id, "execution_id": task.execution_id}
 
     def remote_task_session(self, context: dict, allowed_nodes: frozenset[str] | None) -> tuple[str, int] | None:
         """Resolve a live claim. Only managed device plugins require an extra node allow-list."""
@@ -314,7 +386,8 @@ class ExecutionRuntime:
                 if not row.get("is_system_task") and (task is None or task.status in {TaskStatus.completed, TaskStatus.failed, TaskStatus.cancelled}):
                     self._tasks.pop(tid, None)
             for did, receipt in list(self._receipts.items()):
-                if receipt.get("origin_task_id") in removable:
+                if (receipt.get("origin_task_id") in removable or (receipt.get("message_type") == "agent_message"
+                        and receipt.get("carrier_task_id") in removable)):
                     if receipt.get("status") not in {"processed", "lost"}:
                         receipt.update(status="lost", error="execution owner removed")
                     receipt.pop("text", None)
@@ -350,7 +423,8 @@ class ExecutionRuntime:
                "node_id": task.node_id, "status": str(getattr(task.status, "value", task.status)),
                "execution_id": task.execution_id, "routing_pending": task.completion_state == "routing", "parents": sorted(set(p for p in parents if p and p != task.task_id)),
                "is_system_task": bool(inp.get("_system_task")),
-               "is_main_entry": task.kind == TaskKind.node and not task.caller_task_id and not origin and not inp.get("_async_dispatch"),
+               "is_main_entry": (task.kind == TaskKind.node and not task.caller_task_id and not origin
+                                 and not inp.get("_async_dispatch") and not inp.get("_member_entry")),
                "result": copy.deepcopy(task.result)}
         row["result"].pop("_runtime_state", None)
         row["result"].pop("dispatch_input", None)
@@ -572,7 +646,8 @@ class ExecutionRuntime:
             raise
 
     def candidate(self, entry, result, producer=None):
-        if entry.input.get("_system_task") or entry.caller_task_id or entry.input.get("_dispatch_origin") or entry.input.get("_async_dispatch"):
+        if (entry.input.get("_system_task") or entry.input.get("_member_entry") or entry.caller_task_id
+                or entry.input.get("_dispatch_origin") or entry.input.get("_async_dispatch")):
             return
         producer = producer or entry
         sid = self.state._route_session_id_for_task_locked(entry)
@@ -640,7 +715,10 @@ class ExecutionRuntime:
             owners = {r.get("owner_session_id") or r.get("session_id") for r in tasks}
             work = [copy.deepcopy(row) for _, row in sorted(self.state._async_tools.items())
                     if row.get("task_id") in selected or (not row.get("task_id") and row.get("session_id") in owners)]
-            receipts = [copy.deepcopy(row) for _, row in sorted(self._receipts.items()) if row.get("origin_task_id") in selected]
+            # A peer delivery is addressed to a session, not a child of its sender.
+            receipts = [copy.deepcopy(row) for _, row in sorted(self._receipts.items())
+                        if row.get("origin_task_id") in selected or (
+                            row.get("message_type") == "agent_message" and row.get("carrier_task_id") in selected)]
             unresolved = [row for row in tasks + work + receipts if row.get("status") in {"failed", "cancelled", "lost", "unknown"}
                           and not (row.get("cancel_reason") == "service_restart" and row.get("restart_result_consumed"))]
             unresolved += [{**row, "status": "unknown", "error": "execution identity unverified"}
@@ -899,6 +977,8 @@ class ExecutionRuntime:
     def submit_input(self, sid, text, request_id, origin_task_id="", *, defer_notification=False):
         with self.transaction():
             sid = self.session_info(sid)["session_id"]
+            if self.state._session_store.is_member(sid):
+                raise ValueError("use deliver_member for member sessions")
             key = self._request_key(sid, request_id)
             fingerprint = self._fingerprint("input", sid, text, origin=origin_task_id)
             old = self._existing_request(key, fingerprint)
@@ -1150,13 +1230,25 @@ class ExecutionRuntime:
             self._save()
             return {"ok": False, "error": "target reset"}
         origin = receipt["origin_task_id"]
-        carrier = self.state._find_dispatch_callback_carrier_locked(origin, sid)
+        # Member messages and callbacks from earlier work share one history. Even
+        # a callback from a completed root must join a newer pending/running turn.
+        member = self.state._session_store.is_member(sid)
+        if member:
+            carrier = self.state._find_entry_task_by_status_locked(
+                sid, {TaskStatus.pending, TaskStatus.running, TaskStatus.suspended})
+            if (sid in self.state._cancelled_sessions or (carrier and (carrier.cancel_requested
+                    or carrier.session_generation != receipt["target_generation"]))):
+                receipt.update(status="lost", error="member cancelled")
+                self._save()
+                return {"ok": False, "error": receipt["error"]}
+        else:
+            carrier = self.state._find_dispatch_callback_carrier_locked(origin, sid)
         did = receipt["delivery_id"]
         text = receipt["text"]
         attachments = receipt["attachments"]
         if carrier is not None:
-            self.state._append_preempt_to_task_locked(carrier, "<dispatch_result>\n" + text + "\n</dispatch_result>",
-                                                      attachments, source=receipt["message_type"])
+            rendered = text if receipt["message_type"] == "agent_message" else "<dispatch_result>\n" + text + "\n</dispatch_result>"
+            self.state._append_preempt_to_task_locked(carrier, rendered, attachments, source=receipt["message_type"])
             carrier.preempt_delivery_ids.append(did)
             receipt.update(status="queued", carrier_task_id=carrier.task_id)
             strategy = "preempt"
@@ -1166,9 +1258,15 @@ class ExecutionRuntime:
                        "text": text, "attachments": attachments, "message_id": did,
                        "message_type": receipt["message_type"], "delivery_ids": [did],
                        "_dispatch_owner_root_task_id": origin, **receipt["metadata"]}
+            if member:
+                payload.update(use_branch=False, _member_entry=True)
             evt = self.state.eventlog.append(session_id=sid, component="supervisor", type_="inbound_message", payload=payload)
             seq = int(evt["seq"])
             self.state._apply_inbound_message(seq=seq, session_id=sid, payload=payload)
+            if member:
+                # No outbound reply will claim this internal inbound for the adapter.
+                self.state._inbound_processed.add(seq)
+                self.state._advance_inbound_cursor()
             carrier = self.state._create_entry_task_for_inbound_locked(inbound_seq=seq, session_id=sid, payload=payload)
             if carrier is None:
                 receipt.update(status="lost", error="empty result could not create carrier")

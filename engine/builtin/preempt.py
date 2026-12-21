@@ -244,8 +244,10 @@ async def _inject_preempt_message(ctx: Any, ls: Any) -> None:
         if new_attachments else new_instruction
     )
     # Keep the live and stored turn boundaries identical for compaction.
+    # Keep member deliveries distinguishable from user input on reload.
+    kind = "agent_message" if any(d.startswith("agent:") for d in delivery_ids) else "user_input"
     message_meta: dict[str, Any] = {
-        "preempt": True, "message_type": "user_input",
+        "preempt": True, "message_type": kind,
         "source_task_id": getattr(ls.rctx, "task_id", ""),
     }
     if delivery_ids:
@@ -267,7 +269,7 @@ async def _inject_preempt_message(ctx: Any, ls: Any) -> None:
             from datetime import datetime, timezone
             from uuid import uuid4
 
-            from engine.conversation_store import Message, MessageType
+            from engine.conversation_store import Message
 
             target_session = getattr(ls.rctx, "child_session_id", "") or ls.rctx.session_id
             # Persist the exact content already injected, without re-reading attachments.
@@ -286,7 +288,7 @@ async def _inject_preempt_message(ctx: Any, ls: Any) -> None:
                         id=message_id,
                         role="user",
                         content=content,
-                        message_type=MessageType.USER_INPUT,
+                        message_type=kind,
                         created_at=datetime.now(timezone.utc).isoformat(),
                         meta=dict(message_meta),
                         source_node_id=getattr(ls.node, "id", ""),
