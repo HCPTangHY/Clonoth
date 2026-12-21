@@ -14,7 +14,8 @@ _NODE = Path(__file__).resolve().parents[1] / 'nodes' / 'agent_table.member.yaml
 PLUGIN_META = {
     "handler_class": "AgentTablePlugin",
     "wants_context": True,
-    "hook_points": [],
+    "hook_points": [("before_llm_call", "before_request"), ("after_llm_call", "account")],
+    "priority": -110,  # Observe the accepted provider response after fallback.
     "description": "平级成员的聊天、共享待办和成果协作",
     "author": "core",
     "tools": TOOLS,
@@ -43,6 +44,14 @@ class AgentTablePlugin:
         except Exception:
             self.service.close()
             raise
+
+    async def before_request(self, ctx):
+        from .budget import check_budget
+        return await check_budget(ctx)
+
+    async def account(self, ctx):
+        from .budget import check_budget
+        return await check_budget(ctx, report=True)
 
     def teardown(self):
         if self.service is not None:

@@ -91,6 +91,10 @@ class Store:
                     offsets.append(f.tell())
         return offsets, requests
 
+    def last_message_id(self, table: dict) -> int:
+        offsets, _ = self._index(self._dir(table) / 'messages.jsonl')
+        return len(offsets) - 1
+
     def messages(self, table: dict, after=0, limit=50) -> list[dict]:
         if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError('invalid chat page')
@@ -221,29 +225,55 @@ class Store:
         return {'items': items, 'revision': data['revision']}
 
     def result(self, table: dict, args: dict, request_id: str) -> dict:
-        # Store the revision and request identity in the same atomic replacement as
-        # the text. The HTML comment is invisible in rendered Markdown.
-        path = self._dir(table) / 'result.md'
+        document = args.get('document', 'result')
+        if document not in ('result', 'notes'):
+            raise ValueError('document must be result or notes')
+        path = self._dir(table) / ('notes.md' if document == 'notes' else 'result.md')
+        # A patch may no longer match after it is applied. Store its signature
+        # atomically with the text, and accept old headers for full-text writes.
         try:
             raw = path.read_bytes().decode('utf-8')
         except FileNotFoundError:
-            text, revision, last_request = '', 0, ''
+            text, revision, last_request, last_signature = '', 0, '', None
         else:
             header, sep, text = raw.partition('\n')
-            match = re.fullmatch(r'<!-- table-result (\d+) ([0-9a-f]{64}) -->', header)
+            match = re.fullmatch(r'<!-- table-result (\d+) ([0-9a-f]{64})(?: ([0-9a-f]{64}))? -->', header)
             if not match or not sep:
                 raise ValueError('invalid result header')
-            revision, last_request = int(match[1]), match[2]
-        if args.get('text') is not None:
-            value = _text(args['text'], 200000, empty=True)
-            identity = hashlib.sha256(request_id.encode()).hexdigest()
-            if identity == last_request:
-                if value != text or args.get('revision') != revision - 1:
-                    raise ValueError('request id reused with different arguments')
-            else:
-                if type(args.get('revision')) is not int or args['revision'] != revision:
-                    raise ValueError('missing or stale result revision')
-                revision += 1
-                text = value
-                _replace(path, f'<!-- table-result {revision} {identity} -->\n{text}')
+            revision, last_request, last_signature = int(match[1]), match[2], match[3]
+
+        edit = {k: _text(args[k], 200000, empty=True) for k in ('text', 'append', 'search', 'replace')
+                if args.get(k) is not None}
+        if not edit:
+            return {'text': text, 'revision': revision}
+        if edit.keys() not in ({'text'}, {'append'}, {'search', 'replace'}):
+            raise ValueError('specify text, append, or search and replace')
+        if type(args.get('revision')) is not int:
+            raise ValueError('missing or stale result revision')
+        identity = hashlib.sha256(request_id.encode()).hexdigest()
+        signature = _signature(document, edit) if 'text' not in edit else None
+        if identity == last_request:
+            if (args['revision'] != revision - 1 or signature != last_signature
+                    or ('text' in edit and edit['text'] != text)):
+                raise ValueError('request id reused with different arguments')
+            return {'text': text, 'revision': revision}
+        if args['revision'] != revision:
+            raise ValueError('missing or stale result revision')
+
+        if 'text' in edit:
+            text = edit['text']
+        elif 'append' in edit:
+            if not edit['append']:
+                raise ValueError('append must not be empty')
+            text += edit['append']
+        else:
+            search = edit['search']
+            start = text.find(search)
+            if not search or start < 0 or text.find(search, start + 1) >= 0:
+                raise ValueError('search must match exactly once')
+            text = text.replace(search, edit['replace'], 1)
+        _text(text, 200000, empty=True)
+        revision += 1
+        suffix = f' {signature}' if signature else ''
+        _replace(path, f'<!-- table-result {revision} {identity}{suffix} -->\n{text}')
         return {'text': text, 'revision': revision}

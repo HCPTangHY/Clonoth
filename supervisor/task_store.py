@@ -934,7 +934,14 @@ class TaskStoreMixin:
                 task.updated_at = now
                 task.lease_expires_at = now + timedelta(seconds=lease_val)
                 self._event_task_snapshot("task_started", task)
-                return task.model_dump(mode="json")
+                claim = task.model_dump(mode="json")
+                sid = task.input.get('child_session_id') or task.session_id
+                if self._session_store.member_ancestor(sid):
+                    # Execution hint only. Authenticated endpoints resolve membership again.
+                    context = claim['input'].get('task_context')
+                    claim['input']['task_context'] = {**(context if isinstance(context, dict) else {}),
+                                                      'member_session': True}
+                return claim
             return None
 
     def complete_task(self, *, task_id: str, worker_id: str, result: dict[str, Any], execution_id: str = "") -> Task | None:

@@ -232,6 +232,16 @@ class SessionStore:
         self._registry[info.session_id] = _session_info_to_entry(info)
         self._flush()
 
+    def member_ancestor(self, sid: str) -> str:
+        """Nearest durable member session, including descendants such as workers."""
+        seen = set()
+        while sid and sid not in seen:
+            if self.is_member(sid):
+                return sid
+            seen.add(sid)
+            sid = self._registry.get(sid, {}).get('parent_session_id', '')
+        return ''
+
     def is_member(self, sid: str) -> bool:
         return self._registry.get(sid, {}).get("member_session") is True
 

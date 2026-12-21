@@ -1,8 +1,10 @@
 """End-to-end Table scheduling with real Supervisor claims, history and receipts, no LLM."""
+import asyncio
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from fastapi import FastAPI
@@ -118,6 +120,83 @@ def test_all_keys_present_through_table_api(case, monkeypatch):
         assert send(a, 'claim', 'table_todo', action='claim', id=1)['items'][0]['note'] == 'keep'
         send(a, 'write', 'table_result', text='report', revision=0)
         assert send(a, 'read-back', 'table_result') == {'text': 'report', 'revision': 1}
+
+
+def test_budget_hooks(case, monkeypatch):
+    monkeypatch.setattr(admin_api, '_admin_token', 'budget-test')
+    monkeypatch.setattr(admin_api, '_web_auth', None)
+    app = FastAPI()
+    app.include_router(make_router(case.rt, case.service), prefix='/v1/plugins/agent_table')
+    op = case.service.operate
+    tid = op(case.owner, 'spawn_table', {'objective': 'x', 'count': 1, 'token_budget': 100}, 'x')['id']
+    case.service.tick()
+    task = case.state.assign_next_task(worker_id='engine')
+    assert task['input']['task_context']['member_session']
+    plugin = agent_table.AgentTablePlugin()
+    manage = {'table_id': tid, 'action': 'resume'}
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://offline',
+                                     headers={'Authorization': 'Bearer budget-test'}) as http:
+            run = SimpleNamespace(http=http, supervisor_url='http://offline', worker_id='engine',
+                                  task_id=task['task_id'], execution_id=task['execution_id'],
+                                  session_generation=task['session_generation'], task_context=task['input']['task_context'],
+                                  current_llm_request_id='request1')
+            usage = dict(prompt_tokens=90, cached_prompt_tokens=20, completion_tokens=10)
+            ctx = SimpleNamespace(rctx=run, node=SimpleNamespace(id='agent_table.member'),
+                                  messages=[], response=SimpleNamespace(usage=usage))
+            assert await plugin.before_request(ctx) is None and not ctx.messages
+            for _ in range(2):
+                assert await plugin.account(ctx) is None
+            assert await plugin.before_request(ctx) is None and '80/100' in ctx.messages[-1]['content']
+            run.current_llm_request_id = 'request2'
+            ctx.response.usage = {'prompt_tokens': 20}
+            assert await plugin.account(ctx) is None
+            assert case.service.tables[tid]['status'] == 'paused'
+            assert 'token_budget' in case.state.is_task_preempted(case.owner['task_id'])['message']
+            for params in (manage, {**manage, 'token_budget': 99}, {**manage, 'token_budget': True}):
+                with pytest.raises(ValueError):
+                    op(case.owner, 'manage_table', params, 'low')
+
+            async def resume(delay):
+                op(case.owner, 'manage_table', {**manage, 'token_budget': 250}, 'raise')
+                return True
+
+            run.check_cancelled = lambda: asyncio.sleep(0, result=False)
+            run.execution_slot = SimpleNamespace(park=resume)
+            assert await plugin.before_request(ctx) is None
+            assert case.service.tables[tid]['status'] == 'active'
+            run.execution_id = 'stale'
+            assert (await plugin.before_request(ctx)).action.action == 'cancelled'
+
+    asyncio.run(scenario())
+    status = op(case.owner, 'manage_table', {**manage, 'action': 'status'}, 'status')
+    assert status['budget']['limit'] == 250
+    assert status['usage'] == status['member_usage']['A'] == dict(
+        calls=2, charged=100, prompt_tokens=110, completion_tokens=10,
+        cached_prompt_tokens=20, uncached_prompt_tokens=90)
+
+
+def test_budget_tree_isolation_and_persistence(case):
+    c = case
+    parent = spawn(c, c.owner, 1)
+    a = claim(c)
+    child = spawn(c, a, 1, 'second')
+    other = spawn(c, c.owner, 1, 'third')
+    sid = child['members'][0]['session_id']
+    report = {'request_id': 'abc', 'usage': {'prompt_tokens': 7, 'cached_prompt_tokens': 3}}
+    assert c.service.budget(sid, report)['charged'] == 4
+    assert parent['usage']['charged'] == 4 and 'usage' not in other
+    assert parent['token_budget'] == 2_000_000
+    c.service.close()
+    c.service = TableService(c.rt, c.state.workspace_root, background=False)
+    assert c.service.budget(sid, report)['charged'] == 4
+    assert c.service.budget(sid, {'request_id': 'xyz', 'usage': {'completion_tokens': 3}})['charged'] == 7
+    with pytest.raises(ValueError):
+        c.service.operate(a, 'manage_table', {'table_id': child['id'], 'action': 'resume', 'token_budget': 0}, 'child')
+    c.service.operate(c.owner, 'manage_table', {'table_id': parent['id'], 'action': 'resume', 'token_budget': 0}, 'unlimited')
+    state = c.service.budget(sid, {'request_id': 't', 'usage': {'prompt_tokens': 3_000_000}})
+    assert not state['warning'] and not state['exhausted'] and state['charged'] == 3_000_007
 
 
 def test_chat_review_routing_and_resubmission(case):
@@ -312,3 +391,61 @@ def test_supervisor_restart_between_speakers(case):
     assert [m['text'] for m in c.service.store.messages(table)] == ['saved before restart']
     c.service.tick()
     assert not c.state.assign_next_task(worker_id='test')
+
+
+def test_member_read_pages_survive_retries_and_reload(case):
+    c = case
+    table = spawn(c, c.owner)
+    first = claim(c)
+
+    def read(actor, key, **args):
+        page = c.service.operate(actor, 'table_read', args, key)
+        return [row['id'] for row in page['messages']]
+
+    assert read(first, 'empty') == []
+    for i in range(3):
+        c.service.operate(first, 'table_post', {'text': str(i)}, f'post-{i}')
+    assert read(first, 'empty') == []
+    assert read(first, 'start', limit=2) == [1, 2]
+    assert read(first, 'next') == [3]
+    assert read(first, 'back', after=0, limit=1) == [1]
+    assert read(first, 'future', after=100) == []
+    c.service.close()
+    c.service = TableService(c.rt, c.state.workspace_root, background=False)
+    c.service.operate(first, 'table_post', {'text': 'later'}, 'later')
+    assert read(first, 'next') == [3]
+    assert read(first, 'start', limit=2) == [1, 2]
+    assert read(first, 'unread') == [4]
+    assert read(first, 'caught-up') == []
+    finish(c, first, 'not another post')
+    second = claim(c)
+    status = {'action': 'status', 'table_id': table['id']}
+    assert len(c.service.operate(c.owner, 'manage_table', status, 'status')['messages']) == 4
+    assert read(second, 'start') == [1, 2, 3, 4]
+    assert read(second, 'next') == []
+
+
+def test_finish_fallback_is_scoped_to_speaker_and_turn(case):
+    c = case
+    table = spawn(c, c.owner)
+    a = claim(c)
+    op = c.service.operate
+    op(a, 'table_post', {'text': 'plan'}, 'a-plan')
+    finish(c, a, 'repeat plan')
+    b = claim(c)
+    op(b, 'table_post', {'pin': 1}, 'pin')
+    c.service.store.post(table, 'A', {'text': 'from A'}, 'other')
+    finish(c, b, 'agreed')
+    c.service.tick()
+    left, right = claim(c), claim(c)
+    op(left, 'table_post', {'text': 'work update'}, 'work')
+    op(left, 'table_result', {'text': 'result', 'revision': 0}, 'report')
+    finish(c, left, 'private')
+    finish(c, right, 'also private')
+    finish(c, claim(c), 'review A')
+    reviewer = claim(c)
+    op(reviewer, 'table_post', {'text': 'review B'}, 'review')
+    finish(c, reviewer, 'repeat review')
+    assert [m['text'] for m in c.service.store.messages(table)] == [
+        'plan', 'from A', 'agreed', 'work update', 'review A', 'review B',
+    ]

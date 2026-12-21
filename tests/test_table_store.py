@@ -1,4 +1,6 @@
 """Supervisor-serialized file operations for a shared Table."""
+import hashlib
+
 import pytest
 
 from engine.builtin.agent_table.store import Store
@@ -83,6 +85,80 @@ def test_result_compare_and_swap(tmp_path, board):
         with pytest.raises(ValueError):
             reloaded.result(table, invalid, 'new')
     assert reloaded.result(table, {}, '')['text'] == update['text']
+
+
+def test_documents_independent_and_patch_retries(tmp_path, board):
+    store, table = board
+    notes = {'document': 'notes'}
+    assert store.result(table, notes, '') == {'text': '', 'revision': 0}
+    saved = store.result(table, {'text': 'final', 'revision': 0}, 'publish')
+    append = {**notes, 'append': '调查\r\nA.+\n', 'revision': 0}
+    first = store.result(table, append, 'a')
+    assert first == {'text': append['append'], 'revision': 1}
+    assert Store(tmp_path).result(table, append, 'a') == first
+    patch = {**notes, 'search': 'A.+', 'replace': '', 'revision': 1}
+    second = store.result(table, patch, 'b')
+    assert second == {'text': '调查\r\n\n', 'revision': 2}
+    reloaded = Store(tmp_path)
+    assert reloaded.result(table, patch, 'b') == second
+    assert reloaded.result(table, notes, '') == second
+    assert reloaded.result(table, {'document': 'result'}, '') == saved
+    assert reloaded.result(table, {}, '') == saved
+    for change in ({'replace': 'x'}, {'search': '调查'}, {'revision': 2}):
+        with pytest.raises(ValueError, match='reused'):
+            reloaded.result(table, {**patch, **change}, 'b')
+    with pytest.raises(ValueError, match='stale'):
+        reloaded.result(table, append, 'a')
+    assert reloaded.result(table, notes, '') == second
+
+
+def test_result_old_header_and_patch_cas(tmp_path, board):
+    store, table = board
+    path = tmp_path / 'data' / 'tables' / table['id'] / 'result.md'
+    identity = hashlib.sha256(b'old').hexdigest()
+    path.write_bytes(f'<!-- table-result 4 {identity} -->\nfirst'.encode())
+    assert store.result(table, {'text': 'first', 'revision': 3}, 'old')['revision'] == 4
+    with pytest.raises(ValueError, match='reused'):
+        store.result(table, {'append': 'first', 'revision': 3}, 'old')
+    append = {'append': '\nsecond', 'revision': 4}
+    assert store.result(table, append, 'new') == {'text': 'first\nsecond', 'revision': 5}
+    with pytest.raises(ValueError, match='reused'):
+        store.result(table, {'text': 'first\nsecond', 'revision': 4}, 'new')
+    patch = {'search': 'second', 'replace': 'third', 'revision': 4}
+    with pytest.raises(ValueError, match='stale'):
+        store.result(table, patch, 'other')
+    assert store.result(table, {**patch, 'revision': 5}, 'other') == {'text': 'first\nthird', 'revision': 6}
+    assert store.result(table, {'text': '', 'revision': 6}, 'clear') == {'text': '', 'revision': 7}
+
+
+def test_document_validation_preserves_data(board):
+    store, table = board
+    original = store.result(table, {'text': 'aaa', 'revision': 0}, 'seed')
+    for edit in (
+        {'append': 'x', 'text': 'x'}, {'append': 'x', 'search': 'aaa', 'replace': 'y'},
+        {'text': 'x', 'search': 'aaa', 'replace': ''}, {'append': ''}, {'append': False},
+        {'search': 'aa', 'replace': 'x'}, {'search': 'a', 'replace': ''}, {'search': 'aaa'},
+        {'replace': ''}, {'search': '', 'replace': 'x'}, {'search': 'a.*', 'replace': 'x'},
+        {'search': 'aaa', 'replace': 0}, {'append': 'x', 'revision': True},
+        {'document': '../result'}, {'document': 'other'}, {'document': []},
+    ):
+        with pytest.raises(ValueError):
+            store.result(table, {'revision': 1, **edit}, 'invalid')
+    for edit in ({'append': 'x'}, {'search': 'a', 'replace': 'b'}):
+        with pytest.raises(ValueError, match='revision'):
+            store.result(table, edit, 'missing')
+    assert store.result(table, {}, '') == original
+
+
+def test_patch_document_size_limit(board):
+    store, table = board
+    store.result(table, {'text': 'x' * 199999, 'revision': 0}, 'seed')
+    full = store.result(table, {'append': '末', 'revision': 1}, 'add')
+    assert len(full['text']) == 200000
+    for edit in ({'append': 'x'}, {'search': '末', 'replace': '末尾'}):
+        with pytest.raises(ValueError, match='200000'):
+            store.result(table, {**edit, 'revision': 2}, 'oversize')
+    assert store.result(table, {}, '') == full
 
 
 def test_invalid_paths_and_partial_chat(tmp_path, board):

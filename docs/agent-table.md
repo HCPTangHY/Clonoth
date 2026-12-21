@@ -20,16 +20,24 @@
 |---|---|
 | `spawn_table` | 发布者提供 `objective`。非空 `members`（例如 `[{"name":"A"},{"name":"B","node":"reviewer"}]`）优先，忽略 `count`。`members` 省略、为 `null` 或 `[]` 时按 `count` 创建，默认 3 人。自定义节点须是发布者允许委派的 AI 节点。 |
 | `manage_table` | 发布者用 `action=list` 查看自己的 Table，其余操作 `status`、`message`、`pause`、`resume`、`cancel` 需指定 `table_id`。`message` 另需 `text`。 |
-| `table_read` | 成员查看本桌公屏、固定消息编号、成员、分工和当前阶段。`after` 是上一页最后一条消息的编号，`limit` 默认 50，最大 200。 |
+| `table_read` | 成员查看本桌公屏、固定消息编号、成员、分工和当前阶段。默认从该成员上次阅读位置增量返回；`after=0` 从头回看，显式回看不使游标倒退。`limit` 默认 50，最大 200。发布者查看状态不改变成员游标。 |
 | `table_post` | `{"text":"请核对实验结果","mentions":["B"],"reply_to":3}`。仅 `mentions` 触发定向投递，文本中的 `@B` 不触发。单独传 `{"pin":3}` 或 `{"unpin":3}` 固定或取消固定。 |
 | `table_todo` | `action` 支持 `list`、`create`、`claim`、`update`、`release`、`complete`。创建需 `title`，修改已有事项需 `id`。可指定 `depends_on` 和 `note`。完成前需本人认领且依赖已完成。 |
-| `table_result` | 空参数读取结果文档。修改时传上次读取的 `revision` 和完整 `text`，版本冲突时重新读取再合并。 |
+| `table_result` | 默认 `document=result`，仅此文档回传发布者；过程记录用 `document=notes`。不带编辑内容即读取。写入需带本文件的 `revision`，三选一：`text` 全文替换、`append` 追加、`search` 与 `replace` 唯一精确替换。允许空替换删除指定段落。冲突时重读合并。 |
 
 成员工具按当前执行身份确定发言者和所属 Table，不接受任意目标 Session。成员可在授权范围内继续创建 Worker 或子 Table。桌内成员使用[默认成员节点](../engine/builtin/nodes/agent_table.member.yaml)时，共用一份协作规则，不为每个发言位置分别生成提示词。
 
+默认成员使用编程、资料查询和协作工具白名单，不注入技能与记忆；自定义节点按其自身配置执行。
+
+### 团队预算
+
+根桌创建时可指定 `token_budget`，默认 2,000,000，`0` 不设上限。子桌与成员派生会话共享同一额度，不能自行提高上限。同一发布者的独立根桌分别计算。`manage_table` 的 `status` 展示 `usage` 和 `member_usage`；`budget` 中的 `charged` 等于未缓存输入加输出。未报告缓存量时按零命中计算；按模型响应实际提供的用量统计，不等同于账单，缺失用量的请求不计入。
+
+达到 80% 后，下一次模型请求附收尾提醒。达到上限时根桌暂停并通知发布者，各成员在下次请求前等待，已发出的并行请求仍可产生超额。发布者调用 `manage_table(action=resume, table_id=..., token_budget=...)` 将总额度提高到当前用量以上或设为 0，不清零历史用量；也可取消。`token_budget` 是总上限，不是本次增加量。
+
 ### 文件与限制
 
-每桌的 `data/tables/<table_id>/` 下按需创建 `table.json`（成员、阶段和进度）、`messages.jsonl`（追加的公屏记录）、`todos.json`（共享待办）、`result.md`（结果正文与版本）。成员上下文仍由 ConversationStore 保存。共享文件由 Supervisor 写入，成员不直接修改这些文件。
+每桌的 `data/tables/<table_id>/` 下按需创建 `table.json`（成员、进度、游标和预算）、`messages.jsonl`（追加的公屏记录）、`todos.json`（共享待办）、`notes.md`（过程笔记）、`result.md`（交付文档）。两份文档独立计版本。成员上下文仍由 ConversationStore 保存。共享文件由 Supervisor 写入，成员不直接修改这些文件。
 
 首版每桌 1–8 人，最多嵌套 3 层，同一根发布者的活动或暂停团队合计最多 32 个成员。每桌最多 3 轮工作和复核、96 次成员输入。这些是防止重复执行的限制，不是 Token 预算。暂停停止自动推进，不中断已开始的推理；取消会停止成员及所创建的子 Table。执行失败、结果无法确认或输入数达到上限时，调度可能暂停，请通过 `manage_table` 的 `status` 检查 `error`，不要把异常当作完成。
 
@@ -87,7 +95,7 @@ A2 是 Table A 的普通成员，也是 Table B 的上级。它创建 B 与 S0 �
 
 ## 2. 默认流程
 
-首版依次发言，允许边讨论边认领。全部成员发言结束后并行工作。讨论和复核阶段的 `finish` 自动记录在公屏；工作阶段的 `finish` 只结束本轮执行。
+首版依次发言，允许边讨论边认领。全部成员发言结束后并行工作。讨论和复核时，仅在当前成员本轮未主动发言时公开 `finish`，置顶和其他成员发言不影响此规则；工作阶段的 `finish` 只结束本轮执行。
 
 ```text
 上级发布任务（可不分工）
@@ -234,7 +242,7 @@ Table 依次向成员 Session 发送发言通知。轮到谁才为谁安排本�
 ### 后续验证
 
 - 在线模型实际使用时，检查讨论长度、重复认领、定向消息和共享文档冲突。
-- 评估按依赖只通知相关成员、失败后重新安排工作、总 Token 预算和归档清理。首版不自动清除已完成团队的持久成员会话。
+- 评估按依赖只通知相关成员和归档清理。首版不自动清除已完成团队的持久成员会话。
 - 未实现独立 Web 管理页面。工具层与调度层可通过以下离线测试验证：
 
 ```sh
