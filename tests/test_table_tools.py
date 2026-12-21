@@ -107,6 +107,26 @@ def test_member_tools_and_post(table):
     assert request_id == calls[1].args[-1] != calls[2].args[-1]
 
 
+def test_all_keys_present_with_nullable_optional_fields(table):
+    node = load_node(table.root, 'agent_table.member')
+    _, specs = build_node_tool_specs(node=node, registry=table.tools)
+    schemas = {s['function']['name']: s['function']['parameters'] for s in specs}
+    member = schemas['spawn_table']['properties']['members']['items']['properties']
+    assert member['name']['type'] == 'string'
+    assert member['node']['type'] == ['string', 'null']
+    for tool in agent_table.PLUGIN_META['tools']:
+        schema = schemas[tool['name']]
+        for field, prop in schema['properties'].items():
+            if field in schema['required']:
+                assert prop['type'] == 'string'
+            else:
+                assert 'null' in prop['type']
+                assert 'enum' not in prop or None in prop['enum']
+    for tool, args in [('spawn_table', {'objective': None}), ('table_todo', {'action': None})]:
+        response = table.client.post(BASE + tool, params=table.auth, headers=HEADER, json=args)
+        assert response.status_code == 422
+
+
 def test_requires_real_execution_and_task_permissions(table):
     path = BASE + "table_read"
     assert table.client.post(path, params=table.auth, json={}).status_code == 401

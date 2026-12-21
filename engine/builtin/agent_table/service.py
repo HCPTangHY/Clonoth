@@ -174,13 +174,13 @@ class TableService:
         if mode not in ('fresh', 'fork'):
             raise ValueError('invalid initial context mode')
         specs = args.get('members')
-        if specs is None:
+        if specs is None or specs == []:
             count = args.get('count', 3)
             if type(count) is not int or not 1 <= count <= MAX_MEMBERS:
                 raise ValueError('count must be 1..8')
             specs = [{'name': chr(65 + i)} for i in range(count)]
-        elif 'count' in args or not isinstance(specs, list) or not 1 <= len(specs) <= MAX_MEMBERS:
-            raise ValueError('specify 1..8 members or count, not both')
+        elif not isinstance(specs, list) or len(specs) > MAX_MEMBERS:
+            raise ValueError('members must be a list of at most 8 members')
         sid = actor['session_id']
         tid = 'table_' + hashlib.sha256(f'{sid}:{request}'.encode()).hexdigest()[:24]
         if tid in self.tables:

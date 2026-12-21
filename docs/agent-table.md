@@ -14,11 +14,11 @@
 {"name":"压缩流程复核","objective":"核对上下文压缩的输入边界，提交可复查的依据。只读调查，不修改文件。","count":2}
 ```
 
-发布者可以继续工作或结束当前 Task。Table 异步提交结果。创建请求返回的 `id` 用于后续 `manage_table` 操作。
+发布者可以继续工作或结束当前 Task。Table 异步提交结果。创建请求返回的 `id` 用于后续 `manage_table` 操作。六个工具的可选参数均可省略或填 `null`。空字符串、空数组和 `0` 不等同于 `null`，例如 `table_result` 传入空字符串和当前版本号会清空正文。
 
 | 工具 | 调用者及用法 |
 |---|---|
-| `spawn_table` | 发布者提供 `objective`。可选 `count`（默认 3）或 `members`（例如 `[{"name":"A"},{"name":"B","node":"reviewer"}]`），二者不能同时指定。自定义节点须是发布者允许委派的 AI 节点。 |
+| `spawn_table` | 发布者提供 `objective`。非空 `members`（例如 `[{"name":"A"},{"name":"B","node":"reviewer"}]`）优先，忽略 `count`。`members` 省略、为 `null` 或 `[]` 时按 `count` 创建，默认 3 人。自定义节点须是发布者允许委派的 AI 节点。 |
 | `manage_table` | 发布者用 `action=list` 查看自己的 Table，其余操作 `status`、`message`、`pause`、`resume`、`cancel` 需指定 `table_id`。`message` 另需 `text`。 |
 | `table_read` | 成员查看本桌公屏、固定消息编号、成员、分工和当前阶段。`after` 是上一页最后一条消息的编号，`limit` 默认 50，最大 200。 |
 | `table_post` | `{"text":"请核对实验结果","mentions":["B"],"reply_to":3}`。仅 `mentions` 触发定向投递，文本中的 `@B` 不触发。单独传 `{"pin":3}` 或 `{"unpin":3}` 固定或取消固定。 |

@@ -5,10 +5,15 @@ from unittest.mock import patch
 
 import pytest
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
 from engine.builtin import agent_table
+from engine.builtin.agent_table.routes import make_router
 from engine.builtin.agent_table.service import TableService
 from engine.conversation_store import ConversationStore, Message
 from engine.hooks.loader import register_declared_nodes, register_meta_handler
+from supervisor import admin_api
 from supervisor.eventlog import EventLog
 from supervisor.state import SupervisorState
 
@@ -17,7 +22,7 @@ from supervisor.state import SupervisorState
 def case(tmp_path):
     nodes = tmp_path / 'config/nodes'
     nodes.mkdir(parents=True)
-    (nodes / 'main.yaml').write_text('id: main\ntype: ai\noutput_mode: hybrid\n')
+    (nodes / 'main.yaml').write_text('id: main\ntype: ai\noutput_mode: hybrid\ntool_access: all\n')
     with patch('supervisor.state.auto_discover_and_register', return_value={}), \
             patch('engine.hooks.loader.load_external_plugins', return_value=0):
         state = SupervisorState(workspace_root=tmp_path, policy=SimpleNamespace(),
@@ -60,6 +65,59 @@ def spawn(c, owner, count=2, key='spawn'):
     data = c.service.operate(owner, 'spawn_table', {'count': count, 'objective': 'inspect'}, key)
     c.service.tick()
     return c.service.tables[data['id']]
+
+
+@pytest.mark.parametrize(('args', 'expected'), [
+    ({}, ['A', 'B', 'C']),
+    ({'members': []}, ['A', 'B', 'C']),
+    ({'members': [], 'count': 2}, ['A', 'B']),
+    ({'members': [{'name': 'X', 'node': None}], 'count': 3}, ['X']),
+])
+def test_spawn_member_precedence(case, args, expected):
+    data = case.service.operate(case.owner, 'spawn_table', {'objective': 'inspect', **args}, 'spawn')
+    table = case.service.tables[data['id']]
+    assert [m['name'] for m in table['members']] == expected
+
+
+@pytest.mark.parametrize('args', [
+    {'members': False}, {'members': {}}, {'members': ''},
+    {'members': [], 'count': 0}, {'members': [], 'count': True}, {'count': 9},
+    {'members': [{'name': str(i)} for i in range(9)], 'count': 1},
+])
+def test_spawn_rejects_invalid_member_options(case, args):
+    with pytest.raises(ValueError):
+        case.service.operate(case.owner, 'spawn_table', {'objective': 'inspect', **args}, 'spawn')
+    assert not case.service.tables
+
+
+def test_all_keys_present_through_table_api(case, monkeypatch):
+    monkeypatch.setattr(admin_api, '_admin_token', 'local-table-test')
+    monkeypatch.setattr(admin_api, '_web_auth', None)
+    app = FastAPI()
+    app.include_router(make_router(case.rt, case.service))
+    fields = {t['name']: t['input_schema']['properties'] for t in agent_table.PLUGIN_META['tools']}
+    with TestClient(app, headers={'Authorization': 'Bearer local-table-test'}) as client:
+        def send(actor, call_id, tool, **args):
+            auth = {k: actor[k] for k in ('task_id', 'generation', 'execution_id')}
+            auth.update(worker_id='test', tool_call_id=call_id)
+            body = {key: args.get(key) for key in fields[tool]}
+            response = client.post('/tools/' + tool, params=auth, json=body)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        send(case.owner, 'spawn', 'spawn_table', objective='inspect', count=3, members=[])
+        assert len(send(case.owner, 'list', 'manage_table', action='list')['tables']) == 1
+        case.service.tick()
+        a = claim(case)
+        assert send(a, 'read', 'table_read')['members'] == ['A', 'B', 'C']
+        row = send(a, 'post', 'table_post', text='hello', mentions=['B'])
+        assert row['reply_to'] is None
+        assert send(a, 'pin', 'table_post', pin=row['id'])['pins'] == [row['id']]
+        assert send(a, 'unpin', 'table_post', unpin=row['id'])['pins'] == []
+        send(a, 'create', 'table_todo', action='create', title='review', note='keep')
+        assert send(a, 'claim', 'table_todo', action='claim', id=1)['items'][0]['note'] == 'keep'
+        send(a, 'write', 'table_result', text='report', revision=0)
+        assert send(a, 'read-back', 'table_result') == {'text': 'report', 'revision': 1}
 
 
 def test_chat_review_routing_and_resubmission(case):
