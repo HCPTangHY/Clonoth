@@ -22,7 +22,7 @@ async def _call(name, args, ctx):
             raise ValueError(f"{response.status_code}: {detail or 'Table request failed'}")
         if name == 'table_result' and (args.get('append') is not None or args.get('search') is not None):
             # A successful patch does not need to repeat the entire document.
-            data = {'revision': data['revision']}
+            data = {'revision': data['revision'], 'unread': data['unread']}
         return {"ok": True, "data": {"result": json.dumps(data, ensure_ascii=False)}}
     except (httpx.HTTPError, ValueError) as exc:
         text = f"Table 操作未确认成功：{exc}。写入前请先核对当前状态。"
@@ -55,16 +55,15 @@ _ID = {"type": "integer", "minimum": 1}
 _MEMBER = _object({"name": _TEXT, "node": _TEXT}, "name")
 
 TOOLS = [
-    _tool("spawn_table", "向一组平级成员委派目标。非空 members 优先，否则使用 count（默认 3）。默认 fresh；fork 复制初始上下文。根桌 token_budget 默认 200 万，0 不限，子桌共用。成果异步返回。", {
-        "token_budget": {"type": "integer", "minimum": 0},
+    _tool("spawn_table", "向一组平级成员委派目标。非空 members 优先，否则使用 count（默认 3）。默认 fresh；fork 复制初始上下文。成果异步返回。", {
         "objective": _TEXT, "name": _TEXT, "count": {**_ID, "maximum": 8},
         "members": {"type": "array", "items": _MEMBER, "maxItems": 8},
         "context_mode": {"type": "string", "enum": ["fresh", "fork"]},
     }, "objective"),
-    _tool("table_read", "查看分工和公屏，默认只读新增消息。after=0 从头读取，limit 默认 50，最多 200。", {
+    _tool("table_read", "查看分工和公屏，默认只读新增消息。unread 为本页之后剩余的普通未读数。after=0 从头读取，limit 默认 50，最多 200。", {
         "after": {"type": "integer", "minimum": 0}, "limit": {**_ID, "maximum": 200},
     }),
-    _tool("table_post", "本桌公开发言或回复。用 mentions 指定需处理消息的成员名。pin 和 unpin 必须单独调用，发言时两者都填 null。", {
+    _tool("table_post", "公开发言或回复。仅 mentions 指定的成员立即收到消息，其他人按需查看未读消息。pin 和 unpin 必须单独调用，发言时两者都填 null。", {
         "text": _TEXT, "mentions": {"type": "array", "items": _TEXT},
         "reply_to": _ID, "pin": _ID, "unpin": _ID,
     }),
@@ -77,8 +76,8 @@ TOOLS = [
         "append": _TEXT, "search": _TEXT, "replace": _TEXT,
         "text": _TEXT, "revision": {"type": "integer", "minimum": 0},
     }),
-    _tool("manage_table", "管理自己的 Table。除 list 外指定 table_id；message 用 text 补充说明。status 查看用量；resume 可用 token_budget 设置更高的根桌总额度，0 不限。", {
-        "token_budget": {"type": "integer", "minimum": 0},
+    _tool("manage_table", "管理自己的 Table。除 list 外指定 table_id；status 查看用量。message 用 text 发公屏消息，仅 mentions 指定的成员立即收到，省略不唤醒任何人。", {
+        "mentions": {"type": "array", "items": _TEXT},
         "action": {"type": "string", "enum": ["list", "status", "message", "pause", "resume", "cancel"]},
         "table_id": _TEXT, "text": _TEXT,
     }, "action"),

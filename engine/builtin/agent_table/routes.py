@@ -36,16 +36,17 @@ def _permitted(node, tool, args):
 def make_router(runtime, service):
     router = APIRouter(dependencies=[Depends(require_admin_token)])
 
-    @router.post('/budget')
-    def budget(args: dict, task_id: str, worker_id: str, generation: int, execution_id: str):
-        # Neither a member identity nor a budget override comes from model arguments.
+    @router.post('/usage')
+    def usage(args: dict, task_id: str, worker_id: str, generation: int, execution_id: str):
+        # Derive member and task identity from the live claim.
         with runtime.transaction():
             try:
                 actor = runtime.task_info(task_id, worker_id, generation, execution_id)
                 sid = runtime.state._session_store.member_ancestor(actor['runtime_session_id'])
                 if not sid:
                     raise HTTPException(403, 'not a member execution')
-                return service.budget(sid, args)
+                service.record_usage(sid, task_id, args)
+                return {'ok': True}
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from None
 

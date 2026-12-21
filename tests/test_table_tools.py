@@ -127,6 +127,22 @@ def test_all_keys_present_with_nullable_optional_fields(table):
         assert response.status_code == 422
 
 
+def test_result_patch_preserves_unread_count(table):
+    table.service.operate.return_value = {'revision': 2, 'text': 'long document', 'unread': 3}
+
+    async def send():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=table.app),
+                                     base_url='http://offline', headers=HEADER) as http:
+            ctx = SimpleNamespace(http=http, supervisor_url='http://offline', **table.auth)
+            ctx.session_generation = ctx.generation
+            edit = next(t['func'] for t in agent_table.PLUGIN_META['tools'] if t['name'] == 'table_result')
+            response = await edit({'append': 'new text', 'revision': 1}, ctx)
+            assert response['ok']
+            assert json.loads(response['data']['result']) == {'revision': 2, 'unread': 3}
+
+    asyncio.run(send())
+
+
 def test_requires_real_execution_and_task_permissions(table):
     path = BASE + "table_read"
     assert table.client.post(path, params=table.auth, json={}).status_code == 401

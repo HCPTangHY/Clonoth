@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+from bisect import bisect_right
 from datetime import datetime, timezone
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
@@ -55,7 +56,7 @@ class Store:
     def __init__(self, root: Path):
         self.root = Path(root) / 'data' / 'tables'
         # Rebuildable offsets, not a second copy of the chat history.
-        self._indexes: dict[Path, tuple[list[int], dict[str, int]]] = {}
+        self._indexes: dict[Path, tuple[list[int], dict[str, int], dict[str, list[int]]]] = {}
 
     def _dir(self, table: dict) -> Path:
         tid = table.get('id')
@@ -75,8 +76,8 @@ class Store:
     def save(self, table: dict) -> None:
         _replace(self._dir(table) / 'table.json', json.dumps(table, ensure_ascii=False))
 
-    def _index(self, path: Path) -> tuple[list[int], dict[str, int]]:
-        offsets, requests = self._indexes.setdefault(path, ([0], {}))
+    def _index(self, path: Path) -> tuple[list[int], dict[str, int], dict[str, list[int]]]:
+        offsets, requests, excluded = self._indexes.setdefault(path, ([0], {}, {}))
         size = path.stat().st_size if path.exists() else 0
         if size < offsets[-1]:
             raise ValueError('chat history truncated')
@@ -89,17 +90,26 @@ class Store:
                         raise ValueError('inconsistent chat history')
                     requests[row['request_id']] = row['id']
                     offsets.append(f.tell())
-        return offsets, requests
+                    # Own posts and explicit mentions are not passive unread messages.
+                    for name in {row['sender'], *row.get('mentions', [])}:
+                        excluded.setdefault(name, []).append(row['id'])
+        return offsets, requests, excluded
+
+    def unread(self, table: dict, member: dict) -> int:
+        offsets, _, excluded = self._index(self._dir(table) / 'messages.jsonl')
+        cursor = member.get('read_after', 0)
+        skip = excluded.get(member['name'], [])
+        return len(offsets) - 1 - cursor - (len(skip) - bisect_right(skip, cursor))
 
     def last_message_id(self, table: dict) -> int:
-        offsets, _ = self._index(self._dir(table) / 'messages.jsonl')
+        offsets, _, _ = self._index(self._dir(table) / 'messages.jsonl')
         return len(offsets) - 1
 
     def messages(self, table: dict, after=0, limit=50) -> list[dict]:
         if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError('invalid chat page')
         path = self._dir(table) / 'messages.jsonl'
-        offsets, _ = self._index(path)
+        offsets, _, _ = self._index(path)
         if after >= len(offsets) - 1:
             return []
         with path.open('rb') as f:
@@ -108,7 +118,7 @@ class Store:
 
     def post(self, table: dict, sender: str, args: dict, request_id: str) -> dict:
         path = self._dir(table) / 'messages.jsonl'
-        offsets, requests = self._index(path)
+        offsets, requests, _ = self._index(path)
         pin = args.get('pin')
         unpin = args.get('unpin')
         if pin is not None or unpin is not None:
@@ -154,8 +164,7 @@ class Store:
             f.write((json.dumps(row, ensure_ascii=False) + '\n').encode('utf-8'))
             f.flush()
             os.fsync(f.fileno())
-            offsets.append(f.tell())
-            requests[request_id] = row['id']
+        # The next index lookup consumes this row exactly as it would on restart.
         if row['id'] == 1:
             sync_parent_directory(path)
         return row

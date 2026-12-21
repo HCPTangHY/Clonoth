@@ -119,25 +119,28 @@ def test_all_keys_present_through_table_api(case, monkeypatch):
         send(a, 'create', 'table_todo', action='create', title='review', note='keep')
         assert send(a, 'claim', 'table_todo', action='claim', id=1)['items'][0]['note'] == 'keep'
         send(a, 'write', 'table_result', text='report', revision=0)
-        assert send(a, 'read-back', 'table_result') == {'text': 'report', 'revision': 1}
+        assert send(a, 'read-back', 'table_result') == {'text': 'report', 'revision': 1, 'unread': 0}
+        assert 'token_budget' not in fields['spawn_table'] and 'token_budget' not in fields['manage_table']
+        assert 'mentions' in fields['manage_table']
 
 
-def test_budget_hooks(case, monkeypatch):
-    monkeypatch.setattr(admin_api, '_admin_token', 'budget-test')
+def test_usage_after_response_only(case, monkeypatch):
+    assert agent_table.PLUGIN_META['hook_points'] == [('after_llm_call', 'account')]
+    monkeypatch.setattr(admin_api, '_admin_token', 'usage-test')
     monkeypatch.setattr(admin_api, '_web_auth', None)
     app = FastAPI()
     app.include_router(make_router(case.rt, case.service), prefix='/v1/plugins/agent_table')
     op = case.service.operate
-    tid = op(case.owner, 'spawn_table', {'objective': 'x', 'count': 1, 'token_budget': 100}, 'x')['id']
+    tid = op(case.owner, 'spawn_table', {'objective': 'x', 'count': 1}, 'x')['id']
     case.service.tick()
     task = case.state.assign_next_task(worker_id='engine')
     assert task['input']['task_context']['member_session']
     plugin = agent_table.AgentTablePlugin()
-    manage = {'table_id': tid, 'action': 'resume'}
+    manage = {'table_id': tid, 'action': 'status'}
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://offline',
-                                     headers={'Authorization': 'Bearer budget-test'}) as http:
+                                     headers={'Authorization': 'Bearer usage-test'}) as http:
             run = SimpleNamespace(http=http, supervisor_url='http://offline', worker_id='engine',
                                   task_id=task['task_id'], execution_id=task['execution_id'],
                                   session_generation=task['session_generation'], task_context=task['input']['task_context'],
@@ -145,39 +148,29 @@ def test_budget_hooks(case, monkeypatch):
             usage = dict(prompt_tokens=90, cached_prompt_tokens=20, completion_tokens=10)
             ctx = SimpleNamespace(rctx=run, node=SimpleNamespace(id='agent_table.member'),
                                   messages=[], response=SimpleNamespace(usage=usage))
-            assert await plugin.before_request(ctx) is None and not ctx.messages
             for _ in range(2):
                 assert await plugin.account(ctx) is None
-            assert await plugin.before_request(ctx) is None and '80/100' in ctx.messages[-1]['content']
             run.current_llm_request_id = 'request2'
-            ctx.response.usage = {'prompt_tokens': 20}
+            ctx.response.usage = {'prompt_tokens': 3_000_000}
             assert await plugin.account(ctx) is None
-            assert case.service.tables[tid]['status'] == 'paused'
-            assert 'token_budget' in case.state.is_task_preempted(case.owner['task_id'])['message']
-            for params in (manage, {**manage, 'token_budget': 99}, {**manage, 'token_budget': True}):
-                with pytest.raises(ValueError):
-                    op(case.owner, 'manage_table', params, 'low')
-
-            async def resume(delay):
-                op(case.owner, 'manage_table', {**manage, 'token_budget': 250}, 'raise')
-                return True
-
-            run.check_cancelled = lambda: asyncio.sleep(0, result=False)
-            run.execution_slot = SimpleNamespace(park=resume)
-            assert await plugin.before_request(ctx) is None
-            assert case.service.tables[tid]['status'] == 'active'
+            assert not ctx.messages and case.service.tables[tid]['status'] == 'active'
+            assert not case.state.is_task_preempted(case.owner['task_id'])['preempted']
+            # A rejected report cannot stop inference or update the totals.
             run.execution_id = 'stale'
-            assert (await plugin.before_request(ctx)).action.action == 'cancelled'
+            run.current_llm_request_id = 'request3'
+            assert await plugin.account(ctx) is None
 
     asyncio.run(scenario())
-    status = op(case.owner, 'manage_table', {**manage, 'action': 'status'}, 'status')
-    assert status['budget']['limit'] == 250
+    status = op(case.owner, 'manage_table', manage, 'status')
+    assert 'budget' not in status
     assert status['usage'] == status['member_usage']['A'] == dict(
-        calls=2, charged=100, prompt_tokens=110, completion_tokens=10,
-        cached_prompt_tokens=20, uncached_prompt_tokens=90)
+        calls=2, charged=3_000_080, prompt_tokens=3_000_090, completion_tokens=10,
+        cached_prompt_tokens=20, uncached_prompt_tokens=3_000_070)
+    assert status['first_request_usage']['calls'] == 1
+    assert status['first_request_usage']['charged'] == 80
 
 
-def test_budget_tree_isolation_and_persistence(case):
+def test_usage_tree_isolation_and_persistence(case):
     c = case
     parent = spawn(c, c.owner, 1)
     a = claim(c)
@@ -185,18 +178,100 @@ def test_budget_tree_isolation_and_persistence(case):
     other = spawn(c, c.owner, 1, 'third')
     sid = child['members'][0]['session_id']
     report = {'request_id': 'abc', 'usage': {'prompt_tokens': 7, 'cached_prompt_tokens': 3}}
-    assert c.service.budget(sid, report)['charged'] == 4
+    c.service.record_usage(sid, 'task1', report)
     assert parent['usage']['charged'] == 4 and 'usage' not in other
-    assert parent['token_budget'] == 2_000_000
+    assert 'token_budget' not in parent
+    # Simulate an installation with the previous file layout and a paused tree.
+    for t in (parent, child):
+        t['budget_root'] = t.pop('usage_root')
+        if t is parent:
+            t.update(token_budget=3, status='paused', error='token budget exhausted')
+        c.service.store.save(t)
     c.service.close()
     c.service = TableService(c.rt, c.state.workspace_root, background=False)
-    assert c.service.budget(sid, report)['charged'] == 4
-    assert c.service.budget(sid, {'request_id': 'xyz', 'usage': {'completion_tokens': 3}})['charged'] == 7
-    with pytest.raises(ValueError):
-        c.service.operate(a, 'manage_table', {'table_id': child['id'], 'action': 'resume', 'token_budget': 0}, 'child')
-    c.service.operate(c.owner, 'manage_table', {'table_id': parent['id'], 'action': 'resume', 'token_budget': 0}, 'unlimited')
-    state = c.service.budget(sid, {'request_id': 't', 'usage': {'prompt_tokens': 3_000_000}})
-    assert not state['warning'] and not state['exhausted'] and state['charged'] == 3_000_007
+    assert c.service.tables[parent['id']]['status'] == 'paused'
+    c.service.operate(c.owner, 'manage_table', {'table_id': parent['id'], 'action': 'resume'}, 'resume')
+    c.service.record_usage(sid, 'task1', report)
+    c.service.record_usage(sid, 'task1', {'request_id': 'xyz', 'usage': {'completion_tokens': 3}})
+    c.service.record_usage(sid, 'task2', {'request_id': 't', 'usage': {'prompt_tokens': 3_000_000}})
+    status = c.service.operate(c.owner, 'manage_table', {'table_id': parent['id'], 'action': 'status'}, 'status')
+    assert status['status'] == 'active' and status['usage']['charged'] == 3_000_007
+    assert status['first_request_usage']['charged'] == 3_000_004
+    assert status['member_usage'][child['id'] + ':A']['calls'] == 3
+
+
+def test_unread_and_explicit_mentions_during_discussion(case):
+    c = case
+    t = spawn(c, c.owner, count=3)
+    a = claim(c)
+    op = c.service.operate
+    message = {'action': 'message', 'table_id': t['id']}
+    op(c.owner, 'manage_table', {**message, 'text': 'FYI @C'}, 'p1')
+    assert op(a, 'table_post', {'text': 'my post'}, 'a1')['unread'] == 1
+    c.service.tick()
+    assert not c.state.is_task_preempted(a['task_id'])['preempted']
+    assert not c.state.assign_next_task(worker_id='test')
+    assert op(a, 'table_todo', {}, 'list')['unread'] == 1
+    assert op(a, 'table_result', {}, 'result')['unread'] == 1
+    # A directed message must not wait for the speaker to finish.
+    directed = {**message, 'text': 'please check', 'mentions': ['C', 'C']}
+    for _ in range(2):
+        op(c.owner, 'manage_table', directed, 'p2')
+        c.service.tick()
+    target = claim(c)
+    assert target['session_id'] == t['members'][2]['session_id']
+    assert not c.state.assign_next_task(worker_id='test')
+    assert t['turn'] == a['task_id'] and t['inputs'] == 2
+    assert op(target, 'table_todo', {}, 'inbox')['unread'] == 2
+    assert op(a, 'table_read', {'limit': 1}, 'page')['unread'] == 1
+    assert op(a, 'table_read', {}, 'rest')['unread'] == 0
+    assert op(a, 'table_read', {'after': 0, 'limit': 1}, 'old')['unread'] == 0
+    finish(c, target, 'done')
+    finish(c, a, 'already posted')
+    assert claim(c)['session_id'] == t['members'][1]['session_id']
+
+
+def test_paused_mentions_wait_for_resume_and_replay_once(case):
+    c = case
+    t = spawn(c, c.owner)
+    speaker = claim(c)
+    op = c.service.operate
+    args = {'table_id': t['id']}
+    op(c.owner, 'manage_table', {**args, 'action': 'pause'}, 'pause')
+    message = {'text': 'look here', 'mentions': ['B']}
+    op(speaker, 'table_post', message, 'direct')
+    c.service.tick()
+    assert t['inputs'] == 1
+    op(c.owner, 'manage_table', {**args, 'action': 'resume'}, 'resume')
+    c.service.tick()
+    target = claim(c)
+    assert target['session_id'] == t['members'][1]['session_id']
+    op(speaker, 'table_post', message, 'direct')
+    c.service.tick()
+    assert t['inputs'] == 2 and not c.state.is_task_preempted(target['task_id'])['preempted']
+
+
+def test_review_mention_precedes_submission(case):
+    c = case
+    t = spawn(c, c.owner)
+    finish(c, claim(c), 'A')
+    finish(c, claim(c), 'B')
+    c.service.tick()
+    a, b = claim(c), claim(c)
+    op = c.service.operate
+    op(a, 'table_result', {'text': 'report', 'revision': 0}, 'write')
+    finish(c, a, '')
+    finish(c, b, '')
+    finish(c, claim(c), 'review A')
+    last = claim(c)
+    op(last, 'table_post', {'text': 'recheck', 'mentions': ['A']}, 'direct')
+    c.service.tick()
+    target = claim(c)
+    assert target['session_id'] == t['members'][0]['session_id']
+    finish(c, last, '')
+    assert t['status'] == 'active'
+    finish(c, target, '')
+    assert t['status'] == 'completed'
 
 
 def test_chat_review_routing_and_resubmission(case):

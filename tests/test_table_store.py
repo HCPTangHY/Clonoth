@@ -15,6 +15,21 @@ def board(tmp_path):
     return store, table
 
 
+def test_passive_unread_rebuilds_without_counting_self_or_direct_mentions(tmp_path, board):
+    store, table = board
+    a, b = table['members']
+    for i in range(205):
+        store.post(table, 'A', {'text': str(i)}, f'normal-{i}')
+    store.post(table, '发布者', {'text': 'direct', 'mentions': ['B']}, 'direct')
+    store.post(table, 'B', {'text': 'noted'}, 'reply')
+    assert store.unread(table, a) == 2
+    assert store.unread(table, b) == 205
+    b['read_after'] = 200
+    assert Store(tmp_path).unread(table, b) == 5
+    b['read_after'] = 206
+    assert store.unread(table, b) == 0
+
+
 def test_chat_paging_pins_and_retry_after_reload(tmp_path, board):
     store, table = board
     args = {'text': '请核对实验记录。', 'mentions': ['B', 'B']}

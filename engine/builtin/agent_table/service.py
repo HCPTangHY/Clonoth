@@ -15,22 +15,12 @@ DEFAULT_NODE = 'agent_table.member'
 OPEN = {'active', 'paused'}
 # ponytail: bound the first version's fan-out and rework; no workflow interpreter.
 MAX_MEMBERS, MAX_DEPTH, MAX_ROUNDS, MAX_INPUTS = 8, 3, 3, 96
-DEFAULT_BUDGET = 2_000_000
 
 
 def _tokens(value):
     if type(value) is not int or value < 0:
         raise ValueError('token count must be a non-negative integer')
     return value
-
-
-def _balance(root):
-    usage = root.get('usage', {})
-    limit = root.get('token_budget', DEFAULT_BUDGET)
-    charged = usage.get('charged', 0)
-    return {'limit': limit, 'charged': charged,
-            'warning': 0 < limit and charged * 5 >= limit * 4,
-            'exhausted': 0 < limit <= charged}
 
 
 class TableService:
@@ -74,9 +64,9 @@ class TableService:
             # Migrate existing open trees by member ownership, not publisher ID:
             # two independent root tables can have the same publisher.
             for t in sorted(self.tables.values(), key=lambda row: row['depth']):
-                if 'budget_root' not in t:
+                if 'usage_root' not in t:
                     parent, _ = self._membership(t['owner'])
-                    t['budget_root'] = parent['budget_root'] if parent else t['id']
+                    t['usage_root'] = t.get('budget_root') or (parent['usage_root'] if parent else t['id'])
             self.ready = True
         elif kind == 'restart_preparing':
             self.restarting = True
@@ -116,7 +106,7 @@ class TableService:
                 try:
                     if not self._valid_sessions(table):
                         self._cancel(table)
-                    elif table['status'] == 'active' and not _balance(self.tables[table['budget_root']])['exhausted']:
+                    elif table['status'] == 'active':
                         self._advance(table)
                 except Exception as exc:
                     log.exception('Table %s paused', table['id'])
@@ -144,14 +134,12 @@ class TableService:
         owners = {m['session_id'] for m in t['members']}
         return [c for c in self.tables.values() if c['owner'] in owners and c['status'] in OPEN]
 
-    def budget(self, sid, report):
+    def record_usage(self, sid, task_id, report):
         """Called under the runtime lock. One atomic root write covers the entire tree."""
         t, member = self._membership(sid)
         if not t or self.closed:
             raise ValueError('member is not active')
-        root = self.tables[t['budget_root']]
-        if not report:
-            return _balance(root)
+        root = self.tables[t['usage_root']]
         request = _text(report.get('request_id'), 256)
         usage = report.get('usage')
         if not isinstance(usage, dict):
@@ -159,7 +147,7 @@ class TableService:
         key = hashlib.sha256(f'{sid}:{request}'.encode()).hexdigest()
         seen = root.setdefault('_usage_requests', {})
         if key in seen:
-            return _balance(root)
+            return
         output = _tokens(usage.get('completion_tokens', 0))
         prompt = (_tokens(usage['prompt_tokens']) if 'prompt_tokens' in usage
                   else max(0, _tokens(usage.get('total_tokens', 0)) - output))
@@ -168,7 +156,7 @@ class TableService:
                      uncached_prompt_tokens=prompt - cached, charged=prompt - cached + output, calls=1)
         name = member['name'] if t is root else f"{t['id']}:{member['name']}"
         members = root.setdefault('member_usage', {})
-        previous = _balance(root)
+        tasks = root.get('_usage_tasks', {})
 
         def add(old):
             return {k: old.get(k, 0) + n for k, n in delta.items()}
@@ -177,25 +165,16 @@ class TableService:
         updated = {**root, 'usage': add(root.get('usage', {})),
                    'member_usage': {**members, name: add(members.get(name, {}))},
                    '_usage_requests': {**seen, key: True}}
-        state = _balance(updated)
-        stopped = state['exhausted'] and not previous['exhausted']
-        if stopped:
-            updated.update(status='paused', error='token budget exhausted')
+        # Separate first responses from continuations to spot cross-task cache misses.
+        if task_id not in tasks:
+            updated['_usage_tasks'] = {**tasks, task_id: True}
+            updated['first_request_usage'] = add(root.get('first_request_usage', {}))
         self.store.save(updated)
         root.update(updated)
-        if stopped:
-            self.rt.set_paused(root['roots'], True)
-            self.rt.queue_result(delivery_id=f"table-budget:{root['id']}:{state['limit']}",
-                work_id=root['id'], origin_task_id=root['origin'], session_id=root['owner'],
-                target_generation=root['owner_generation'], message_type='dispatch_result',
-                text=(f"[Table {root['id']} · paused] 团队预算已用 {state['charged']}/{state['limit']}。"
-                      '请确认后使用 manage_table resume 提高 token_budget 总额度，或取消。'))
-        return state
 
     def _summary(self, t):
         data = {k: t[k] for k in ('id', 'name', 'status', 'phase', 'round', 'error')}
         data['position'] = t['position'] + 1 if t['turn'] else None
-        data['budget'] = _balance(self.tables[t['budget_root']])
         return data
 
     def _read(self, t, args, member=None, request_id=None):
@@ -238,26 +217,27 @@ class TableService:
                 return self._manage(actor, args, request_id)
             t, member = self._membership(sid)
             if tool == 'spawn_table':
-                if t and (t['status'] != 'active' or _balance(self.tables[t['budget_root']])['exhausted']):
+                if t and t['status'] != 'active':
                     raise ValueError('parent Table paused')
                 return self._spawn(actor, args, request_id, t)
             if member is None or member['generation'] != actor['generation']:
                 raise PermissionError('not a member of an open Table')
             name = member['name']
             if tool == 'table_read':
-                return {**self._read(t, args, member, request_id), 'you': name}
-            if tool == 'table_todo':
-                return self.store.todo(t, name, args, request_id)
-            if tool == 'table_result':
-                return self.store.result(t, args, request_id)
-            if tool != 'table_post':
+                data = {**self._read(t, args, member, request_id), 'you': name}
+            elif tool == 'table_todo':
+                data = self.store.todo(t, name, args, request_id)
+            elif tool == 'table_result':
+                data = self.store.result(t, args, request_id)
+            elif tool == 'table_post':
+                data = self.store.post(t, name, args, request_id)
+                if 'pins' in data:
+                    self.store.save(t)
+                elif data['mentions']:
+                    self._schedule()
+            else:
                 raise ValueError('unknown Table tool')
-            row = self.store.post(t, name, args, request_id)
-            if 'pins' in row:
-                self.store.save(t)
-            elif row['mentions']:
-                self._schedule()
-            return row
+            return {**data, 'unread': self.store.unread(t, member)}
 
     def _spawn(self, actor, args, request, parent):
         objective = _text(args.get('objective'), 32000)
@@ -277,9 +257,6 @@ class TableService:
         tid = 'table_' + hashlib.sha256(f'{sid}:{request}'.encode()).hexdigest()[:24]
         if tid in self.tables:
             return self._summary(self.tables[tid])
-        if parent and 'token_budget' in args:
-            raise ValueError('child tables share the root token budget')
-        limit = _tokens(args.get('token_budget', DEFAULT_BUDGET))
         depth = parent['depth'] + 1 if parent else 1
         root = parent['root'] if parent else sid
         size = sum(len(t['members']) for t in self.tables.values() if t['status'] in OPEN and t['root'] == root)
@@ -309,9 +286,7 @@ class TableService:
                  'depth': depth, 'root': root, 'members': members, 'pins': [], 'cursor': 0,
                  'status': 'active', 'phase': 'discussion', 'round': 1, 'position': 0,
                  'roots': [], 'turn': '', 'error': '', 'inputs': 0, 'started': False}
-        table['budget_root'] = parent['budget_root'] if parent else tid
-        if not parent:
-            table['token_budget'] = limit
+        table['usage_root'] = parent['usage_root'] if parent else tid
         self.store.save(table)
         self.tables[tid] = table
         self._schedule()
@@ -326,29 +301,23 @@ class TableService:
         t = next((t for t in owned if t['id'] == args.get('table_id')), None)
         if t is None:
             raise PermissionError('not the Table publisher')
-        root = self.tables[t['budget_root']]
+        root = self.tables[t['usage_root']]
         if action == 'status':
             return {**self._read(t, {}), 'result': self.store.result(t, {}, ''),
-                    'usage': dict(root.get('usage', {})), 'member_usage': dict(root.get('member_usage', {}))}
+                    'usage': dict(root.get('usage', {})), 'member_usage': dict(root.get('member_usage', {})),
+                    'first_request_usage': dict(root.get('first_request_usage', {}))}
         if t['status'] not in OPEN:
             raise ValueError('Table is closed')
         if action == 'cancel':
             self._cancel(t)
         elif action == 'message':
-            self.store.post(t, '发布者', {'text': args.get('text'),
-                'mentions': [m['name'] for m in t['members']]}, request)
+            row = self.store.post(t, '发布者', {'text': args.get('text'),
+                                  'mentions': args.get('mentions')}, request)
+            if not row['mentions']:
+                return self._summary(t)
         elif action in ('pause', 'resume'):
             paused = action == 'pause'
             changes = dict(status='paused' if paused else 'active', error='')
-            if not paused:
-                state = _balance(root)
-                if 'token_budget' in args:
-                    limit = _tokens(args['token_budget'])
-                    if t is not root or (limit and (not state['limit'] or limit < state['limit'] or limit <= state['charged'])):
-                        raise ValueError('only root publisher can raise the limit above usage or set 0')
-                    changes['token_budget'] = limit
-                elif state['exhausted']:
-                    raise ValueError('increase root token_budget to resume')
             self.store.save({**t, **changes})
             t.update(changes)
             self.rt.set_paused(t['roots'], paused)
@@ -403,15 +372,14 @@ class TableService:
         return False
 
     def _advance(self, t):
-        if t['phase'] == 'work':
-            if not t['started']:
-                for m in t['members']:
-                    self._send(t, m, f"work:{t['round']}", self._notice(t, m))
-                t['started'] = True
-                self.store.save(t)
-            # Deferred @ messages join the work tasks instead of starting a
-            # separate round before members have received their assignments.
-            self._deliver_posts(t)
+        if t['phase'] == 'work' and not t['started']:
+            for m in t['members']:
+                self._send(t, m, f"work:{t['round']}", self._notice(t, m))
+            t['started'] = True
+            self.store.save(t)
+        # Mentions do not wait for the speaker to finish or the phase to change.
+        # Include newly delivered tasks in the snapshot before advancing the turn.
+        self._deliver_posts(t)
         snap = self.rt.snapshot(t['roots']) if t['roots'] else None
         if snap and snap['unresolved']:
             raise ValueError('unresolved execution: ' + str(snap['unresolved'][0].get('status')))
@@ -434,7 +402,7 @@ class TableService:
             self.store.save(t)
         if t['position'] < len(members):
             m = members[t['position']]
-            # The outbox cursor can lag the chat during discussion/review.
+            # Receipt delivery and the current speaker's public posts are independent.
             t['turn_after'] = self.store.last_message_id(t)
             t['turn'] = self._send(t, m, f"{t['phase']}:{t['round']}", self._notice(t, m))
             self.store.save(t)
@@ -450,12 +418,7 @@ class TableService:
             self.store.save(t)
             self._schedule()
             return
-        # Finish outstanding directed requests before submitting, without
-        # restarting every member simply because one person was mentioned.
-        before = t['inputs']
-        self._deliver_posts(t)
-        if t['inputs'] == before:
-            self._submit(t, pending)
+        self._submit(t, pending)
 
     @staticmethod
     def _notice(t, m):
