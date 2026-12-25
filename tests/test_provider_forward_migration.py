@@ -79,12 +79,23 @@ class ProviderForwardMigrationTests(unittest.TestCase):
         for cls in (GeminiAIStudioProvider, GeminiVertexProvider):
             with self.subTest(backend=cls.provider_name):
                 messages = deepcopy(HISTORY)
-                payload = provider(cls).build_payload(messages)
-                self.assertEqual(payload["systemInstruction"]["parts"], [{"text": "static\n\nfixed"}])
-                self.assertEqual(payload["contents"][2:4], [
-                    {"role": "user", "parts": [{"text": "dynamic"}]},
-                    {"role": "user", "parts": [{"text": "latest"}]},
-                ])
+                payload = provider(cls, {"user_cer_nonce": "fixed123"}).build_payload(messages)
+                if cls is GeminiAIStudioProvider:
+                    system = payload["systemInstruction"]["parts"][0]["text"]
+                    self.assertTrue(system.startswith("static\n\nfixed\n\nIMPORTANT TRANSPORT RULE:"))
+                    self.assertNotIn("dynamic", system)
+                    self.assertNotIn("latest", system)
+                    turn = payload["contents"][2]
+                    self.assertEqual(turn["role"], "user")
+                    self.assertEqual(turn["parts"][0]["codeExecutionResult"]["output"],
+                                     '<system_message n="fixed123">\ndynamic\n</system_message n="fixed123">\n\n'
+                                     '<system_message n="fixed123">\nlatest\n</system_message n="fixed123">')
+                else:
+                    self.assertEqual(payload["systemInstruction"]["parts"], [{"text": "static\n\nfixed"}])
+                    self.assertEqual(payload["contents"][2:4], [
+                        {"role": "user", "parts": [{"text": "dynamic"}]},
+                        {"role": "user", "parts": [{"text": "latest"}]},
+                    ])
                 payload["contents"][2]["parts"][0]["text"] = "changed"
                 self.assertEqual(messages, HISTORY)
 
