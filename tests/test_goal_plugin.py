@@ -45,7 +45,8 @@ class Runtime:
         self.events.append((kind, payload))
 
     def session_info(self, sid):
-        return {"session_id": "main" if sid == "branch" else sid, "is_child": sid == "child", "generation": 1, "workspace": {}}
+        return {"session_id": "main" if sid == "branch" else sid, "is_child": sid == "child",
+                "node_id": "main", "generation": 1, "workspace": {}}
 
     def watch(self, roots):
         pass

@@ -165,7 +165,7 @@ def test_output_budget_is_per_owner_and_has_global_ceiling(runtime):
     rt, state, sid = runtime
     tid, _ = claimed(runtime)
     rt.record_reply(reply(state, tid, text='a'*1500))
-    other_sid = state.get_or_create_session(channel='web', conversation_key='isolated')
+    other_sid = state.get_or_create_session(channel='web', conversation_key='isolated', entry_node_id='main')
     other = rt.submit_input(other_sid, 'work', 'other')['task_id']
     state.assign_next_task(worker_id='worker')
     with patch('supervisor.execution_runtime.OWNER_EVIDENCE_LIMIT', 1000):

@@ -9,6 +9,17 @@ from fastapi import HTTPException
 from test_goal_integration import case, claim, control, finish, reviewer, start, verdict
 
 
+@pytest.mark.parametrize('action', ['create', 'submit', 'start', 'resume'])
+def test_unbound_session_cannot_start_goal(case, action):
+    case.sid = case.state.get_or_create_session(channel='web', conversation_key='web:unbound')
+    before = case.service.read(case.sid)
+    fields = {'goal': 'Inspect'} if action in {'create', 'submit'} else {}
+    with pytest.raises(HTTPException) as error:
+        control(case, action, **fields)
+    assert error.value.status_code == 409 and '入口节点' in error.value.detail
+    assert case.service.read(case.sid) == before and not case.state.tasks
+
+
 def test_submit_updates_running_goal_and_preserves_settings_and_live_root(case):
     c = case
     control(c, 'submit', goal='First target', criteria='Keep criteria',

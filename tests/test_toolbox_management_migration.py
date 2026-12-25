@@ -1133,6 +1133,9 @@ class ManageScheduleTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
+        nodes = self.root / 'config/nodes'
+        nodes.mkdir(parents=True)
+        (nodes / 'main.yaml').write_text('id: main\ntype: ai\n')
         self.deny = False
         self.on_guard = None
         self.ops: list[dict] = []
@@ -1231,7 +1234,7 @@ class ManageScheduleTests(unittest.IsolatedAsyncioTestCase):
 
         concurrent = {
             "id": "daily", "cron": "0 9 * * *", "conversation_key": "ck",
-            "enabled": True, "once": False, "type": "message", "text": "concurrent text",
+            "enabled": True, "once": False, "type": "message", "text": "concurrent text", "entry_node_id": "main",
         }
 
         def _other_writer(_body: dict) -> None:
@@ -1281,7 +1284,7 @@ class ManageScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["data"]["schedules"]), 2)
 
     async def test_conversation_key_inheritance_and_fallback(self) -> None:
-        base = {"cron": "0 4 * * *", "type": "message"}
+        base = {"cron": "0 4 * * *", "type": "message", "entry_node_id": "main"}
 
         await manage_schedule(
             {"action": "upsert", "id": "inherit_job", "text": "hello", **base},
@@ -1302,9 +1305,18 @@ class ManageScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stored["explicit_job"]["conversation_key"], "explicit-key")
         self.assertEqual(stored["fallback_job"]["conversation_key"], "scheduler:fallback_job")
 
+    async def test_missing_schedule_entry_does_not_save_unroutable_messages(self) -> None:
+        args = {'id': 'reminder', 'cron': '0 7 * * *', 'text': 'hi'}
+        result = await manage_schedule(args, self._ctx())
+        self.assertFalse(result['ok'])
+        self.assertIn('entry_node_id', result['error'])
+        self.assertFalse(self._schedules_file().exists())
+        result = await manage_schedule({**args, 'enabled': False}, self._ctx())
+        self.assertTrue(result['ok'], result)
+
     async def test_omitted_action_defaults_to_upsert_then_list(self) -> None:
         created = await manage_schedule(
-            {"id": "default_job", "cron": "0 7 * * *", "text": "hi"}, self._ctx(),
+            {"id": "default_job", "cron": "0 7 * * *", "text": "hi", "entry_node_id": "main"}, self._ctx(),
         )
         self.assertTrue(created["ok"], msg=created)
         self.assertEqual([entry["id"] for entry in load_schedules(self.root)], ["default_job"])

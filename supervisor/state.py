@@ -43,9 +43,13 @@ from .types import (
 )
 
 
-def _child_expired(entry: dict, now: datetime, cfg: dict) -> bool:
+def _child_expired(entry: dict, now: datetime, cfg: dict, registry: dict) -> bool:
     """启动和定时清理共用保留期。时间异常时保留，避免误删。"""
     mode = str(entry.get("context_mode") or "").strip()
+    if mode == 'archive':
+        # Imported child histories follow the Web root, not the working-agent TTL.
+        root = registry.get(entry.get('archive_root'))
+        return not root or bool(root.get('reset'))
     if mode == "accumulate":
         return False
     if not mode:
@@ -111,8 +115,6 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         self._cancelled_sessions: set[str] = set()
         self._skip_merge_sessions: set[str] = set()
         self._tools_reload_seq: int = 0
-        self.session_entry_overrides: dict[str, str] = {}  # session_id -> node_id (AI switch)
-        self.session_last_entry_node: dict[str, str] = {}  # session_id -> last used entry node
         # Session -> node -> latest live usage. A request only visits its own branches.
         self._session_context_usage: dict[str, dict[str, dict[str, Any]]] = {}
         self._engine_generations: dict[str, str] = {}  # worker_id -> generation_id (Direction 2)
@@ -481,14 +483,9 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         ctx.update(extra)
         return ctx
 
-    def _task_snapshots_from_hook_locked(self, task_ids: list[str]) -> dict[str, dict[str, str]]:
-        """Return safe task status/result snapshots for built-in hook handlers."""
-        # [AutoC 2026-05-31] Why: built-in handlers such as Dream need to poll
-        # child task completion without importing SupervisorState or receiving
-        # mutable Task objects. How: expose only status, result text, and error
-        # strings through the hook context. Purpose: keep the capability generic
-        # and avoid adding feature-specific branches to the core router.
-        result: dict[str, dict[str, str]] = {}
+    def _task_snapshots_from_hook_locked(self, task_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Return detached completion data, not mutable tasks or full result histories."""
+        result: dict[str, dict[str, Any]] = {}
         for tid in task_ids:
             task_id = str(tid or "")
             task = self.tasks.get(task_id)
@@ -500,6 +497,8 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
             result[task_id] = {
                 "status": task.status.value if hasattr(task.status, "value") else str(task.status),
                 "result_text": str(inner.get("text") or task_result.get("text") or ""),
+                "progress": {k: v for k, v in inner['progress'].items() if type(v) is int}
+                            if isinstance(inner.get('progress'), dict) else {},
                 "error": str(task_result.get("error") or ""),
             }
         return result
@@ -629,7 +628,7 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
                 continue
             if not entry.get("is_child"):
                 continue
-            if _child_expired(entry, now, cfg):
+            if _child_expired(entry, now, cfg, self._session_store._registry):
                 mark_stale(sid)
 
         # 执行清理。
@@ -747,8 +746,6 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
                     self.conversation_map.pop(conv, None)
             elif et == "cancel_requested":
                 self._apply_cancel_requested(session_id, payload)
-            elif et == "node_switch":
-                self._apply_node_switch(session_id, payload)
             elif et == "engine_registered":
                 wid = str(payload.get("worker_id") or "").strip()
                 gid = str(payload.get("generation_id") or "").strip()
@@ -760,68 +757,99 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
     #  节点切换
     # ------------------------------------------------------------------ #
 
-    def _apply_node_switch(self, session_id: str, payload: dict[str, Any]) -> None:
-        target = str(payload.get("target_node_id") or "").strip()
-        if session_id and target:
-            self.session_entry_overrides[session_id] = target
-        elif session_id and not target:
-            self.session_entry_overrides.pop(session_id, None)
+    def validate_entry_node(self, node_id: str, *, dispatch: bool = False) -> str:
+        from engine.node import load_entry_node
+
+        return load_entry_node(self.workspace_root, node_id, dispatch=dispatch).id
 
     def _is_switchable_entry_node(self, node_id: str) -> bool:
-        """Use node metadata rather than deployment-specific node ID lists."""
-        from engine.node import is_switchable_node, load_node
-
-        if node_id.startswith("system."):
+        try:
+            self.validate_entry_node(node_id)
+        except ValueError:
             return False
-        node = load_node(self.workspace_root, node_id)
-        if node is None:
-            return True
-        return is_switchable_node(node_id, node.extra, node.control_tools)
+        return True
+
+    def _web_child_entry_locked(self, sid: str) -> str:
+        """A direct Web reply may address the ordinary child the operator opened."""
+        row = self._session_store._registry.get(sid, {})
+        if (row.get('reset') or not row.get('is_child') or row.get('parent_session_id') not in self.sessions
+                or self._session_store.member_ancestor(sid)):
+            return ''
+        return str(row.get('node_id') or '').strip()
+
+    def resolve_inbound_session(self, *, channel: str, conversation_key: str, entry_node_id: str,
+                                session_id: str = '', dispatch: bool = False) -> str:
+        """Validate before creating a session or recording input. First binding wins."""
+        # Load YAML outside the supervisor lock. Recheck the binding before
+        # committing so a concurrent first submit, reset or switch wins safely.
+        while True:
+            with self._lock:
+                sid = session_id or self.conversation_map.get(conversation_key, '')
+                info = self.sessions.get(sid)
+                if session_id and not info:
+                    raise KeyError('session not found')
+                if self._session_store.is_member(sid):
+                    raise PermissionError('internal member session requires addressed delivery')
+                recorded = info.entry_node_id if info and not dispatch else ''
+                # Only the authenticated direct-session route supplies session_id. Dispatch
+                # itself never binds; its first Web reply still needs a switchable AI node.
+                child_entry = (self._web_child_entry_locked(sid) if session_id and channel == 'web'
+                               and not dispatch and not recorded and not entry_node_id else '')
+            target = self.validate_entry_node(recorded or entry_node_id or child_entry, dispatch=dispatch)
+            with self._lock:
+                current_sid = session_id or self.conversation_map.get(conversation_key, '')
+                if self.sessions.get(current_sid) is not info:
+                    continue
+                if info is None:
+                    return self.get_or_create_session(channel=channel, conversation_key=conversation_key,
+                                                      entry_node_id='' if dispatch else target)
+                if not dispatch and info.entry_node_id != recorded:
+                    continue
+                if child_entry and self._web_child_entry_locked(sid) != child_entry:
+                    continue
+                if not dispatch and not recorded:
+                    self._set_entry_node_locked(info, target)
+                return sid
+
+    def set_session_title(self, session_id: str, title: str, source: str,
+                          expected_revision: str | None = None) -> dict[str, str] | None:
+        """Commit an edit on the exact Web root, never on behalf of a branch."""
+        title = ' '.join(title.split())
+        if len(title) > 120 or any(not c.isprintable() and c != '\u200d' for c in title):
+            raise ValueError('标题须为不超过 120 个字符的可显示文本。')
+        with self._lock:
+            info = self.sessions.get(session_id)
+            row = self._session_store._registry.get(session_id)
+            if not info or not row or row.get('reset'):
+                raise KeyError('session not found')
+            if info.channel != 'web' or row.get('is_child') or row.get('parent_session_id') or row.get('member_session'):
+                raise PermissionError('仅支持 Web 主会话。')
+            if expected_revision is not None and info.title_revision != expected_revision:
+                return None
+            self._session_store.update_title(info, title, source)
+            result = {'session_id': session_id, **info.title_fields()}
+            self.eventlog.append(session_id=session_id, component='supervisor',
+                                 type_='session_title_changed', payload=result)
+            return result
 
     def switch_session_node(self, session_id: str, target_node_id: str) -> dict[str, Any]:
-        """设置或清除 session 级入口节点覆盖。"""
-        sid = (session_id or "").strip()
-        target = (target_node_id or "").strip()
-        if not sid:
-            return {"ok": False, "error": "session_id required"}
+        """Replace the durable binding for future turns, including calls from an entry branch."""
+        sid = session_id.strip()
+        target = self.validate_entry_node(target_node_id)
         with self._lock:
-            # [Fork/Merge 2026-05-17] Why: switch_node can be invoked from an
-            # entry branch, but future inbound routing reads overrides from the
-            # parent session. How: normalize the supplied session id before
-            # mutating session_entry_overrides or writing node_switch. Purpose:
-            # the switch survives branch merge/cleanup.
             route_sid = self._route_session_id_for_session_locked(sid)
-            if route_sid not in self.sessions:
-                return {"ok": False, "error": "session not found"}
-            default_node = self._default_entry_node()
-            if target and not self._is_switchable_entry_node(target):
-                return {"ok": False, "error": f"node '{target}' is an internal/child node and cannot be used as session entry"}
-            if target and target != default_node:
-                self.session_entry_overrides[route_sid] = target
-                self.session_last_entry_node[route_sid] = target
-                persisted_entry_node = target
-            else:
-                self.session_entry_overrides.pop(route_sid, None)
-                self.session_last_entry_node[route_sid] = default_node
-                target = ""  # 清除覆盖
-                persisted_entry_node = ""
             info = self.sessions.get(route_sid)
-            if info is not None and info.entry_node_id != persisted_entry_node:
-                # Why: switch_node is an explicit session-level route change, but
-                # session_entry_overrides is intentionally cleared on restart.
-                # How: mirror the effective override state into SessionInfo and
-                # sessions.json whenever the live switch endpoint runs. Purpose:
-                # restart recovery uses the same entry node, and clearing a switch
-                # does not leave a stale persisted target behind.
-                info.entry_node_id = persisted_entry_node
-                self._session_store.update_entry_node(route_sid, persisted_entry_node)
+            if not info:
+                raise KeyError('session not found')
+            if self._session_store.is_member(route_sid):
+                raise PermissionError('cannot switch an internal member session')
+            self._set_entry_node_locked(info, target)
             self.eventlog.append(
                 session_id=route_sid,
                 component="engine",
                 type_="node_switch",
                 payload={
                     "target_node_id": target,
-                    "default_node_id": default_node,
                     "ts": _now().isoformat(),
                     "requested_session_id": sid,
                 },
@@ -829,8 +857,7 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
             return {
                 "ok": True,
                 "session_id": route_sid,
-                "target_node_id": target or default_node,
-                "is_override": bool(target),
+                "target_node_id": target,
             }
 
     def _effective_approval_rules_locked(self, session_id: str, task_id: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
@@ -1069,37 +1096,17 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         return self.set_session_workspace(session_id, {})
 
     def get_session_active_node(self, session_id: str) -> dict[str, Any]:
-        """获取 session 当前实际使用的入口节点。
-        优先级: AI switch override > 上次 inbound 实际用的节点 > session 记录 > 全局默认"""
-        sid = (session_id or "").strip()
+        """Return the session binding, or an empty ID if not yet selected."""
         with self._lock:
-            # [Fork/Merge 2026-05-17] Why: callers may ask using a branch id seen
-            # in task metadata. How: resolve entry branches to their parent before
-            # reading override/last-entry maps. Purpose: active-node queries match
-            # the session that will receive the next inbound.
-            route_sid = self._route_session_id_for_session_locked(sid)
-            override = self.session_entry_overrides.get(route_sid, "").strip()
-            last_used = self.session_last_entry_node.get(route_sid, "").strip()
+            route_sid = self._route_session_id_for_session_locked(session_id)
             info = self.sessions.get(route_sid)
-            # Why: immediately after restart, getActiveNode has no last-used
-            # memory. How: include the persisted SessionInfo.entry_node_id before
-            # falling back to the global default. Purpose: UI callers see the
-            # same session-level route that inbound task creation will use.
-            recorded = (info.entry_node_id if info else "").strip() if info else ""
-            default_node = self._default_entry_node()
-            node_id = override or last_used or recorded or default_node
-            return {
-                "node_id": node_id,
-                "is_override": bool(override),
-                "default_node_id": default_node,
-                "session_id": route_sid,
-            }
+            return {"node_id": info.entry_node_id if info else "", "session_id": route_sid}
 
     # ------------------------------------------------------------------ #
     #  Child Session 隔离（Phase A + B）
     # ------------------------------------------------------------------ #
 
-    def session_children(self, *, session_id: str) -> list[dict[str, Any]]:
+    def session_children(self, *, session_id: str, member_id: str = '') -> list[dict[str, Any]]:
         """Return non-branch child sessions that belong to a parent session.
 
         [2026-06-03] Why: the web frontend cannot rebuild childNodes from
@@ -1128,6 +1135,22 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
 
         with self._lock:
             registry = getattr(self._session_store, "_registry", {})
+            if member_id:
+                # Resolve a single member through member-only ancestry. Do not fan out
+                # over every historic child just to authorize one viewer navigation.
+                current = member_id
+                seen: set[str] = set()
+                while current != parent:
+                    row = registry.get(current)
+                    if (not row or row.get('reset') or row.get('member_session') is not True
+                            or current in seen):
+                        return []
+                    seen.add(current)
+                    current = row.get('parent_session_id')
+                if not seen or parent not in self.sessions or registry.get(parent, {}).get('reset'):
+                    return []
+                return [{'session_id': member_id, 'member_session': True,
+                         'route_parent_session_id': parent}]
             child_ids: set[str] = set()
             branch_ids: set[str] = set()
             stack = [parent]
@@ -1220,6 +1243,7 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
                 rows.append({
                     "session_id": child_sid,
                     "parent_session_id": str(raw.get("parent_session_id") or ""),
+                    "member_session": raw.get("member_session") is True,
                     "route_parent_session_id": parent,
                     "node_id": node_id or "unknown",
                     "context_key": context_key,
@@ -1356,7 +1380,7 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         entry = self._session_store._registry.get(child_session_id)
         if entry is None or entry.get("reset"):
             return True
-        return _child_expired(entry, _now(), load_runtime_config(self.workspace_root))
+        return _child_expired(entry, _now(), load_runtime_config(self.workspace_root), self._session_store._registry)
 
     def _expire_child_session(self, child_session_id: str) -> None:
         """删除一个过期的 child session。
@@ -1529,7 +1553,7 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
             )
             if not is_child:
                 continue
-            if _child_expired(info, now, cfg):
+            if _child_expired(info, now, cfg, self._session_store._registry):
                 to_remove.append(sid)
 
         if to_remove:
@@ -1959,6 +1983,9 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
                 "session_id": str(entry.get("session_id") or ""),
                 "task_id": str(entry.get("task_id") or ""),
                 "node_id": str(entry.get("node_id") or ""),
+                # Save the verified owner separately from the worker-supplied display node.
+                # The origin task may be evicted before this result arrives.
+                "callback_node_id": task.node_id if execution_id and not task.input.get("_system_task") else "",
                 "worker_id": str(entry.get("worker_id") or ""),
                 "args_summary": str(entry.get("args_summary") or "")[:200],
                 "upgraded_from": str(entry.get("upgraded_from") or ""),

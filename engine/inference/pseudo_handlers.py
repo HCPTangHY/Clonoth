@@ -225,7 +225,7 @@ async def _handle_pseudo_tool(ls: _LoopState, pseudo_call, step: int) -> TaskAct
     if _fixed_dispatch_target:
         return await _handle_pseudo_dispatch(ls, {**args, "target": _fixed_dispatch_target}, pseudo_call)
 
-    # ---- 终止型伪工具：finish / ask / switch_node ----
+    # ---- 终止型伪工具：finish / ask ----
     if pseudo_call.name in ("finish", "ask"):
         terminal_name = str(pseudo_call.name or "").strip()
         result_text = str(args.get("text") or "").strip()
@@ -300,41 +300,6 @@ async def _handle_pseudo_tool(ls: _LoopState, pseudo_call, step: int) -> TaskAct
             action=ACTION_ASK if terminal_name == "ask" else ACTION_FINISH,
             node_id=ls.node.id,
             result=result_payload,
-            context_ref=ctx_ref,
-            llm_request_id=getattr(ls.rctx, "current_llm_request_id", ""),
-        )
-
-    # switch_node 也需要 ctx_ref，单独计算
-    if pseudo_call.name == "switch_node":
-        switch_atts = list(ls.tool_produced_attachments)
-        _emit_pseudo_tool_result(ls, pseudo_call, "ok", meta_patch={
-            "llm_request_id": getattr(ls.rctx, "current_llm_request_id", ""),
-            "attachments": switch_atts,
-            "tool_result_attachments": switch_atts,
-            "tool_result_raw_inline": "ok",
-            "tool_result_format": "text",
-        })
-        ctx_ref = _persist_ctx(ls, step + 1)
-        switch_target = str(args.get("target") or "").strip()
-        switch_text = str(args.get("text") or "").strip()
-        route_session_id = getattr(ls.rctx, "parent_session_id", "") or ls.rctx.session_id
-        try:
-            await ls.rctx.http.post(
-                f"{ls.rctx.supervisor_url}/v1/sessions/{route_session_id}/switch_node",
-                json={"target_node_id": switch_target},
-            )
-        except Exception:
-            pass
-        await ls.rctx.emit_event("node_switch", {
-            "target_node_id": switch_target,
-            "node_id": ls.node.id,
-        })
-        return TaskAction(
-            action=ACTION_FINISH, node_id=ls.node.id,
-            result={
-                "text": switch_text,
-                "attachments": switch_atts,
-            },
             context_ref=ctx_ref,
             llm_request_id=getattr(ls.rctx, "current_llm_request_id", ""),
         )

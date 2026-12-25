@@ -73,7 +73,7 @@ class Node:
     # 同时 dispatch 该节点时默认使用 accumulate context_mode。
     persistent: bool = False
     # [AutoC 2026-08-30] control_tools: 控制类伪工具（finish/ask/intermediate_reply/
-    # compact_context/manage_workers/switch_node）的注入开关。Why: 此前这些工具无条件
+    # compact_context/manage_workers）的注入开关。Why: 此前这些工具无条件
     # 注入，无法声明一个只有 execute_command 的最小节点。How: "all"（默认，旧行为）/
     # "none"（全部不注入）/ 名称列表（只注入列出的）。Purpose: 插件声明的极简节点
     # 不再被框架强行塞入控制面工具。
@@ -86,13 +86,27 @@ class Node:
     extra: dict = field(default_factory=dict)
 
 
-def is_switchable_node(node_id: str, metadata: dict, controls: Any) -> bool:
-    """User-facing nodes must allow the user to switch back out of the session."""
-    if node_id.startswith('system.') or metadata.get('switchable') is False:
-        return False
-    if isinstance(controls, str):
-        return controls.strip().lower() == 'all'
-    return controls is None or (isinstance(controls, (list, set, tuple)) and 'switch_node' in controls)
+def is_switchable_node(node_id: str, metadata: dict) -> bool:
+    """Entry eligibility is independent of the tools available to the model."""
+    return node_id != '_worker' and not node_id.startswith('system.') and metadata.get('switchable') is not False
+
+
+def load_entry_node(workspace_root: Path, node_id: str, *, dispatch: bool = False) -> Node:
+    """Resolve a client-selected entry. Only explicit dispatch can address internal nodes."""
+    target = node_id.strip() if isinstance(node_id, str) else ''
+    if not target:
+        raise ValueError('entry_node_id is required for an unbound session or dispatch')
+    if any(c in target for c in '/\\:\x00') or target in ('.', '..'):
+        raise ValueError('invalid node ID')
+    try:
+        node = load_node(workspace_root, target)
+    except ValueError as exc:
+        raise ValueError(f'Invalid node configuration ({target}): {exc}') from exc
+    if node is None or node.id != target:
+        raise ValueError(f"Node '{target}' is unavailable; select another node")
+    if not dispatch and (node.type != 'ai' or not is_switchable_node(target, node.extra)):
+        raise ValueError(f"Node '{target}' cannot be used as a session entry; select another node")
+    return node
 
 
 def node_file_candidates(workspace_root: Path, node_id: str) -> tuple[Path, ...]:
@@ -291,7 +305,7 @@ def _node_from_dict(workspace_root: Path, nid: str, data: dict) -> Node | None:
     # no alias path exists (a retired name never re-authorizes manage_workers).
     from engine.inference.pseudo_tools import _RETIRED_PSEUDO_TOOL_NAMES
     _CONTROL_NAMES = {"finish", "ask", "intermediate_reply", "compact_context",
-                      "dispatch_to", "spawn_worker", "manage_workers", "switch_node"}
+                      "dispatch_to", "spawn_worker", "manage_workers"}
     if isinstance(_ct_raw, str):
         control_tools: Any = _ct_raw.strip().lower() if _ct_raw.strip().lower() in {"all", "none"} else "all"
     elif isinstance(_ct_raw, list):

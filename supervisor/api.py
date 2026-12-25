@@ -261,6 +261,18 @@ def _path_matches_template(path: str, template: str) -> bool:
     return i == len(ps)
 
 
+class _DesktopWebFiles(StaticFiles):
+    def file_response(
+        self, full_path: os.PathLike, stat_result: os.stat_result, scope: Scope, status_code: int = 200,
+    ) -> Response:
+        if Path(full_path).suffix.lower() not in {'.html', '.js', '.css'}:
+            return super().file_response(full_path, stat_result, scope, status_code)
+        # An in-place update may preserve both size and timestamp. Do not let
+        # an old WebView validator turn the new entry point into a 304.
+        return FileResponse(full_path, stat_result=stat_result, status_code=status_code,
+                            headers={'Cache-Control': 'no-store'})
+
+
 def create_app(
     *,
     state: SupervisorState,
@@ -372,9 +384,7 @@ def create_app(
     @app.get("/v1/config", response_model=AppConfigPublic)
     async def get_config() -> AppConfigPublic:
         cs: ConfigStore = app.state.config_store
-        config = cs.get_public()
-        config.default_entry_node_id = app.state.state._default_entry_node()
-        return config
+        return cs.get_public()
 
     @app.get("/v1/config/openai", response_model=OpenAIConfigPublic)
     async def get_openai_config_public() -> OpenAIConfigPublic:
@@ -679,7 +689,18 @@ def create_app(
         sid = session_id.strip() or "_default"
         return await session_file(sid, path=path, request=request)
 
-    @app.post("/v1/inbound", response_model=InboundMessageOut)
+    async def resolve_entry(action, **kwargs):
+        # Node YAML loading and session persistence must not block the ASGI loop.
+        try:
+            return await asyncio.to_thread(action, **kwargs)
+        except KeyError as exc:
+            raise HTTPException(404, 'session not found') from exc
+        except PermissionError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/v1/inbound", response_model=InboundMessageOut, response_model_exclude_none=True)
     async def inbound(msg: InboundMessageIn, request: Request) -> InboundMessageOut:
         st: SupervisorState = app.state.state
         if "approval_rules" in msg.model_fields_set or msg.user_input:
@@ -692,18 +713,10 @@ def create_app(
             # verify the session still exists. Purpose: the System session browser can
             # send into a selected session without exposing a public session-id write API.
             verify_admin_token(request)
-            with st._lock:
-                if direct_session_id not in st.sessions:
-                    raise HTTPException(status_code=404, detail="session not found")
-            session_id = direct_session_id
-        else:
-            session_id = st.get_or_create_session(channel=msg.channel, conversation_key=msg.conversation_key)
-
-        # An ordinary inbound could reparent an internal member or start a second
-        # branch on its history. Only the owning service may schedule that session.
-        with st._lock:
-            if st._session_store.is_member(session_id):
-                raise HTTPException(409, "internal member session requires addressed delivery")
+        session_id = await resolve_entry(
+            st.resolve_inbound_session, channel=msg.channel, conversation_key=msg.conversation_key,
+            session_id=direct_session_id, entry_node_id=msg.entry_node_id or '', dispatch=bool(msg.dispatch_origin),
+        )
 
         # [2026-06-06] Why: engine dispatch creates agent sessions via /v1/inbound
         # as independent top-level sessions, so session_children() cannot find them
@@ -792,26 +805,6 @@ def create_app(
                 if source.execution_id and origin.get("origin_execution_id") != source.execution_id:
                     raise HTTPException(409, "stale dispatch source")
                 origin["target_generation"] = runtime.session_info(origin.get("parent_session_id", ""))["generation"]
-        # Validate the single effective entry node BEFORE appending inbound_message to eventlog
-        # so invalid node configs (e.g. retired provider names) return 422 without side effects.
-        _payload_entry = str(msg.entry_node_id or "").strip()
-        with st._lock:
-            _sess_info = st.sessions.get(session_id)
-            _sess_override = st.session_entry_overrides.get(session_id, "").strip()
-            _sess_recorded = (_sess_info.entry_node_id if _sess_info else "").strip()
-        _default_node = st._default_entry_node()
-        if msg.dispatch_origin:
-            _effective_node = _payload_entry or _default_node
-        else:
-            _effective_node = _sess_override or _payload_entry or _sess_recorded or _default_node
-        if _effective_node and not _effective_node.startswith("system."):
-            try:
-                await asyncio.to_thread(load_node, Path(st.workspace_root), _effective_node)
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Invalid node configuration ({_effective_node}): {exc}",
-                ) from exc
 
         evt = st.eventlog.append(
             session_id=session_id,
@@ -821,7 +814,11 @@ def create_app(
         )
         st.record_inbound_message_event(evt)
         inbound_seq = int(evt.get("seq", 0) or 0)
-        return InboundMessageOut(session_id=session_id, inbound_seq=inbound_seq, accepted=True)
+        # The first Web submission can complete before this client has opened its event stream.
+        with st._lock:
+            info = st.sessions.get(session_id)
+            fields = info.title_fields() if info and info.channel == 'web' else {}
+        return InboundMessageOut(session_id=session_id, inbound_seq=inbound_seq, accepted=True, **fields)
 
     @app.get("/v1/inbound/next", response_model=InboundWorkItem)
     async def inbound_next(
@@ -1611,7 +1608,7 @@ def create_app(
         if session_id not in st.sessions:
             raise HTTPException(status_code=404, detail="session not found")
 
-        if ev.type in {"session_notification", "notification_ready"}:
+        if ev.type in {"session_notification", "notification_ready", "session_title_changed"}:
             raise HTTPException(status_code=400, detail="reserved supervisor event")
         transient = ev.type in {"stream_delta", "stream_end", "tool_call_delta"}
         # [tool-stream 2026-05-19] tool_call_delta 是实时展示事件，不写入 JSONL。
@@ -1689,6 +1686,7 @@ def create_app(
         registry = getattr(st._session_store, "_registry", {})
         with st._lock:
             items = list(st.sessions.items())
+            titles = {sid: si.title_fields() for sid, si in items if si.channel == 'web'}
             pending = notifications.pending_counts(st)
             running = notifications.running_sessions(st)
             reader = notifications.reader_key(getattr(request.state, "auth_user", None))
@@ -1707,7 +1705,9 @@ def create_app(
                 "conversation_key": si.conversation_key,
                 "channel": si.channel,
                 "parent_session_id": parent_sid,
+                "member_session": isinstance(raw, dict) and raw.get("member_session") is True,
                 "workspace_name": ws_name,
+                **titles.get(sid, {}),
                 **({"notification": notices[sid], "running": sid in running} if notices.get(sid) else {}),
                 "created_at": si.created_at.isoformat() if si.created_at else "",
                 "updated_at": si.updated_at.isoformat() if si.updated_at else "",
@@ -1730,9 +1730,27 @@ def create_app(
             raise HTTPException(status_code=400, detail="conversation_key is required")
         if not channel:
             channel = conv_key.split(":", 1)[0] if ":" in conv_key else "unknown"
-        with st._lock:
+        if 'entry_node_id' in body:
+            session_id = await resolve_entry(st.resolve_inbound_session, channel=channel,
+                                             conversation_key=conv_key, entry_node_id=body['entry_node_id'])
+        else:
             session_id = st.get_or_create_session(channel=channel, conversation_key=conv_key)
-        return {"session_id": session_id, "conversation_key": conv_key}
+        with st._lock:
+            info = st.sessions.get(session_id)
+            if info is None:
+                raise HTTPException(404, 'session not found')
+            return {"session_id": session_id, "conversation_key": conv_key,
+                    "entry_node_id": st.get_session_active_node(session_id)['node_id'],
+                    **(info.title_fields() if info.channel == 'web' else {})}
+
+    @app.put('/v1/sessions/{session_id}/title')
+    async def rename_session(session_id: str, request: Request, body: dict[str, Any] = Body(...)) -> dict[str, str]:
+        verify_admin_token(request)
+        title = body.get('title')
+        if not isinstance(title, str) or not title.strip():
+            raise HTTPException(422, '标题不能为空。')
+        return await resolve_entry(app.state.state.set_session_title, session_id=session_id,
+                                   title=title, source='manual')
 
     @app.delete("/v1/sessions/{session_id}")
     async def delete_session(session_id: str, request: Request) -> dict[str, Any]:
@@ -1801,12 +1819,14 @@ def create_app(
         # Capture the cursor BEFORE reading, never after a concurrent completion.
         with st._lock:
             entry = st._session_store._registry.get(session_id, {})
+            member_session = entry.get("member_session") is True
             cursor = (entry.get("notification") or {}).get("seq", 0) if not offset and not task_id else 0
         page, total, has_more = await asyncio.to_thread(
             st.session_history_page, session_id=session_id, limit=limit,
             offset=offset, task_id=task_id.strip() or None,
         )
         return {"messages": page, "total": total, "has_more": has_more,
+                **({"member_session": True} if member_session else {}),
                 **({"notification_seq": cursor} if limit and cursor and page else {})}
 
     @app.get("/v1/sessions/{session_id}/pending_approvals")
@@ -1822,14 +1842,14 @@ def create_app(
         return results
 
     @app.get("/v1/sessions/{session_id}/children")
-    async def session_children(session_id: str) -> list[dict[str, Any]]:
-        """Child sessions for a parent session, used by the web frontend refresh path."""
+    async def session_children(session_id: str, member_id: str = '') -> list[dict[str, Any]]:
+        """List direct children, or verify one member descendant for read-only navigation."""
         # [2026-06-03] Why: frontend childNodes is memory-only and cannot be rebuilt
         # from /history. How: expose the supervisor's durable child-session registry
         # through a small read-only endpoint. Purpose: page refresh restores child
         # status rows and can navigate to each child session's own /history stream.
         st: SupervisorState = app.state.state
-        return st.session_children(session_id=session_id)
+        return st.session_children(session_id=session_id, member_id=member_id)
 
     @app.post("/v1/sessions/{session_id}/cancel")
     async def session_cancel(session_id: str, request: Request) -> dict[str, Any]:
@@ -1938,18 +1958,16 @@ def create_app(
 
     @app.post("/v1/sessions/{session_id}/switch_node")
     async def session_switch_node(session_id: str, request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        """AI 或外部调用：设置/清除 session 级入口节点覆盖。"""
+        """显式切换会话后续消息使用的入口节点。"""
         verify_admin_token(request)
         st: SupervisorState = app.state.state
         cs: ConfigStore = app.state.config_store
-        target = str(body.get("target_node_id") or "").strip()
-        result = st.switch_session_node(session_id, target)
-        if result.get("ok") is False:
-            return result
-        route_session_id = str(result.get("session_id") or session_id or "").strip()
-        base = st.get_session_active_node(route_session_id)
-        enriched = _resolve_session_active_node_effective(st=st, cs=cs, session_id=route_session_id, base=base)
-        return {**result, **enriched, "target_node_id": enriched.get("node_id", result.get("target_node_id", ""))}
+        target = body.get('target_node_id')
+        if not isinstance(target, str) or not target.strip():
+            raise HTTPException(422, 'target_node_id is required')
+        result = await resolve_entry(st.switch_session_node, session_id=session_id, target_node_id=target)
+        result['node_id'] = result['target_node_id']
+        return _resolve_session_active_node_effective(st=st, cs=cs, session_id=session_id, base=result)
 
     @app.get("/v1/sessions/{session_id}/active_node")
     async def session_active_node(session_id: str) -> dict[str, Any]:
@@ -2687,7 +2705,8 @@ def create_app(
         async def _web_trailing_slash() -> _RR:
             return _RR("./web/")
 
-        app.mount("/web", StaticFiles(directory=str(web_dist), html=True), name="web")
+        web_files = _DesktopWebFiles if state.desktop_url else StaticFiles
+        app.mount("/web", web_files(directory=str(web_dist), html=True), name="web")
         web_mounted = True
         print(f"[web] 前端地址: http://{{host}}:{{port}}/web/", flush=True)
 
@@ -2712,7 +2731,8 @@ def create_app(
     # web 前端和 Discord adapter 从这里发现能力。How: 聚合 hook_registry 元数据
     # 与 routes face 的声明，PLUGIN_META 的 client 字段原样透传。
     @app.get("/v1/plugins")
-    async def list_registered_plugins() -> dict[str, Any]:
+    async def list_registered_plugins(response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
         routes_by_owner: dict[str, list[dict[str, Any]]] = {}
         routes_face = getattr(state, "routes_face", None)
         if routes_face is not None:

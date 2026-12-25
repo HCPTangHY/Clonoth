@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from engine.conversation_store import ConversationStore, Message, MessageType  # noqa: E402
-from supervisor.scheduler import SchedulerThread  # noqa: E402
+from supervisor.scheduler import SchedulerThread, load_schedules, save_schedules  # noqa: E402
 from supervisor.session import SessionMixin  # noqa: E402
 from supervisor.state import SupervisorState  # noqa: E402
 from supervisor.task_router import TaskRouterMixin  # noqa: E402
@@ -310,17 +310,61 @@ class SchedulerCatchupTests(unittest.TestCase):
     def test_once_schedule_fires_only_once_during_a_catchup_tick(self) -> None:
         thread = SchedulerThread(state=self.state, workspace_root=self.ws)
         fired: list[str] = []
-        thread._inject_inbound = lambda sid, *args, **kwargs: fired.append(sid)
-        thread._remove_schedule = lambda sid: None
+        def inject(sid, *args, **kwargs):
+            fired.append(sid)
+            return True
+        thread._inject_inbound = inject
         # 断点 5 分钟：旧实现会在同一份 snapshot 上把 "* * * * *" 的 once 打 5 次。
         thread._last_tick_minute = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=5)
         schedules = [{
             "id": "once_job", "cron": "* * * * *", "enabled": True, "once": True,
             "text": "ping", "conversation_key": "discord:9",
         }]
-        with patch("supervisor.scheduler.load_schedules", return_value=schedules):
-            thread._tick()
+        save_schedules(self.ws, schedules)
+        thread._tick()
         self.assertEqual(fired, ["once_job"], "catchup 快照内 once 只能触发一次")
+        self.assertEqual(load_schedules(self.ws), [])
+
+    def test_failed_delivery_keeps_once_message_until_success(self) -> None:
+        job = dict(id='reminder', cron='* * * * *', text='hello', once=True)
+        save_schedules(self.ws, [job])
+        self.state.resolve_inbound_session = SupervisorState.resolve_inbound_session.__get__(self.state)
+        self.state.validate_entry_node = SupervisorState.validate_entry_node.__get__(self.state)
+        self.state.workspace_root = self.ws
+        self.state.conversation_map = {}
+        self.state.sessions = {}
+        self.state._session_store = SimpleNamespace(is_member=lambda sid: False)
+        scheduler = SchedulerThread(state=self.state, workspace_root=self.ws)
+        scheduler._last_tick_minute = datetime.now(timezone.utc) - timedelta(minutes=4)
+        with self.assertLogs('supervisor.scheduler', 'ERROR') as logged:
+            scheduler._tick()
+        self.assertEqual(len(logged.output), 1)
+        self.assertIn('entry_node_id', logged.output[0])
+        self.assertEqual(load_schedules(self.ws), [job])
+        self.state.resolve_inbound_session = lambda **kw: 'bound'
+        self.state.eventlog = SimpleNamespace(append=lambda **kw: kw)
+        received = []
+        self.state.record_inbound_message_event = received.append
+        SchedulerThread(state=self.state, workspace_root=self.ws)._tick()
+        self.assertEqual(received[0]['payload']['text'], 'hello')
+        self.assertEqual(load_schedules(self.ws), [])
+
+    def test_once_script_disabled_before_launch_and_not_retried_after_failure(self) -> None:
+        job = dict(id='watch', cron='* * * * *', type='script', command='example', once=True)
+        def inline(*, target, args, **kw):
+            self.assertEqual(load_schedules(self.ws), [{**job, 'enabled': False}])
+            return SimpleNamespace(start=lambda: target(*args))
+        for rc, output, success in ((1, b'', False), (0, b'{"text":"message"}', False), (0, b'', True)):
+            with self.subTest(rc=rc, output=output), patch('supervisor.scheduler.threading.Thread', inline), \
+                    patch('supervisor.scheduler.subprocess.Popen') as launch:
+                save_schedules(self.ws, [job])
+                launch.return_value.returncode = rc
+                launch.return_value.communicate.return_value = (output, b'')
+                with patch.object(SchedulerThread, '_inject_inbound', return_value=False):
+                    SchedulerThread(state=self.state, workspace_root=self.ws)._tick()
+                    SchedulerThread(state=self.state, workspace_root=self.ws)._tick()
+                launch.assert_called_once()
+                self.assertEqual(load_schedules(self.ws), [] if success else [{**job, 'enabled': False}])
 
     def test_repeating_schedule_still_fires_each_catchup_minute(self) -> None:
         thread = SchedulerThread(state=self.state, workspace_root=self.ws)

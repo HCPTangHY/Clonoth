@@ -190,7 +190,7 @@ class AdminConfigRouteTests(unittest.TestCase):
         r = self.client.get("/v1/config?token=test-machine-token-xyz")
         self.assertEqual(r.status_code, 401)
 
-    def test_web_entry_uses_runtime_default_and_excludes_internal_nodes(self) -> None:
+    def test_web_entry_requires_client_selection_and_excludes_internal_nodes(self) -> None:
         from clonoth_runtime import load_yaml_dict
         from engine.faces import nodes
 
@@ -206,10 +206,8 @@ class AdminConfigRouteTests(unittest.TestCase):
         (node_dir / 'task.yaml').write_text('type: script\n', encoding='utf-8')
         (node_dir / 'broken.yaml').write_text('type: [', encoding='utf-8')
         runtime = self.ws / 'config/runtime.yaml'
-        self.assertEqual(self.client.get('/v1/config', headers=self.jwt_hdr).json()['default_entry_node_id'],
-                         'bootstrap.shell_orchestrator')
         runtime.write_text('routing:\n  entry_node_id: assistant\nshell:\n  entry_node_id: older\n', encoding='utf-8')
-        self.assertEqual(self.client.get('/v1/config', headers=self.jwt_hdr).json()['default_entry_node_id'], 'assistant')
+        self.assertNotIn('default_entry_node_id', self.client.get('/v1/config', headers=self.jwt_hdr).json())
         with patch.dict(nodes._DECLS, {'ide.goal_reviewer': {'data': reviewer, 'owner': 'ide', 'path': ''}}, clear=True):
             response = self.client.get('/v1/admin/config/nodes', headers=self.jwt_hdr)
             self.assertEqual(response.status_code, 200, response.text)
@@ -217,21 +215,91 @@ class AdminConfigRouteTests(unittest.TestCase):
             self.assertTrue(rows['assistant'])
             self.assertFalse(rows['task'])
             self.assertFalse(rows['broken'])
-            for name in ('ide.goal_reviewer', '_worker', 'system.hidden', 'hidden', 'one_way'):
+            self.assertTrue(rows['one_way'])
+            for name in ('ide.goal_reviewer', '_worker', 'system.hidden', 'hidden'):
                 self.assertFalse(rows[name], name)
                 self.assertFalse(self.st._is_switchable_entry_node(name), name)
-            sent = self.client.post('/v1/inbound', headers=self.jwt_hdr, json={
-                'channel': 'web', 'user_input': True, 'conversation_key': 'web:entry',
-                'message_id': 'first', 'text': 'hello', 'use_branch': False,
-            })
+            body = dict(channel='web', user_input=True, conversation_key='web:entry',
+                        message_id='first', text='hello', use_branch=False)
+            for target in (None, ' ', 'unknown', 'hidden', 'task', 'system.hidden', '../outside'):
+                rejected = self.client.post('/v1/inbound', headers=self.jwt_hdr, json={**body, 'entry_node_id': target})
+                self.assertEqual(rejected.status_code, 422, rejected.text)
+            self.assertNotIn('web:entry', self.st.conversation_map)
+            sent = self.client.post('/v1/inbound', headers=self.jwt_hdr, json={**body, 'entry_node_id': 'assistant'})
             self.assertEqual(sent.status_code, 200, sent.text)
             sid = sent.json()['session_id']
             self.assertEqual(self.st.sessions[sid].entry_node_id, 'assistant')
             self.assertEqual(self.st.get_session_active_node(sid)['node_id'], 'assistant')
 
-    def test_legacy_entry_setting_is_not_masked_by_runtime_defaults(self) -> None:
-        (self.ws / 'config/runtime.yaml').write_text('shell:\n  entry_node_id: custom\n', encoding='utf-8')
-        self.assertEqual(self.st._default_entry_node(), 'custom')
+    def test_discord_entry_survives_switch_restart_and_repeated_hint(self) -> None:
+        from supervisor.eventlog import EventLog
+        from supervisor.state import SupervisorState
+        from supervisor.scheduler import SchedulerThread
+
+        nodes = self.ws / 'config/nodes'
+        for node in ('main', 'other'):
+            (nodes / f'{node}.yaml').write_text(f'id: {node}\ntype: ai\ncontrol_tools: none\n')
+        body = dict(channel='discord', conversation_key='discord:123', text='hello', use_branch=False)
+        def send(**params):
+            return self.client.post('/v1/inbound', headers=self.machine_hdr, json={**body, **params})
+        # A historical or pre-created session has no binding until the first submission.
+        sid = self.st.get_or_create_session(channel='discord', conversation_key='discord:123')
+        url = f'/v1/sessions/{sid}/switch_node'
+        def switch(node):
+            return self.client.post(url, headers=self.machine_hdr, json={'target_node_id': node})
+        self.assertEqual(self.st.get_session_active_node(sid)['node_id'], '')
+        self.assertEqual(send(entry_node_id='main').json()['session_id'], sid)
+        self.assertEqual(self.st.sessions[sid].entry_node_id, 'main')
+        for target in ('', '  ', None, 'absent', '../main', ['main']):
+            self.assertEqual(switch(target).status_code, 422)
+        with patch.object(self.st._session_store, '_flush', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                self.st.switch_session_node(sid, 'other')
+        self.assertEqual(self.st.sessions[sid].entry_node_id, 'main')
+        self.assertEqual(self.st._session_store._registry[sid]['entry_node_id'], 'main')
+        self.assertEqual(switch('other').json()['target_node_id'], 'other')
+        self.st = SupervisorState(workspace_root=self.ws, policy=self.st.policy,
+                                  eventlog=EventLog(self.ws / 'data/events.jsonl', 'after'))
+        self.app.state.state = self.st
+        self.assertEqual(self.st.get_session_active_node(sid), {'session_id': sid, 'node_id': 'other'})
+        for hint in ('main', None, 'removed'):
+            self.assertEqual(send(entry_node_id=hint).status_code, 200)
+            task = self.st.tasks[self.st._task_order[-1]]
+            self.assertEqual(task.node_id, 'other')
+            self.assertEqual(task.input['instruction'], 'hello')
+            self.assertNotIn('switched_from', task.input)
+            self.assertNotIn('switched_from', task.input['task_context'])
+        (nodes / 'other.yaml').unlink()
+        count = len(self.st.eventlog.events)
+        self.assertEqual(send(entry_node_id='main').status_code, 422)
+        self.assertEqual(len(self.st.eventlog.events), count)
+        self.assertEqual(switch('main').status_code, 200)
+        scheduler = SchedulerThread(state=self.st, workspace_root=self.ws)
+        scheduler._inject_inbound('job', 'tick', 'discord:123')
+        self.assertEqual(self.st.tasks[self.st._task_order[-1]].node_id, 'main')
+        scheduler._inject_inbound('job', 'tick', 'scheduler:new')
+        self.assertNotIn('scheduler:new', self.st.conversation_map)
+        scheduler._inject_inbound('job', 'tick', 'scheduler:new', 'main')
+        self.assertIn('scheduler:new', self.st.conversation_map)
+
+    def test_simultaneous_initial_submissions_share_one_binding(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        import json
+
+        for name in ('first', 'second'):
+            (self.ws / f'config/nodes/{name}.yaml').write_text(f'id: {name}\ntype: ai\n')
+        barrier = Barrier(2, timeout=10)
+        def submit(node):
+            barrier.wait()
+            return self.st.resolve_inbound_session(channel='discord', conversation_key='discord:race', entry_node_id=node)
+        with ThreadPoolExecutor(2) as pool:
+            sid, other = pool.map(submit, ('first', 'second'))
+        self.assertEqual(sid, other)
+        chosen = self.st.get_session_active_node(sid)['node_id']
+        self.assertIn(chosen, ('first', 'second'))
+        self.assertEqual(json.loads((self.ws / 'data/sessions.json').read_text())[sid]['entry_node_id'], chosen)
+        self.assertEqual(sum(e['type'] == 'session_created' for e in self.st.eventlog.events), 1)
 
     def test_config_public_reflects_active_non_openai_provider(self) -> None:
         r_pub = self.client.get("/v1/config", headers=self.jwt_hdr)
@@ -275,6 +343,7 @@ class AdminConfigRouteTests(unittest.TestCase):
             403,
         )
 
+        (self.ws / 'config/nodes/main.yaml').write_text('id: main\ntype: ai\n')
         good_yaml = (
             "schedules:\n"
             "- id: legit_watch\n"
@@ -283,6 +352,7 @@ class AdminConfigRouteTests(unittest.TestCase):
             "  command: python3 /opt/safe.py\n"
             "  enabled: true\n"
             "- id: daily_ping\n"
+            "  entry_node_id: main\n"
             "  cron: '0 9 * * *'\n"
             "  type: message\n"
             "  text: 'hello'\n"
@@ -291,6 +361,24 @@ class AdminConfigRouteTests(unittest.TestCase):
             self.client.put("/v1/admin/config/schedules/raw", headers=self.jwt_hdr, json={"content": good_yaml}).status_code,
             200,
         )
+
+    def test_scheduled_message_requires_a_binding_only_when_enabled(self) -> None:
+        url = '/v1/admin/config/schedules/raw'
+        def save(extra):
+            raw = "schedules:\n- id: reminder\n  cron: '* * * * *'\n  text: hello\n" + extra
+            return self.client.put(url, headers=self.jwt_hdr, json={'content': raw})
+
+        self.assertEqual(save('  enabled: false\n').status_code, 200)
+        saved = (self.ws / 'data/schedules.yaml').read_bytes()
+        rejected = save('')
+        self.assertEqual(rejected.status_code, 422)
+        self.assertIn('entry_node_id', rejected.text)
+        self.assertEqual(save('  entry_node_id: missing\n').status_code, 422)
+        self.assertEqual((self.ws / 'data/schedules.yaml').read_bytes(), saved)
+        self.assertNotIn('scheduler:reminder', self.st.conversation_map)
+        (self.ws / 'config/nodes/main.yaml').write_text('id: main\ntype: ai\n')
+        self.st.get_or_create_session(channel='web', conversation_key='web:bound', entry_node_id='main')
+        self.assertEqual(save('  conversation_key: web:bound\n').status_code, 200)
 
     def test_runtime_rejects_a_stale_window_without_resetting_saved_parameters(self) -> None:
         from clonoth_runtime import load_runtime_config

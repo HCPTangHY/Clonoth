@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import stat
 import subprocess
@@ -147,16 +146,12 @@ class DeployBootstrapTests(unittest.TestCase):
                 )
                 self.assertEqual(r.status_code, 422, r.text)
                 self.assertIn("Unknown provider 'gemini'", r.json()["detail"])
-                events = [
-                    json.loads(line)
-                    for line in (self.ws / "data" / "events.jsonl").read_text(encoding="utf-8").splitlines()
-                    if line.strip()
-                ]
-                self.assertEqual([e for e in events if e.get("type") == "inbound_message"], [])
+                self.assertFalse(any(e['type'] == 'inbound_message' for e in evlog.events))
+                self.assertNotIn('web:test-bad-provider', st.conversation_map)
 
-                # Dispatch inbound targeting good_openai is NOT blocked by a stale session override
-                sess_id = st.get_or_create_session(channel="web", conversation_key="web:test-bad-provider")
-                st.session_entry_overrides[sess_id] = "bad_gemini"
+                # An explicit dispatch target is independent of a stale session binding.
+                sess_id = st.get_or_create_session(channel="web", conversation_key="web:test-bad-provider",
+                                                   entry_node_id="bad_gemini")
                 r_ok = client.post(
                     "/v1/inbound",
                     headers=hdr,

@@ -165,7 +165,7 @@ def test_closed_system_history_cleans_late_terminal_and_boot_only_own_history(ru
 def test_evidence_owner_budget_isolated_and_total_limited(runtime):
     rt, state, sid = runtime
     tid, execution = claimed(runtime)
-    other_sid = state.get_or_create_session(channel='web', conversation_key='other')
+    other_sid = state.get_or_create_session(channel='web', conversation_key='other', entry_node_id='main')
     other = rt.submit_input(other_sid, 'other', 'other')['task_id']
     # One exhausted session must not consume another session's quota.
     rt._evidence[tid] = [{'content': 'x' * 2_000_000}]

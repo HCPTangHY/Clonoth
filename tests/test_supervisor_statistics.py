@@ -142,6 +142,12 @@ def test_retry_discards_live_usage_from_rolled_back_turn(web):
     endpoint = web.api + '/context_window'
     with patch.object(web.state, '_is_switchable_entry_node', return_value=True):
         assert web.client.get(endpoint).json()['effective_tokens'] == 60
+        assert web.client.post(web.api + '/retry', json={'message_id': 'retry'}).status_code == 422
+        assert len(web.store.load(web.sid)) == 4
+        nodes = web.root / 'config/nodes'
+        nodes.mkdir(parents=True, exist_ok=True)
+        (nodes / 'main.yaml').write_text('id: main\ntype: ai\n')
+        assert web.client.post(web.api + '/switch_node', json={'target_node_id': 'main'}).is_success
         retry = web.client.post(web.api + '/retry', json={'message_id': 'retry'})
         assert retry.json()['truncated_messages'] == 2
         assert web.client.get(endpoint).json()['effective_tokens'] == 14

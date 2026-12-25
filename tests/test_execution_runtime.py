@@ -18,9 +18,8 @@ def runtime(tmp_path):
     with patch('supervisor.state.auto_discover_and_register', return_value={}), patch('engine.hooks.loader.load_external_plugins', return_value=0):
         state = SupervisorState(workspace_root=tmp_path,
             eventlog=EventLog(tmp_path / 'data' / 'events.jsonl', run_id='boot'), policy=SimpleNamespace())
-    state._default_entry_node = lambda: 'main'
     state._maybe_trigger_turn_summary_locked = lambda task: None
-    sid = state.get_or_create_session(channel='web', conversation_key='web:runtime')
+    sid = state.get_or_create_session(channel='web', conversation_key='web:runtime', entry_node_id='main')
     return state.execution_runtime, state, sid
 
 
@@ -35,6 +34,78 @@ def claimed(runtime):
 def finish(state, tid, execution):
     return state.complete_task(task_id=tid, worker_id='worker', execution_id=execution,
         result={'action': 'finish', 'result': {'text': 'done'}})
+
+
+def test_unbound_input_has_no_side_effects_and_can_retry(runtime):
+    rt, state, _ = runtime
+    sid = state.get_or_create_session(channel='web', conversation_key='web:empty')
+    count = len(state.eventlog.events)
+    with patch.object(rt, '_save') as save, pytest.raises(ValueError, match='entry_node_id'):
+        rt.submit_input(sid, 'work', 'first')
+    save.assert_not_called()
+    assert len(state.eventlog.events) == count and not rt._requests and not state.tasks
+    state.get_or_create_session(channel='web', conversation_key='web:empty', entry_node_id='main')
+    entry = rt.submit_input(sid, 'work', 'first')
+    assert state.tasks[entry['task_id']].node_id == 'main'
+
+
+@pytest.mark.parametrize('bound', ['', 'other'])
+def test_callback_uses_current_binding_or_same_session_origin_without_rebinding(runtime, bound):
+    rt, state, _ = runtime
+    sid = state.get_or_create_session(channel='web', conversation_key='web:callback')
+    origin = state._create_task_from_hook_locked(session_id=sid, node_id='main')
+    claim = state.assign_next_task(worker_id='worker')
+    finish(state, origin.task_id, claim['execution_id'])
+    if bound:
+        state.get_or_create_session(channel='web', conversation_key='web:callback', entry_node_id=bound)
+    result = rt.queue_result(delivery_id='d', work_id='', origin_task_id=origin.task_id, session_id=sid, text='done')
+    assert state.tasks[result['task_id']].node_id == (bound or 'main')
+    assert state.sessions[sid].entry_node_id == bound
+    assert state._session_store._registry[sid]['entry_node_id'] == bound
+
+
+def test_verified_async_owner_survives_origin_eviction_without_rebinding(runtime):
+    rt, state, _ = runtime
+    sid = state.get_or_create_session(channel='agent', conversation_key='agent:unbound')
+    origin = state._create_task_from_hook_locked(session_id=sid, node_id='main')
+    claim = state.assign_next_task(worker_id='worker')
+    ack = state.register_async_tool(dict(async_id='work', task_id=origin.task_id, session_id=sid,
+                                         worker_id='worker', node_id='untrusted', execution_id=claim['execution_id']))
+    assert ack['ok']
+    finish(state, origin.task_id, claim['execution_id'])
+    del state.tasks[origin.task_id]
+    rt._save()
+    assert origin.task_id not in rt._tasks
+    assert json.loads(rt._path.read_text())['work']['work']['callback_node_id'] == 'main'
+    result = rt.queue_result(delivery_id='work:result', work_id='work', origin_task_id=origin.task_id,
+                             session_id=sid, text='done', target_generation=ack['target_generation'])
+    assert state.tasks[result['task_id']].node_id == 'main'
+    assert not state.sessions[sid].entry_node_id
+    assert not state._session_store._registry[sid]['entry_node_id']
+
+
+def test_callback_does_not_borrow_unverified_owner_or_another_session(runtime):
+    rt, state, _ = runtime
+    sid = state.get_or_create_session(channel='agent', conversation_key='agent:empty')
+    state._async_tools['work'] = dict(task_id='origin', session_id='different', target_generation=1,
+                                      callback_node_id='main')
+    params = dict(delivery_id='work:result', work_id='work', origin_task_id='origin',
+                  session_id=sid, text='done', metadata={'caller_node_id': 'main'})
+    count = len(state.eventlog.events)
+    assert not rt.queue_result(**params)['ok']
+    assert not rt.queue_result(**params)['ok']
+    assert len(state.eventlog.events) == count and not state.sessions[sid].entry_node_id
+
+
+def test_unbound_callback_rejects_unrelated_origin_before_inbound(runtime):
+    rt, state, _ = runtime
+    tid, execution = claimed(runtime)
+    finish(state, tid, execution)
+    sid = state.get_or_create_session(channel='web', conversation_key='web:empty')
+    count = len(state.eventlog.events)
+    result = rt.queue_result(delivery_id='d', work_id='', origin_task_id=tid, session_id=sid, text='done')
+    assert not result['ok'] and rt._receipts['d']['status'] == 'lost'
+    assert len(state.eventlog.events) == count and not state.sessions[sid].entry_node_id
 
 
 def test_complete_and_heartbeat_identity(runtime):

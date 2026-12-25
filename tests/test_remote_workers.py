@@ -36,9 +36,8 @@ def app_case(tmp_path, monkeypatch):
     shutil.copytree(Path(__file__).resolve().parents[1] / 'config/nodes', tmp_path / 'config/nodes')
     state = SupervisorState(workspace_root=tmp_path, eventlog=EventLog(tmp_path / 'data/events.jsonl', run_id='worker'),
                             policy=SimpleNamespace())
-    state._default_entry_node = lambda: 'bootstrap.coder'
     app = create_app(state=state, process_manager=None, config_store=ConfigStore(path=tmp_path / 'data/config.yaml'))
-    sid = state.get_or_create_session(channel='web', conversation_key='web:worker')
+    sid = state.get_or_create_session(channel='web', conversation_key='web:worker', entry_node_id='bootstrap.coder')
     tid = state.execution_runtime.submit_input(sid, 'work', 'first')['task_id']
     assert state.assign_next_task(worker_id='engine')['task_id'] == tid
     task = state.tasks[tid]

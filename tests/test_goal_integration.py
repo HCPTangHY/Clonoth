@@ -29,9 +29,8 @@ def case(tmp_path):
         state = SupervisorState(workspace_root=tmp_path,
                                 eventlog=EventLog(tmp_path / 'data' / 'events.jsonl', run_id='boot-test'),
                                 policy=SimpleNamespace())
-    state._default_entry_node = lambda: 'main'
     state._maybe_trigger_turn_summary_locked = lambda task: None
-    sid = state.get_or_create_session(channel='web', conversation_key='web:test')
+    sid = state.get_or_create_session(channel='web', conversation_key='web:test', entry_node_id='main')
     hooks = HookRegistry()
     ctx = EngineContext(hooks=hooks)
     ctx.contributions.mount('nodes', PluginNodesFace())

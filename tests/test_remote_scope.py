@@ -30,8 +30,7 @@ def test_policy_follows_live_task_and_persists_on_parent(tmp_path, monkeypatch):
     shutil.copytree(ROOT / "config/nodes", tmp_path / "config/nodes")
     state = SupervisorState(workspace_root=tmp_path, eventlog=EventLog(tmp_path / "data/events.jsonl", run_id="rw"),
                             policy=SimpleNamespace())
-    state._default_entry_node = lambda: "bootstrap.coder"
-    sid = state.get_or_create_session(channel="web", conversation_key="web:rw")
+    sid = state.get_or_create_session(channel="web", conversation_key="web:rw", entry_node_id="bootstrap.coder")
     other = state.get_or_create_session(channel="web", conversation_key="web:other")
     with pytest.raises(ValueError):
         state.get_session_remote_worker_override("missing")

@@ -53,7 +53,7 @@ def _task(task_id, session_id, status=TaskStatus.running, **input_data):
 
 
 def _session(sid, conv="discord:1"):
-    return SimpleNamespace(session_id=sid, conversation_key=conv, channel="discord")
+    return SimpleNamespace(session_id=sid, conversation_key=conv, channel="discord", entry_node_id="entry_" + sid)
 
 
 class _EventLog:
@@ -196,6 +196,7 @@ class AsyncDispatchCallbackTests(_CallbackBase):
 
         self.assertEqual(len(self.state.inbound_payloads), 1)
         payload = self.state.inbound_payloads[0]
+        self.assertEqual(payload["entry_node_id"], "entry_" + self.main)
         self.assertEqual(payload["text"], "child two", "inbound body stays raw")
         self.assertEqual(payload["message_type"], "dispatch_result")
         self.assertEqual(payload["child_task_id"], "child2")
@@ -335,6 +336,7 @@ class CallbackIsolationTests(_CallbackBase):
         self.assertEqual(self.state.inbound_payloads[0]["text"], "leak")
         self.assertFalse(self._preempt()["preempted"])
         self.assertEqual(self.state.inbound_payloads[0]["conversation_key"], "discord:2")
+        self.assertEqual(self.state.inbound_payloads[0]["entry_node_id"], "entry_" + self.other)
 
     def test_branch_task_is_not_preempted_from_the_parent_session(self):
         branch_task = _task(

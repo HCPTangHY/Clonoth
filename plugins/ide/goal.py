@@ -303,6 +303,8 @@ class GoalService:
                 return self.read(sid)
             if current["revision"] != expected:
                 raise HTTPException(409, "Goal 已更新，请重新读取后修改。")
+            if action in {"create", "submit", "start", "resume"} and not info["node_id"].strip():
+                raise HTTPException(409, "请先为当前会话选择入口节点，再启动 Goal。")
             if current.get("_create_cleanup") is not None:
                 if action not in {"resume", "clear", "pause"}:
                     raise HTTPException(503, "旧 Goal 专属记录尚未清理，请检查后明确恢复或清除。")

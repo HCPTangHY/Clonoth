@@ -91,17 +91,10 @@ class RunnerNodeTests(unittest.TestCase):
         user.unlink()
         self.assertEqual(runner._load_cached_node_info(self.root, 'example')['name'], 'builtin')
 
-    def test_switch_discovery_normalizes_local_ids_and_filters_one_way_nodes(self):
-        self.write('config/nodes/example.yaml', 'name: original\n')
-        self.write('config/nodes/example.local.yaml', 'name: local\n')
-        self.write('config/nodes/oneway.yaml', 'control_tools: [finish]\n')
-        self.write('config/nodes/disabled.yaml', 'switchable: false\n')
-        self.write('config/nodes/system.internal.yaml', 'name: internal\n')
-        self.write('config/nodes/broken.yaml', 'provider: missing-test-provider\n')
-        with patch.object(runner._plugin_nodes, 'iter_declared_nodes', return_value=[]), \
-                self.assertLogs('engine.runner', level='WARNING'):
-            nodes = runner._discover_switchable_nodes(self.root, '')
-        self.assertEqual(nodes, [{'id': 'example', 'name': 'local', 'description': 'local'}])
+    def test_legacy_switch_snapshot_is_still_readable(self):
+        record = '[Tool call history record: switch_node was executed with args: {"target": "coder"}]'
+        history = [{'role': 'assistant', 'content': 'before\n' + record}]
+        self.assertEqual(runner._strip_trailing_pseudo_call(history), [{'role': 'assistant', 'content': 'before'}])
 
     def test_plugin_metadata_uses_declared_source_or_inline_version(self):
         path = self.write('plugin/example.yaml', 'name: plugin\n')
@@ -195,7 +188,6 @@ class RunnerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 }}}}), \
                 patch.object(runner, 'load_yaml_dict', return_value=config), \
                 patch.object(runner, '_collect_node_info', return_value=[]), \
-                patch.object(runner, '_discover_switchable_nodes', return_value=[]), \
                 patch.object(runner, '_instantiate_provider', side_effect=instantiate), \
                 patch.object(runner, 'run_ai_node', side_effect=ai), \
                 patch.object(runner, 'get_bus', return_value=SimpleNamespace(enabled=False)), \

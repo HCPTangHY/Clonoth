@@ -1,0 +1,81 @@
+"""Opt in by renaming to switch_node.py and reloading external tools."""
+import json
+import os
+from pathlib import Path
+import sys
+
+import httpx
+
+SPEC = {
+    "name": "switch_node",
+    "description": "仅在用户明确要求并指定目标节点时切换当前主会话的后续入口。当前任务继续执行；没有恢复默认操作。",
+    "input_schema": {
+        "type": "object",
+        "properties": {"target": {"type": "string", "minLength": 1, "description": "目标节点 ID"}},
+        "required": ["target"],
+        "additionalProperties": False,
+    },
+}
+TIMEOUT_SEC = 30
+
+
+def switch(client, args):
+    if not isinstance(args, dict) or set(args) != {"target"} or not isinstance(args["target"], str):
+        raise ValueError("仅接受明确的 target 节点 ID")
+    target = args["target"].strip()
+    if not target:
+        raise ValueError("target 不能为空")
+    sid = os.environ.get("CLONOTH_SESSION_ID", "").strip()
+    tid = os.environ.get("CLONOTH_TASK_ID", "").strip()
+    if not sid or not tid:
+        raise ValueError("缺少当前会话或任务身份")
+    path = f"/v1/sessions/{sid}"
+    tasks = client.get(path + "/running_tasks").raise_for_status().json()["tasks"]
+    task = next((t for t in tasks if t.get("task_id") == tid), None)
+    if (not task or task.get("status") != "running" or task.get("is_user_entry") is not True
+            or task.get("caller_task_id") or task.get("node_id", "").startswith("system.")
+            or task.get("branch_session_id") not in ("", sid)):
+        raise ValueError("只有正在执行的用户入口任务可以切换会话节点")
+
+    # A detached dispatch can also have no caller. Require the original user inbound,
+    # and let Supervisor resolve the runtime branch, never a model-supplied session.
+    parent = task.get("parent_session_id") or sid
+    seq = task.get("source_inbound_seq")
+    if not seq:
+        raise ValueError("无法确认原始用户消息")
+    events = client.get(f"/v1/sessions/{parent}/events",
+                        params={"after_seq": seq - 1, "limit": 1}).raise_for_status().json()
+    event = events[0] if events else {}
+    if event.get("seq") != seq or event.get("type") != "inbound_message" or event.get("session_id") != parent:
+        raise ValueError("无法确认原始用户消息")
+    payload = event["payload"]
+    if (payload.get("dispatch_origin") or payload.get("_system_task") or payload.get("schedule_id")
+            or payload.get("conversation_key", "").startswith("agent:")):
+        raise ValueError("子任务、系统任务或定时任务不能切换会话节点")
+
+    result = client.post(path + "/switch_node", json={"target_node_id": target}).raise_for_status().json()
+    if result.get("ok") is not True or result.get("session_id") != parent or result.get("node_id") != target:
+        raise ValueError("切换未确认，请核对会话入口")
+    active = client.get(path + "/active_node").raise_for_status().json()
+    if active.get("node_id") != target or active.get("session_id", parent) != parent:
+        raise ValueError("会话入口与目标不一致，请核对后重试")
+    return f"后续消息将使用节点 {target}，当前任务继续执行。"
+
+
+if __name__ == "__main__":
+    try:
+        args = json.load(sys.stdin)
+        root = Path(os.environ.get("CLONOTH_WORKSPACE") or Path(__file__).resolve().parent.parent)
+        token = os.environ.get("CLONOTH_ADMIN_TOKEN", "").strip()
+        if not token:
+            token = (root / "data" / ".admin_token").read_text(encoding="utf-8").strip()
+        if not token:
+            raise ValueError("缺少 Supervisor 授权")
+        url = os.environ.get("CLONOTH_SUPERVISOR_URL") or "http://127.0.0.1:8765"
+        with httpx.Client(base_url=url, headers={"Authorization": f"Bearer {token}"}, timeout=5) as client:
+            text = switch(client, args)
+    except Exception as exc:
+        error = str(exc) if type(exc) is ValueError else f"切换未确认，请核对会话入口（{type(exc).__name__}）"
+        print(json.dumps({"ok": False, "error": error, "data": {"result": error}}, ensure_ascii=False))
+        sys.exit(1)
+    print(json.dumps({"ok": True, "data": {"result": text}}, ensure_ascii=False))

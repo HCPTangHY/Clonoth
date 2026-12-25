@@ -48,7 +48,6 @@ RESERVED_TOOL_NAMES = {
     "ask",
     "intermediate_reply",
     "compact_context",
-    "switch_node",
     # Retired public names stay unavailable to script tools; no aliases are installed.
     "create_or_update_tool",
     "reload_tools",

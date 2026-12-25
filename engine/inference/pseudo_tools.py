@@ -19,7 +19,6 @@ _PSEUDO_TOOL_NAMES = frozenset({
     "finish",
     "ask",
     "intermediate_reply",
-    "switch_node",
     "compact_context",
     "spawn_worker",
     "manage_workers",
@@ -586,56 +585,6 @@ def _manage_workers_spec() -> dict:
     }
 
 
-def _switch_node_spec(targets: list[str], switch_info: list[dict[str, str]] | None = None, *, current_node_id: str = "", current_node_name: str = "") -> dict:
-    """构建 switch_node 伪工具定义——切换 session 的对话节点。"""
-    desc_parts = [
-        "Switch the conversation's dialogue node. The current node finishes on call; the user's next message is handled by the target node.",
-        "",
-        "When to use:",
-        "- The user explicitly asks to switch to a node (e.g. 'switch to the coding node')",
-        "- The current node is insufficient and another node should take over the conversation",
-        "",
-        "Notes:",
-        "- The current node terminates immediately after the call; no further tool calls run",
-        "- The target node can see the prior conversation history",
-        "- Passing an empty string as target restores the default entry node",
-    ]
-    if switch_info:
-        desc_parts.append("")
-        desc_parts.append("Switchable nodes:")
-        for info in switch_info:
-            desc_parts.append(f"- {info.get('name', info['id'])} ({info['id']}): {info.get('description', '')}")
-    enum_targets: list[str] = []
-    for raw_target in targets:
-        target = str(raw_target or "").strip()
-        if target and target not in enum_targets:
-            enum_targets.append(target)
-    target_prop: dict = {
-        "type": "string",
-        "description": "Target node ID. Pass an empty string to restore the default entry node.",
-    }
-    if enum_targets:
-        target_prop["enum"] = enum_targets
-    return {
-        "type": "function",
-        "function": {
-            "name": "switch_node",
-            "description": "\n".join(desc_parts),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "target": target_prop,
-                    "text": {
-                        "type": "string",
-                        "description": "Reply text for the user (e.g. 'Switched to the coding node').",
-                    },
-                },
-                "required": ["target", "text"],
-            },
-        },
-    }
-
-
 # ---------------------------------------------------------------------------
 #  工具 spec 相关
 # ---------------------------------------------------------------------------
@@ -1093,8 +1042,6 @@ def build_node_tool_specs(
     registry: Any,
     node: "Node",
     downstream_info: list[dict[str, str]] | None = None,
-    switch_info: list[dict[str, str]] | None = None,
-    task_context: dict[str, Any] | None = None,
     has_active_children: bool = False,
     remote_scope: dict[str, str] | None = None,
 ) -> tuple[set[str], list[dict]]:
@@ -1151,15 +1098,6 @@ def build_node_tool_specs(
     if delegate_targets and _ctl("dispatch_to"):
         # Register a single unified dispatch_to tool with dynamic node descriptions and target enum.
         openai_tools.append(_dispatch_to_spec(delegate_targets, downstream_info))
-
-    # switch_node 仅对非系统节点注入（系统节点如 memory_extractor 不应切换入口）
-    _is_system_task = bool((task_context or {}).get("is_system_task"))
-    if not _is_system_task and _ctl("switch_node"):
-        _sw_targets = [info["id"] for info in (switch_info or [])]
-        openai_tools.append(_switch_node_spec(
-            _sw_targets, switch_info,
-            current_node_id=node.id, current_node_name=node.name,
-        ))
 
     # hybrid 模式下不注入 finish 工具：free prose 即隐式 finish。tool_only 模式下保留。
     _output_mode = getattr(node, 'output_mode', 'hybrid')

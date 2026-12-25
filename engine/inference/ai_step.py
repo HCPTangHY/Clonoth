@@ -300,7 +300,7 @@ async def _handle_tool_calls_inner(ls: _LoopState, resp, step: int) -> TaskActio
     # 在 Fix 2（JSON 自由正文反向包装为 reply）后尤其危险——
     # 例如“委派工具 + 自由正文”会被吞掉委派，只留 reply。
     # 现改为按 LLM 输出顺序收集所有伪工具，后续按序处理，
-    # 遇到返回 TaskAction 的（finish / switch_node / dispatch 等）立即退出循环，
+    # 遇到返回 TaskAction 的（finish / dispatch 等）立即退出循环，
     # 返回 None 的（reply / compact_context / preempt_task）继续执行下一个。
     pseudo_calls: list = []
     real_tool_calls: list[dict[str, Any]] = []
@@ -338,9 +338,6 @@ async def _handle_tool_calls_inner(ls: _LoopState, resp, step: int) -> TaskActio
         # to pseudo_handlers without accepting removed aggregate dispatch tools.
         if _is_pseudo_tool_name(tc.name):
             # [fix 2026-09-03] 伪工具同样要做授权校验：只放行本轮实际注入的伪工具。
-            # Why: switch_node 此前仅按静态名称放行，未注入该工具的系统节点
-            # （如 system.turn_summarizer 摘要的日志里含有 switch_node 调用）可能
-            # 幻觉出同名调用并被直接执行，导致 session 入口节点被乱切换。
             if ls.allowed_pseudo_tools is not None and tc.name not in ls.allowed_pseudo_tools:
                 _reject_unauthorized(tc)
                 continue
@@ -1465,7 +1462,6 @@ async def run_ai_node(
     context_ref: str = "",
     resume_data: dict[str, Any] | None = None,
     downstream_info: list[dict[str, str]] | None = None,
-    switch_info: list[dict[str, str]] | None = None,
     attachments: list[dict[str, Any]] | None = None,
 ) -> TaskAction:
     # Phase 3 Hook System：每次进入 AI 节点都注册内置 handler。
@@ -1556,7 +1552,7 @@ async def run_ai_node(
             "[Sub-agent Worker Task]\n"
             "You are running as an isolated background worker sub-agent forked from the parent session to execute a specific bounded task.\n"
             "- Focus strictly on completing the task below and return your factual findings/results directly.\n"
-            "- Do NOT roleplay as the chat persona or call switch_node; return only task-relevant results.\n\n"
+            "- Do NOT roleplay as the chat persona; return only task-relevant results.\n\n"
             f"Task Instruction:\n{instruction}"
         )
         if attachments:
@@ -1656,16 +1652,15 @@ async def run_ai_node(
     base_prompt = ""
     _allowed_real_tools, _node_openai_tools = build_node_tool_specs(
         registry=registry, node=node,
-        downstream_info=downstream_info, switch_info=switch_info,
-        task_context=rctx.task_context,
+        downstream_info=downstream_info,
         has_active_children=False,
     )
     if _cache_warm_fork_tools is not None:
         # Keep the exact same tools array in the API payload to preserve 100% of parent's Prefix KV Cache,
-        # while enforcing the worker node's authorization set (and blocking switch_node/dispatch_to).
+        # while enforcing the worker node's authorization set (and blocking dispatch_to).
         scoped_names = {spec["name"] for spec in registry.list_specs() if (spec.get("remote") or {}).get("scoped")}
         openai_tools = [t for t in _cache_warm_fork_tools if (t.get("function") or {}).get("name") not in scoped_names]
-        _allowed_pseudo_tools = allowed_pseudo_names(_node_openai_tools, node) - {"switch_node", "dispatch_to"}
+        _allowed_pseudo_tools = allowed_pseudo_names(_node_openai_tools, node) - {"dispatch_to"}
     else:
         openai_tools = _node_openai_tools
         _allowed_pseudo_tools = allowed_pseudo_names(openai_tools, node)

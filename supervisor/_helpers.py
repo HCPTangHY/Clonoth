@@ -16,10 +16,7 @@ class SessionInfo:
     conversation_key: str
     created_at: datetime
     updated_at: datetime
-    # Why: inbound routing needs the session's own entry node after supervisor
-    # restarts clear volatile overrides. How: store the selected node on the
-    # shared SessionInfo object. Purpose: callers can persist and restore the
-    # per-session default without changing existing constructor call sites.
+    # Empty until a client selects an entry. Only an explicit switch can replace it.
     entry_node_id: str = ""
     # [AutoC 2026-06-01] Why: a running conversation may need provider/model
     # selection that outlives one engine task but should not edit node YAML or
@@ -33,3 +30,10 @@ class SessionInfo:
     # sessions.json. Purpose: every task in the session resolves the same active
     # workspace without re-calling set_workspace.
     workspace: dict = field(default_factory=dict)
+    # Missing source means a legacy session. Never infer eligibility from an empty title.
+    title: str = ""
+    title_source: str = ""
+    title_revision: str = "0"
+
+    def title_fields(self) -> dict[str, str]:
+        return {"title": self.title, "title_source": self.title_source, "title_revision": self.title_revision}

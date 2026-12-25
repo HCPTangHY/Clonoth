@@ -215,7 +215,10 @@ def test_real_api_auth_validation_and_inbound_order(tmp_path):
                 assert (await client.get("/v1/sessions/x/approval_rules")).status_code == 401
                 client.headers["Authorization"] = "Bearer test-approval-token"
                 assert (await client.get("/v1/sessions/x/approval_rules")).status_code == 404
-                response = await client.post("/v1/inbound", json={"channel": "web", "conversation_key": "test:approval", "text": "hello", "approval_rules": ALLOW})
+                nodes = tmp_path / 'config/nodes'
+                nodes.mkdir(parents=True, exist_ok=True)
+                (nodes / 'main.yaml').write_text('id: main\ntype: ai\n')
+                response = await client.post("/v1/inbound", json={"channel": "web", "conversation_key": "test:approval", "entry_node_id": "main", "text": "hello", "approval_rules": ALLOW})
                 assert response.status_code == 200, response.text
                 sid = response.json()["session_id"]
                 url = f"/v1/sessions/{sid}/approval_rules"

@@ -712,7 +712,8 @@ class SessionMixin:
             # a value already restored from SessionStore, while still accepting
             # a future event payload that may include the field. Purpose: replay
             # cannot erase the persisted session entry-node binding.
-            entry_node_id=str(payload.get("entry_node_id") or existing_entry_node or ""),
+            entry_node_id=str(existing_entry_node or payload.get("entry_node_id") or ""),
+            **(existing_info.title_fields() if existing_info else {}),
         )
         self.sessions[info.session_id] = info
         conv = info.conversation_key
@@ -944,12 +945,20 @@ class SessionMixin:
 
     # ---- outbound / session 创建 ----
 
-    def get_or_create_session(self, *, channel: str, conversation_key: str) -> str:
+    def _set_entry_node_locked(self, info: SessionInfo, target: str) -> None:
+        if target != info.entry_node_id:
+            self._session_store.update_entry_node(info.session_id, target)
+            info.entry_node_id = target
+
+    def get_or_create_session(self, *, channel: str, conversation_key: str, entry_node_id: str = '') -> str:
         with self._lock:
             # 方案 C: 检查映射指向的 session 是否真实存在，清除幽灵映射
             existing_sid = self.conversation_map.get(conversation_key)
             if existing_sid is not None:
                 if existing_sid in self.sessions:
+                    info = self.sessions[existing_sid]
+                    if entry_node_id and not info.entry_node_id:
+                        self._set_entry_node_locked(info, entry_node_id)
                     return existing_sid
                 # 幽灵映射：conversation_map 有记录但 sessions 中无对应条目，清除
                 self.conversation_map.pop(conversation_key, None)
@@ -963,12 +972,12 @@ class SessionMixin:
                 conversation_key=conversation_key,
                 created_at=created_at,
                 updated_at=created_at,
+                entry_node_id=entry_node_id,
+                title_source="new" if channel == "web" else "",
             )
+            self._session_store.on_session_created(info)
             self.sessions[session_id] = info
             self.conversation_map[conversation_key] = session_id
-
-            # 方案 A: 持久化到 sessions.json
-            self._session_store.on_session_created(info)
 
             self.eventlog.append(
                 session_id=session_id,
@@ -1731,6 +1740,11 @@ class SessionMixin:
                 _trs = msg.meta.get("tool_result_structured")
                 if isinstance(_trs, dict):
                     entry["tool_result_structured"] = _trs
+                if msg.meta.get('imported'):
+                    # Never infer local file references from imported tool arguments or text.
+                    entry['imported'] = True
+                    entry.setdefault('attachments', [])
+                    entry.setdefault('tool_attachments', [])
             result.append(entry)
 
         return result, total, start > 0

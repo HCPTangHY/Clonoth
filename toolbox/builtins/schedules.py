@@ -1,6 +1,7 @@
 """Scheduled-task management through manage_schedule."""
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any
 
@@ -21,8 +22,6 @@ def _err(message: Any, **fields: Any) -> dict[str, Any]:
 
 async def _upsert_schedule(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Create a schedule or patch the supplied fields of an existing one."""
-    from supervisor.scheduler import load_schedules, save_schedules
-
     sid = str(args.get("id") or "").strip()
     if not _SCHEDULE_ID_RE.fullmatch(sid):
         return _err("invalid schedule id: only [A-Za-z_][A-Za-z0-9_-]{0,63} allowed")
@@ -34,6 +33,8 @@ async def _upsert_schedule(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
         return _err(err.get("error", "denied"), cancelled=bool(err.get("cancelled", False)))
 
     # Read and merge after approval: pending approvals must not restore stale fields.
+    from supervisor.scheduler import load_schedules, save_schedules, validate_message_schedules
+
     schedules = load_schedules(ctx.workspace_root)
     existing = next((s for s in schedules if str(s.get("id") or "").strip() == sid), {})
     values = {**existing, **{key: value for key, value in args.items() if value is not None}}
@@ -74,6 +75,13 @@ async def _upsert_schedule(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
         value = str(values.get(key) or "").strip()
         if value:
             entry[key] = value
+
+    try:
+        await asyncio.to_thread(validate_message_schedules, ctx.workspace_root, [entry])
+    except ValueError as exc:
+        return _err(exc)
+    if schedules != load_schedules(ctx.workspace_root):
+        return _err('定时任务配置已变更，请重新读取后再保存。')
 
     replaced = False
     for i, schedule in enumerate(schedules):

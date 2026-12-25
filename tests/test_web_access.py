@@ -40,12 +40,13 @@ class WebAccessTests(unittest.TestCase):
             self.addCleanup(context.stop)
         os.environ.pop("CLONOTH_WEB_ALLOWED_ORIGINS", None)
 
-    def client(self, web: str = "") -> TestClient:
+    def client(self, web: str = "", *, desktop: bool = False) -> TestClient:
         config = self.root / "data/config.yaml"
         config.parent.mkdir(exist_ok=True)
         config.write_text(web, encoding="utf-8")
         state = SupervisorState(
             workspace_root=self.root,
+            desktop_url="http://127.0.0.1:8765" if desktop else None,
             eventlog=EventLog(self.root / "data/events.jsonl", "web-access"),
             policy=PolicyEngine(workspace_root=self.root),
         )
@@ -118,6 +119,27 @@ class WebAccessTests(unittest.TestCase):
                 ws.send_json({"notification_sync": True})
                 self.assertEqual(ws.receive_json()["type"], "notification_ready")
         client.close()
+
+    def test_desktop_web_cache_policy(self) -> None:
+        dist = self.root / "adapters/web/frontend/dist"
+        (dist / "assets").mkdir()
+        for name in ("assets/index-test.js", "assets/index-test.css", "logo.png", "font.woff2"):
+            (dist / name).write_bytes(b"asset")
+        for desktop in (False, True):
+            with self.subTest(desktop=desktop), self.client(desktop=desktop) as client:
+                for path in ("/web/", "/web/index.html", "/web/assets/index-test.js", "/web/assets/index-test.css"):
+                    response = client.get(path)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.headers.get("cache-control"), "no-store" if desktop else None)
+                    conditional = client.get(path, headers={"If-None-Match": response.headers["etag"]})
+                    self.assertEqual(conditional.status_code, 200 if desktop else 304)
+                for path in ("/web/logo.png", "/web/font.woff2", "/admin/"):
+                    first = client.get(path)
+                    self.assertNotIn("cache-control", first.headers)
+                    self.assertEqual(client.get(path, headers={"If-None-Match": first.headers["etag"]}).status_code, 304)
+                manifest = client.get("/v1/plugins", headers=AUTH)
+                self.assertEqual(manifest.status_code, 200)
+                self.assertEqual(manifest.headers["cache-control"], "no-store")
 
     def test_default_and_headless(self) -> None:
         with self.client() as client:

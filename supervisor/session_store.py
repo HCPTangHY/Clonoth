@@ -230,7 +230,11 @@ class SessionStore:
     def on_session_created(self, info: SessionInfo) -> None:
         """持久化一个新创建的 session。"""
         self._registry[info.session_id] = _session_info_to_entry(info)
-        self._flush()
+        try:
+            self._flush(raise_errors=True)
+        except Exception:
+            self._registry.pop(info.session_id, None)
+            raise
 
     def member_ancestor(self, sid: str) -> str:
         """Nearest durable member session, including descendants such as workers."""
@@ -325,17 +329,29 @@ class SessionStore:
                 entry["workspace"] = previous
                 raise
 
+    def update_title(self, info: SessionInfo, title: str, source: str) -> None:
+        """Commit metadata without changing chat activity or dropping registry-only fields."""
+        previous = self._registry[info.session_id]
+        revision = str(int(info.title_revision) + 1)
+        self._registry[info.session_id] = {**previous, 'title': title, 'title_source': source,
+                                           'title_revision': revision}
+        try:
+            self._flush(raise_errors=True)
+        except Exception:
+            self._registry[info.session_id] = previous
+            raise
+        info.title, info.title_source, info.title_revision = title, source, revision
+
     def update_entry_node(self, session_id: str, entry_node_id: str) -> None:
         """更新 session 的入口节点并落盘。"""
-        entry = self._registry.get(session_id)
-        if entry is not None:
-            # Why: switch_node and first inbound routing can change the effective
-            # session entry after the session row was created. How: update only
-            # the entry_node_id field on the in-memory registry and flush the
-            # complete sessions.json atomically. Purpose: preserve all other
-            # session metadata while making the new route survive restarts.
-            entry["entry_node_id"] = entry_node_id
-            self._flush()
+        entry = self._registry[session_id]
+        previous = entry.get("entry_node_id", "")
+        entry["entry_node_id"] = entry_node_id
+        try:
+            self._flush(raise_errors=True)
+        except Exception:
+            entry["entry_node_id"] = previous
+            raise
 
     def on_session_reset(self, session_id: str) -> None:
         """将 session 标记为已重置。"""

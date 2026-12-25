@@ -70,7 +70,8 @@ test_*.py
 **/__tests__/
 *.test.*
 *.spec.*
-tools/
+tools/*
+!tools/switch_node.py.disabled
 
 # Keep regression tests delivered with provider changes.
 !/tests/

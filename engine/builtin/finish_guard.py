@@ -42,10 +42,10 @@ class FinishGuardHandler:
     priority = 100
 
     async def handle(self, ctx: Any) -> Any | None:
-        """Apply the terminal finish/ask and exclusive compact_context/switch_node colocation guard.
+        """Apply the terminal finish/ask and exclusive compact_context colocation guard.
 
         Why: finish and ask terminate the task, so other same-turn tool results
-        would never be read by the model; compact_context and switch_node exit
+        would never be read by the model; compact_context exits
         the step immediately in _handle_pseudo_tool, which would skip other
         same-turn tools and leave unpaired tool_calls. How: prefer ai_step's
         already-filtered legacy pseudo/real call lists when present, and
@@ -71,7 +71,7 @@ class FinishGuardHandler:
                 ),
             )
         terminal_tools = {"finish", "ask"}
-        exclusive_tools = {"compact_context", "switch_node"}
+        exclusive_tools = {"compact_context"}
         pseudo_calls = ctx.extra.get("pseudo_calls")
         real_tool_calls = ctx.extra.get("real_tool_calls")
 

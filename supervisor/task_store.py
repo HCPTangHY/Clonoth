@@ -6,10 +6,11 @@ import uuid
 from datetime import timedelta
 from typing import Any
 
-from clonoth_runtime import get_entry_node_id, get_str, load_runtime_config
+from clonoth_runtime import load_runtime_config
 from engine.tool_step import cleanup_tool_result_artifacts
 
 from ._helpers import _now
+from .event_budget import task_snapshot
 
 logger = logging.getLogger(__name__)
 from .types import Task, TaskKind, TaskStatus
@@ -22,10 +23,6 @@ class TaskStoreMixin:
     """
 
     # ---- 基础工具 ----
-
-    def _default_entry_node(self) -> str:
-        cfg = load_runtime_config(self.workspace_root)
-        return get_entry_node_id(cfg)
 
     def _task_terminal(self, task: Task) -> bool:
         return task.status in {TaskStatus.completed, TaskStatus.failed, TaskStatus.cancelled}
@@ -75,20 +72,7 @@ class TaskStoreMixin:
 
     def _event_payload_for_task(self, task: Task) -> dict[str, Any]:
         """Build a task snapshot payload safe for long-term event storage."""
-        payload = task.model_dump(mode="json")
-        result = payload.get("result")
-        if isinstance(result, dict) and ("dispatch_input" in result or "_runtime_state" in result):
-            # Why: dispatch_input and _runtime_state (tool_call_log) can contain large
-            # prompts or multi-step logs, and repeating them in every task_* snapshot
-            # bloats EventLog memory and events.jsonl. How: strip them from the event
-            # copy while leaving the live Task object untouched.
-            slim_result = dict(result)
-            if "dispatch_input" in slim_result:
-                slim_result.pop("dispatch_input", None)
-                slim_result["dispatch_input_omitted"] = True
-            slim_result.pop("_runtime_state", None)
-            payload["result"] = slim_result
-        return payload
+        return task_snapshot(task)
 
     def _apply_task_snapshot(self, payload: dict[str, Any]) -> None:
         try:
@@ -265,53 +249,16 @@ class TaskStoreMixin:
         # [AutoC 2026-06-04] Why: dispatch_result.text is now the raw child result and
         if not text and not has_attachments:
             return None
-        # 优先级: session 覆盖（AI switch） > 前端指定 > session 记录的 > 全局默认
-        default_node = self._default_entry_node()
-        session_override = self.session_entry_overrides.get(session_id, "").strip()
+        # A dispatch addresses its own task; it never rebinds the conversation.
         session_info = self.sessions.get(session_id)
-        # Why: after a supervisor restart, session_entry_overrides is deliberately
-        # cleared. How: read the persisted SessionInfo.entry_node_id before using
-        # the global runtime default. Purpose: callbacks keep the node binding
-        # selected when the session was first routed or switched.
-        session_recorded = (session_info.entry_node_id if session_info else "").strip() if session_info else ""
-        if (
-            session_info
-            and session_recorded
-            and not str(session_info.conversation_key or "").startswith("agent:")
-            and not self._is_switchable_entry_node(session_recorded)
-        ):
-            session_recorded = ""
-            session_info.entry_node_id = default_node
-            self._session_store.update_entry_node(session_id, default_node)
-        payload_entry = str(payload.get("entry_node_id") or "").strip()
-        # [2026-05-28] dispatch 场景下跳过 session_override，用 payload 指定的 entry_node。
-        # 为什么：dispatch inbound 的 entry_node_id 由调用方精确指定，不应被
-        #   session 级覆盖（如 AI switch_node）干扰。
-        # 怎么改：检查 dispatch_origin 存在时走简化路径。
-        # 目的：确保 dispatch 的目标节点始终准确。
-        if payload.get("dispatch_origin"):
-            entry_node = payload_entry or default_node
-        else:
-            entry_node = (
-                session_override
-                or payload_entry
-                or session_recorded
-                or default_node
-            )
-        if (
-            session_info
-            and not session_info.entry_node_id
-            and not payload.get("dispatch_origin")
-            and self._is_switchable_entry_node(entry_node)
-        ):
-            # Why: newly-created sessions may not yet know their frontend-selected
-            # entry node. How: once an inbound is actually routed, copy the node
-            # into memory and sessions.json. Purpose: later restarts can reproduce
-            # the same route even if the callback payload has no entry_node_id.
-            session_info.entry_node_id = entry_node
-            self._session_store.update_entry_node(session_id, entry_node)
-        # Record the actual entry node used for this session (for getActiveNode API)
-        self.session_last_entry_node[session_id] = entry_node
+        entry_node = str(payload.get('entry_node_id') or '').strip()
+        if not payload.get('dispatch_origin') and session_info:
+            if session_info.entry_node_id:
+                entry_node = session_info.entry_node_id
+            elif entry_node and not payload.get('_callback_entry') and not payload.get('_system_task'):
+                self._set_entry_node_locked(session_info, self.validate_entry_node(entry_node))
+        if not entry_node:
+            raise ValueError('entry_node_id is required for an unbound session or dispatch')
         generation = self._current_session_generation_locked(session_id) or 1
         if not self.session_generations.get(session_id):
             self.session_generations[session_id] = generation
@@ -454,7 +401,6 @@ class TaskStoreMixin:
                 "delivery_ids": list(payload.get("delivery_ids") or []),
                 "_execution_origin_task_id": str(payload.get("_execution_origin_task_id") or ""),
                 "context_ref": last_ctx_ref,
-                "switched_from": default_node if session_override else "",
                 "resume_data": {},
                 "use_context": use_context,
                 "_system_task": bool(payload.get("_system_task", False)),
@@ -471,7 +417,6 @@ class TaskStoreMixin:
                     **_task_ctx_branch,
                     "session_generation": generation,
                     "is_system_task": bool(payload.get("_system_task", False)),
-                    "switched_from": default_node if session_override else "",
                     "use_context": use_context,
                     "dispatch_context_mode": _dispatch_context_mode,
                     "parent_conversation_key": _dispatch_parent_conv_key,

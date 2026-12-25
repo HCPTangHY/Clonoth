@@ -102,7 +102,7 @@ class RunnerCallbackTests(unittest.IsolatedAsyncioTestCase):
         self.root = workspace(self)
 
     async def run_node(self, kind, *, resume=False, raw='callback result', actions=None):
-        node = Node(id='example', type='ai')
+        node = Node(id='example', type='ai', extra={'memory_book': 'shared'})
         captured = {}
 
         async def ai(**kwargs):
@@ -110,7 +110,7 @@ class RunnerCallbackTests(unittest.IsolatedAsyncioTestCase):
             kwargs['rctx'].tool_call_log = list(actions or [])
             return TaskAction(action='finish', node_id='example', result={'text': 'ok'})
 
-        data = {'instruction': raw, 'use_context': False, 'inbound_message_type': kind}
+        data = {'instruction': raw, 'use_context': False, 'inbound_message_type': kind, 'switched_from': 'legacy'}
         if kind == 'dispatch_result':
             data.update(inbound_child_node_id='child', inbound_child_task_id='child-task',
                         inbound_child_session_id='child-session')
@@ -123,7 +123,6 @@ class RunnerCallbackTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(runner, 'load_runtime_config', return_value={}), \
                 patch.object(runner, 'load_yaml_dict', return_value=config), \
                 patch.object(runner, '_collect_node_info', return_value=[]), \
-                patch.object(runner, '_discover_switchable_nodes', return_value=[]), \
                 patch.object(runner, '_instantiate_provider', return_value=SimpleNamespace(_api_key='test-key')), \
                 patch.object(runner, 'run_ai_node', side_effect=ai), \
                 patch.object(runner, 'get_bus', return_value=SimpleNamespace(enabled=False)), \
@@ -160,8 +159,11 @@ class RunnerCallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('child_task_id', stored[0].meta)
 
     async def test_regular_input_is_not_wrapped(self):
-        _, captured = await self.run_node('')
+        result, captured = await self.run_node('')
+        self.assertEqual(result['_memory_book'], 'shared')
         self.assertEqual(captured['instruction'], 'callback result')
+        stored = ConversationStore(self.root / 'data/conversations').load('session')
+        self.assertEqual([row.content for row in stored], ['callback result'])
 
     async def test_resume_does_not_add_an_empty_callback_message(self):
         _, captured = await self.run_node('dispatch_result', resume=True)

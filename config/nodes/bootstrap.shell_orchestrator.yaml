@@ -31,7 +31,6 @@ prompt: |
   - **finish**：有最终答案时提交结果。
   - **ask**：信息不足时向调用方提问。
   - **dispatch_node**：委派给下游节点（见 dispatch_node 工具定义中的 target 列表和节点说明）。
-  - **switch_node**：切换会话的对话节点。切换后用户的后续消息将直接由目标节点处理（见 switch_node 工具定义中的 target 列表）。
   - **直接工具调用**：你的 function calling 工具列表中有的工具可以直接调用。
 
   你可以在一轮对话中多次使用 dispatch_node 进行子调用。每次给出清晰、具体、可执行的指令。

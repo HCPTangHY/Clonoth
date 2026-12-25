@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 from clonoth_runtime import sync_parent_directory
 
+from .task_router import _callback_entry_node_locked
 from .types import TaskKind, TaskStatus
 
 log = logging.getLogger(__name__)
@@ -220,8 +221,16 @@ class ExecutionRuntime:
                 return {"session_id": sid, "is_child": bool(row.get("is_child") or row.get("parent_session_id")),
                         "generation": self.state._current_session_generation_locked(sid) or 1,
                         "workspace": copy.deepcopy(info.workspace or {}),
-                        "node_id": info.entry_node_id, "boot_id": self.boot_id}
+                        "node_id": info.entry_node_id, "boot_id": self.boot_id,
+                        "channel": info.channel, **info.title_fields()}
             raise ValueError("invalid session ancestry")
+
+    def update_title(self, sid: str, title: str, source: str, expected_revision: str) -> dict | None:
+        """Only commit a plugin result if no newer edit won the race."""
+        with self.transaction():
+            if self.state.set_session_title(sid, title, source, expected_revision) is None:
+                return None
+            return self.session_info(sid)
 
     def ensure_member_session(self, parent_sid: str, node_id: str, key: str, *, fork_from: str = "") -> dict:
         """Get a durable, independently addressable child without scheduling work."""
@@ -902,7 +911,8 @@ class ExecutionRuntime:
             self._save()
         self.notify("input_routed", sid, task_id=task.task_id, execution_id=task.execution_id,
                     source_inbound_seq=task.source_inbound_seq, request_id=request_id,
-                    preempt=preempt, user_input=True)
+                    preempt=preempt, user_input=True,
+                    text="" if preempt else task.input.get("instruction", ""))
 
     def preempt_execution(self, session_id, task_id, execution_id, text, request_id, *, roots,
                           source="goal", attachments=None):
@@ -979,6 +989,10 @@ class ExecutionRuntime:
             sid = self.session_info(sid)["session_id"]
             if self.state._session_store.is_member(sid):
                 raise ValueError("use deliver_member for member sessions")
+            info = self.state.sessions[sid]
+            entry_node = info.entry_node_id.strip()
+            if not entry_node:
+                raise ValueError("session entry_node_id is required")
             key = self._request_key(sid, request_id)
             fingerprint = self._fingerprint("input", sid, text, origin=origin_task_id)
             old = self._existing_request(key, fingerprint)
@@ -989,9 +1003,8 @@ class ExecutionRuntime:
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("input text is required")
             row = self._begin_request(key, fingerprint, "input")
-            info = self.state.sessions[sid]
             payload = {"channel": info.channel, "conversation_key": info.conversation_key,
-                       "text": text, "message_id": request_id, "use_context": True,
+                       "entry_node_id": entry_node, "text": text, "message_id": request_id, "use_context": True,
                        "_execution_origin_task_id": origin_task_id}
             try:
                 evt = self.state.eventlog.append(session_id=sid, component="supervisor", type_="inbound_message", payload=payload)
@@ -1040,6 +1053,13 @@ class ExecutionRuntime:
             self._watched.add(task.task_id)
             self._save()
             return copy.deepcopy(row["result"])
+
+    def watched_system_tasks(self, node_id: str) -> list[str]:
+        """List a plugin node's outstanding system task IDs for restart reconciliation."""
+        with self.transaction():
+            return [tid for tid in self._watched
+                    if (row := self._tasks.get(tid)) and row.get('is_system_task')
+                    and row.get('node_id') == node_id and row.get('owner_session_id')]
 
     def cancel_system_task(self, task_id):
         with self.transaction():
@@ -1194,6 +1214,8 @@ class ExecutionRuntime:
                             "metadata": dict(metadata or {})}
                 if any(previous.get(k) != v for k, v in expected.items()):
                     raise ValueError("delivery identity conflict")
+                if previous["status"] == "lost":
+                    return {"ok": False, "deduped": True, "strategy": "lost", "error": previous.get("error", "delivery lost")}
                 if not str(delivery_id).startswith(("lost:", "restart:")):
                     work_entry = self.state._async_tools.get(work_id)
                     if work_entry is not None:
@@ -1254,10 +1276,19 @@ class ExecutionRuntime:
             strategy = "preempt"
         else:
             info = self.state.sessions[sid]
-            payload = {"channel": info.channel, "conversation_key": info.conversation_key,
-                       "text": text, "attachments": attachments, "message_id": did,
+            metadata = receipt["metadata"]
+            async_tool = receipt["message_type"] == "async_tool_result"
+            entry_node = info.entry_node_id.strip() if member else _callback_entry_node_locked(
+                self.state, sid, origin, "" if async_tool else metadata.get("caller_node_id") or "",
+                work_id=receipt["work_id"] if async_tool else "")
+            if not entry_node:
+                receipt.update(status="lost", error="callback requires entry_node_id")
+                self._save()
+                return {"ok": False, "error": receipt["error"]}
+            payload = {**metadata, "channel": info.channel, "conversation_key": info.conversation_key,
+                       "entry_node_id": entry_node, "text": text, "attachments": attachments, "message_id": did,
                        "message_type": receipt["message_type"], "delivery_ids": [did],
-                       "_dispatch_owner_root_task_id": origin, **receipt["metadata"]}
+                       "_callback_entry": True, "_dispatch_owner_root_task_id": origin}
             if member:
                 payload.update(use_branch=False, _member_entry=True)
             evt = self.state.eventlog.append(session_id=sid, component="supervisor", type_="inbound_message", payload=payload)

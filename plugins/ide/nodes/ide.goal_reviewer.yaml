@@ -1,5 +1,6 @@
 id: ide.goal_reviewer
 type: ai
+switchable: false
 name: Goal 证据评审
 description: IDE 插件内部的独立证据评审，不执行工具或修改成果。
 provider: ""

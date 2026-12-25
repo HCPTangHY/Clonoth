@@ -1969,8 +1969,13 @@ class TaskRouterMixin:
         conv_key = session_info.conversation_key
         channel = session_info.channel
         msg_id = f"async_dispatch:{task.task_id}"
+        entry_node = _callback_entry_node_locked(self, route_session_id, origin_task_id, caller_node)
+        if not entry_node:
+            log.warning("Skipping async dispatch callback %s: no entry_node_id", task.task_id)
+            return
 
         payload: dict[str, Any] = {
+            "entry_node_id": entry_node, "_callback_entry": True,
             "channel": channel,
             "conversation_key": conv_key,
             "message_id": msg_id,
@@ -2094,8 +2099,13 @@ class TaskRouterMixin:
         conv_key = session_info.conversation_key
         channel = session_info.channel
         msg_id = f"dispatch_origin:{task.task_id}"
+        entry_node = _callback_entry_node_locked(self, target_session_id, origin_task_id, caller_node)
+        if not entry_node:
+            log.warning("Skipping dispatch origin callback %s: no entry_node_id", task.task_id)
+            return
 
         payload: dict[str, Any] = {
+            "entry_node_id": entry_node, "_callback_entry": True,
             "channel": channel,
             "conversation_key": conv_key,
             "message_id": msg_id,
@@ -2367,8 +2377,12 @@ class TaskRouterMixin:
             conv_key = session_info.conversation_key
             channel = session_info.channel
             msg_id = f"async_tool_result:{session_id}"
+            entry_node = _callback_entry_node_locked(self, session_id, source_task_id)
+            if not entry_node:
+                return {"ok": False, "error": "callback requires entry_node_id"}
 
             payload: dict[str, Any] = {
+                "entry_node_id": entry_node, "_callback_entry": True,
                 "channel": channel,
                 "conversation_key": conv_key,
                 "message_id": msg_id,

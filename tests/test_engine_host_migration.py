@@ -64,7 +64,21 @@ class ConfigurationTests(unittest.TestCase):
     def test_new_management_names_cannot_be_shadowed_by_script_tools(self):
         from toolbox.builtins import RESERVED_TOOL_NAMES
         self.assertTrue({'manage_memory', 'manage_skill', 'manage_mcp_client', 'finish', 'ask',
-                         'intermediate_reply', 'compact_context', 'switch_node'} <= RESERVED_TOOL_NAMES)
+                         'intermediate_reply', 'compact_context'} <= RESERVED_TOOL_NAMES)
+
+    def test_switch_node_is_only_available_as_an_external_tool(self):
+        from toolbox.builtins import RESERVED_TOOL_NAMES
+        self.assertNotIn('switch_node', RESERVED_TOOL_NAMES)
+        node = Node(id='example', type='ai')
+        node.tool_access.mode = 'all'
+        specs = []
+        registry = SimpleNamespace(list_specs=lambda: specs)
+        _, tools = build_node_tool_specs(registry=registry, node=node)
+        self.assertNotIn('switch_node', [tool['function']['name'] for tool in tools])
+        specs.append({'name': 'switch_node', 'input_schema': {'type': 'object'}})
+        real, tools = build_node_tool_specs(registry=registry, node=node)
+        self.assertIn('switch_node', real)
+        self.assertNotIn('switch_node', allowed_pseudo_names(tools, node))
 
     def test_default_policy_requires_approval_for_mcp_configuration(self):
         from supervisor.policy import PolicyEngine

@@ -103,10 +103,10 @@ class NodeFileTests(WorkspaceTests):
     def test_permission_rules_control_names_and_constant_memory_are_preserved(self):
         names = [
             'finish', 'ask', 'intermediate_reply', 'compact_context', 'dispatch_to',
-            'spawn_worker', 'manage_workers', 'switch_node',
+            'spawn_worker', 'manage_workers',
         ]
         node = self.parse_node(
-            control_tools=names + ['not-a-control-tool', 'preempt_task', 'cancel_active_tasks'],
+            control_tools=names + ['switch_node', 'not-a-control-tool', 'preempt_task', 'cancel_active_tasks'],
             memories={'mode': 'constant'},
             tool_access={'mode': 'allowlist', 'allow': [{'manage_memory': ['list', 'upsert']}],
                          'deny': ['manage_memory:delete']},

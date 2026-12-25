@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -19,6 +21,7 @@ from typing import Any, TYPE_CHECKING
 
 import yaml
 
+from clonoth_runtime import preserve_file_mode
 from engine.context_store import cleanup_old_contexts
 from toolbox._common import decode_process_output, kill_process_tree, safe_subprocess_env
 
@@ -45,17 +48,49 @@ def load_schedules(workspace_root: Path) -> list[dict[str, Any]]:
         data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
     except Exception:
         return []
-    items = data.get("schedules")
+    items = data.get("schedules") if isinstance(data, dict) else None
     if not isinstance(items, list):
         return []
     return [s for s in items if isinstance(s, dict)]
 
 
+def validate_message_schedules(workspace_root: Path, schedules: list[dict[str, Any]]) -> None:
+    """Check delivery without creating a session. Silent scripts may not send anything."""
+    from engine.node import load_entry_node
+    from .session_store import SessionStore
+
+    messages = [s for s in schedules if s.get('enabled', True) and str(s.get('type') or '').strip() != 'script']
+    if not messages:
+        return
+    store = SessionStore(workspace_root / 'data/sessions.json')
+    sessions, by_key, _, _ = store.load()
+    for item in messages:
+        sid = str(item.get('id') or '').strip()
+        key = str(item.get('conversation_key') or '').strip() or f'scheduler:{sid}'
+        session = sessions.get(by_key.get(key, ''))
+        if session and store.is_member(session.session_id):
+            raise ValueError(f'{sid}: 定时消息不能直接发送给内部成员会话。')
+        bound = session.entry_node_id if session else ''
+        try:
+            load_entry_node(workspace_root, bound or item.get('entry_node_id') or '')
+        except ValueError as exc:
+            raise ValueError(f'{sid}: 请检查会话入口或指定 entry_node_id。{exc}') from exc
+
+
 def save_schedules(workspace_root: Path, schedules: list[dict[str, Any]]) -> None:
     p = _schedules_path(workspace_root)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    text = yaml.safe_dump({"schedules": schedules}, sort_keys=False, allow_unicode=True)
-    p.write_text(text, encoding="utf-8")
+    temp = workspace_root / 'data/temp'
+    temp.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=temp, prefix='schedules-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            preserve_file_mode(stream.fileno(), p)
+            yaml.safe_dump({'schedules': schedules}, stream, sort_keys=False, allow_unicode=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, p)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -167,12 +202,8 @@ class SchedulerThread:
 
         schedules = load_schedules(self._workspace_root)
 
-        # [2026-11-02] 审计修复：catchup 快照内 once 只能触发一次。
-        # Why: _tick 为了补上休眠期间的分钟，会用同一份 schedules 快照循环多个
-        # check_dt；once 的 _remove_schedule 只改磁盘，不改已加载的 snapshot，于是
-        # "* * * * *" 的 once 任务在 5 分钟 catchup 里被注入 5 次。
-        # How: 在本轮快照内用 fired_once 记录已触发的 once schedule id，命中即跳过。
-        # Purpose: 一次任务不论补几个分钟都只执行一次。
+        # A catch-up tick uses one snapshot. Attempt each once job only once,
+        # even if it failed and remains scheduled for the next matching tick.
         fired_once: set[str] = set()
 
         for check_dt in minutes_to_check:
@@ -202,7 +233,13 @@ class SchedulerThread:
                 once = bool(s.get("once", False))
                 stype = str(s.get("type") or "message").strip()
 
+                if once:
+                    fired_once.add(sid)
                 if stype == "script":
+                    # A script may already have external effects when delivery fails.
+                    # Persist the claim before starting it, even across restarts.
+                    if once and not self._change_once(s, disable=True):
+                        continue
                     threading.Thread(
                         target=self._fire_script,
                         args=(dict(s), sid),
@@ -210,29 +247,26 @@ class SchedulerThread:
                         name=f"sched-script-{sid}",
                     ).start()
                 else:
-                    self._fire_message(s, sid)
-
-                if once:
-                    fired_once.add(sid)
-                    self._remove_schedule(sid)
+                    delivered = self._fire_message(s, sid)
+                    if once and delivered:
+                        self._change_once(s)
 
         now_key = cur_min.strftime("%Y-%m-%d %H:%M")
 
-        # Why: system-level scheduled features now live in engine.builtin
-        # supervisor hook handlers. How: emit a dream schedule tick with a
-        # callback-only context under the state's re-entrant lock. Purpose: keep
-        # SchedulerThread generic while avoiding direct handler access to state.
+        # Keep hook callbacks under the lock, but allow file-only preparation
+        # to run on this scheduler thread without blocking worker lease renewal.
+        deferred = []
         with self._state._lock:
             self._state.hook_registry.fire(
                 "on_schedule_tick",
                 self._state._build_supervisor_hook_ctx(
-                    schedule_type="dream",
-                    now=now,
-                    now_key=now_key,
+                    schedule_type="dream", now=now, now_key=now_key, defer=deferred.append,
                 ),
             )
+        for callback in deferred:
+            callback()
 
-    def _inject_inbound(self, sid: str, text: str, conv_key: str, entry_node_id: str = "", attachments: list | None = None) -> None:
+    def _inject_inbound(self, sid: str, text: str, conv_key: str, entry_node_id: str = "", attachments: list | None = None) -> bool:
         """共用的 inbound 注入逻辑。"""
         msg_id = f"scheduler:{sid}:{uuid.uuid4()}"
         if ":" in conv_key:
@@ -240,8 +274,8 @@ class SchedulerThread:
         else:
             channel = "scheduler"
         try:
-            session_id = self._state.get_or_create_session(
-                channel=channel, conversation_key=conv_key,
+            session_id = self._state.resolve_inbound_session(
+                channel=channel, conversation_key=conv_key, entry_node_id=entry_node_id,
             )
             payload: dict[str, Any] = {
                 "channel": channel,
@@ -261,17 +295,26 @@ class SchedulerThread:
             )
             self._state.record_inbound_message_event(evt)
             log.info(f"[scheduler] fired: {sid} -> session={session_id}")
+            return True
         except Exception as e:
-            log.warning(f"[scheduler] inject failed for {sid}: {e}")
+            log.error("[scheduler] inject failed for %s: %s", sid, e)
+            return False
 
-    def _fire_message(self, s: dict, sid: str) -> None:
-        """type=message：直接注入文本（原有逻辑）。"""
-        text = str(s.get("text") or f"[scheduled:{sid}]").strip()
-        conv_key = str(s.get("conversation_key") or f"scheduler:{sid}").strip()
+    def _fire_message(self, s: dict, sid: str) -> bool:
+        text = str(s.get("text") or "").strip() or f"[scheduled:{sid}]"
+        conv_key = str(s.get("conversation_key") or "").strip() or f"scheduler:{sid}"
         entry_node_id = str(s.get("entry_node_id") or "").strip()
-        self._inject_inbound(sid, text, conv_key, entry_node_id)
+        return self._inject_inbound(sid, text, conv_key, entry_node_id)
 
     def _fire_script(self, s: dict, sid: str) -> None:
+        success = self._run_script(s, sid)
+        if s.get('once'):
+            if success:
+                self._change_once({**s, 'enabled': False})
+            else:
+                log.error('[scheduler] once script %s failed; left disabled for manual review', sid)
+
+    def _run_script(self, s: dict, sid: str) -> bool:
         """type=script：执行脚本，stdout JSON 解析后注入 inbound。
 
         脚本 stdout 格式要求：
@@ -283,18 +326,18 @@ class SchedulerThread:
         command = str(s.get("command") or "").strip()
         if not command:
             log.error(f"[scheduler] script {sid}: missing 'command' field")
-            return
+            return False
         with self._scripts_lock:
             if sid in self._running_scripts:
                 log.warning(f"[scheduler] script {sid}: still running, skipping")
-                return
+                return False
             self._running_scripts.add(sid)
         proc: subprocess.Popen[bytes] | None = None
         try:
             timeout = int(s.get("timeout") or 30)
             silent = bool(s.get("silent", True))
             text_prefix = str(s.get("text") or "").strip()
-            conv_key = str(s.get("conversation_key") or f"scheduler:{sid}").strip()
+            conv_key = str(s.get("conversation_key") or "").strip() or f"scheduler:{sid}"
             entry_node_id = str(s.get("entry_node_id") or "").strip()
             proc = subprocess.Popen(
                 command,
@@ -318,14 +361,14 @@ class SchedulerThread:
                 except Exception:
                     pass
                 log.error(f"[scheduler] script {sid}: timed out after {timeout}s")
-                return
+                return False
             stdout_raw = decode_process_output(stdout_bytes)
             stderr_raw = decode_process_output(stderr_bytes)
             if stderr_raw and stderr_raw.strip():
                 log.warning(f"[scheduler] script {sid} stderr: {stderr_raw.strip()[:500]}")
             if proc.returncode != 0:
                 log.error(f"[scheduler] script {sid} exited with rc={proc.returncode}")
-                return
+                return False
             stdout = (stdout_raw or "").strip()
             if not stdout:
                 if silent:
@@ -333,36 +376,45 @@ class SchedulerThread:
                 else:
                     log.info(f"[scheduler] script {sid}: empty stdout, injecting prefix")
                     if text_prefix:
-                        self._inject_inbound(sid, text_prefix, conv_key, entry_node_id)
-                return
+                        return self._inject_inbound(sid, text_prefix, conv_key, entry_node_id)
+                return True
             # 解析 JSON
             try:
                 data = json.loads(stdout)
             except json.JSONDecodeError as e:
                 log.error(f"[scheduler] script {sid}: invalid JSON output: {e}")
-                return
+                return False
             body_text = str(data.get("text") or "").strip()
             if not body_text:
                 log.error(f"[scheduler] script {sid}: JSON missing 'text' field")
-                return
+                return False
             if text_prefix:
                 body_text = text_prefix + "\n" + body_text
             attachments = data.get("attachments") or None
-            self._inject_inbound(sid, body_text, conv_key, entry_node_id, attachments)
+            return self._inject_inbound(sid, body_text, conv_key, entry_node_id, attachments)
         except Exception as e:
             log.error(f"[scheduler] script {sid}: unexpected error: {e}")
+            return False
         finally:
             with self._scripts_lock:
                 self._running_scripts.discard(sid)
 
-    def _remove_schedule(self, sid: str) -> None:
+    def _change_once(self, schedule: dict, *, disable: bool = False) -> bool:
+        """Do not consume a replacement schedule with the same ID."""
         try:
-            items = load_schedules(self._workspace_root)
-            items = [s for s in items if str(s.get("id") or "").strip() != sid]
-            save_schedules(self._workspace_root, items)
-            log.info(f"[scheduler] removed once-schedule: {sid}")
-        except Exception as e:
-            log.warning(f"[scheduler] failed to remove once-schedule {sid}: {e}")
+            with self._scripts_lock:
+                items = load_schedules(self._workspace_root)
+                if schedule not in items:
+                    return False
+                if disable:
+                    items[items.index(schedule)] = {**schedule, 'enabled': False}
+                else:
+                    items.remove(schedule)
+                save_schedules(self._workspace_root, items)
+            return True
+        except Exception:
+            log.exception('[scheduler] failed to update once-schedule %s', schedule.get('id'))
+            return False
 
     def _cleanup(self) -> None:
         """定期清理旧的上下文快照和已完成 task 的内存。"""

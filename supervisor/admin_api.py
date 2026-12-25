@@ -161,7 +161,7 @@ def _require_http_feature(env_name: str, action_desc: str) -> None:
         )
 
 
-def _extract_script_schedules(raw_text: str) -> list[dict[str, Any]]:
+def _parse_schedules(raw_text: str) -> list[dict[str, Any]]:
     data = yaml.safe_load(raw_text) if raw_text.strip() else {}
     if data is None:
         return []
@@ -172,26 +172,33 @@ def _extract_script_schedules(raw_text: str) -> list[dict[str, Any]]:
         return []
     if not isinstance(items, list):
         raise ValueError("'schedules' must be a list")
-    scripts: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
             raise ValueError("each schedule entry must be a mapping")
-        stype = str(item.get("type") or "message").strip().lower()
-        has_cmd = bool(str(item.get("command") or "").strip())
-        if stype == "script" or has_cmd:
-            scripts.append(dict(item))
-    return scripts
+    return items
 
 
 def _validate_schedules_raw_update(workspace_root: Path, new_content: str) -> None:
+    from .scheduler import load_schedules, validate_message_schedules
+
+    try:
+        items = _parse_schedules(new_content)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid schedules YAML: {exc}") from exc
+
+    new_scripts = [s for s in items if str(s.get('type') or '').strip().lower() == 'script' or s.get('command')]
+    _validate_schedule_commands(workspace_root, new_scripts)
+    existing = load_schedules(workspace_root)
+    try:
+        validate_message_schedules(workspace_root, [s for s in items if s not in existing])
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _validate_schedule_commands(workspace_root: Path, new_scripts: list[dict[str, Any]]) -> None:
     import base64
     import re
     from .policy import PolicyEngine, SafetyLevel
-
-    try:
-        new_scripts = _extract_script_schedules(new_content)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid schedules YAML: {exc}") from exc
 
     if not new_scripts:
         return
@@ -300,9 +307,7 @@ def create_admin_router(workspace_root: Path) -> APIRouter:
             "id": nid,
             "name": data.get("name", ""),
             "type": node_type,
-            "switchable": bool(data) and node_type == "ai" and is_switchable_node(
-                nid, data, data.get("control_tools")
-            ),
+            "switchable": bool(data) and node_type == "ai" and is_switchable_node(nid, data),
             "model": data.get("model", ""),
             "provider": data.get("provider", ""),
             "base_url": data.get("base_url", ""),

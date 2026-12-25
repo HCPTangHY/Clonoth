@@ -192,15 +192,10 @@ async def test_request_deferral_preserves_cancel_not_preempt():
 
 @pytest.mark.asyncio
 async def test_duplicate_memory_id_never_selects_arbitrary_scope(tmp_path):
-    from engine.builtin.dream import DreamHandler
     from engine.builtin.knowledge_inject.dream_router import DreamMemoryRouter
     from test_engine_knowledge_migration import make_ctx, hook_ctx
-    route = DreamHandler._build_memory_route([
-        {'book': 'notes', 'id': 'same', '_source_ns': 'owner', '_source_ws': '@first'},
-        {'book': 'notes', 'id': 'same', '_source_ns': 'owner', '_source_ws': '@second'},
-        {'book': 'notes', 'id': 'same', '_source_ns': 'owner', '_source_ws': '@third'},
-    ])
-    assert route['notes/same'] is None
+    # Legacy routes without a single explicit source must still fail closed.
+    route = {'notes/same': None, 'notes': {'ns': 'owner', 'ws': '@first'}}
     ctx, _ = make_ctx(tmp_path, node_id='system.dream')
     for action in ('list', 'upsert', 'delete'):
         hook = hook_ctx('system.dream', 'manage_memory',

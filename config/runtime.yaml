@@ -131,12 +131,7 @@ memory:
     enabled: true             # true = 启用定期记忆整理（dream）
     cron: "0 19 * * *"         # 触发时间，北京时间凌晨 3 点（UTC 19:00）
     node_id: "system.dream"   # 记忆整理节点 id
-    min_sessions: 0           # 距上次 dream 后至少有 N 个不同 session 活动过才触发（0 = 不检查）
     conversation_key: "system:dream"  # dream 会话标识
-
-shell:
-  # 历史命名空间：仅保留默认入口节点配置。内置 CLI/TUI shell 已移除。
-  entry_node_id: ""
 
 supervisor:
   process_manager:

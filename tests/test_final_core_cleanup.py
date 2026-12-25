@@ -114,4 +114,4 @@ def test_system_prompts_are_platform_neutral_without_policy_or_limit_changes():
     worker_prompt = source.split("_worker_task_prompt = (", 1)[1].split("if attachments:", 1)[0]
     assert "Discord" not in worker_prompt and "[SPLIT]" not in worker_prompt
     assert "Do NOT roleplay as the chat persona" in worker_prompt
-    assert "switch_node" in worker_prompt and "task-relevant results" in worker_prompt
+    assert "switch_node" not in worker_prompt and "task-relevant results" in worker_prompt

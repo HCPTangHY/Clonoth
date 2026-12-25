@@ -18,7 +18,6 @@ from clonoth_runtime import (
     engine_stop_timeout,
     fetch_llm_secret,
     get_bool,
-    get_entry_node_id,
     get_float,
     get_int,
     get_str,
@@ -39,7 +38,7 @@ from .model import _current_sticky_sid_var, resolve_provider, wrap_http_with_sti
 from .context_store import load_context_snapshot
 from providers.tool_format import sanitize_control_tool_history
 
-from .node import Node, is_switchable_node, load_node, node_file_candidates
+from .node import Node, load_node, node_file_candidates
 from engine.faces import nodes as _plugin_nodes
 from .protocol import TaskAction
 # [2026-04-17] write_artifact 移除：截断机制已废弃
@@ -257,78 +256,8 @@ def _collect_node_info(workspace_root: Path, node_ids: list[str]) -> list[dict[s
     return result
 
 
-def _discover_switchable_nodes(workspace_root: Path, current_node_id: str) -> list[dict[str, str]]:
-    """发现可切换的根节点（不被任何其他节点 delegate_targets 引用的节点），排除当前节点。"""
-    # System nodes are plugin declarations, not switchable user entry points.
-    nodes_dirs = [workspace_root / "config" / "nodes"]
-    # [AutoC 2026-08-30] entries keyed by id so plugin declarations can replace
-    # file-sourced nodes wholesale (override semantics); targets are recomputed
-    # from the final set because an override may change delegate_targets.
-    entries: dict[str, dict[str, Any]] = {}
-    for nodes_dir in nodes_dirs:
-        if not nodes_dir.is_dir():
-            continue
-        for f in sorted(nodes_dir.iterdir()):
-            if f.suffix not in (".yaml", ".yml") or f.name.startswith("_"):
-                continue
-            nid = f.stem.removesuffix(".local")
-            try:
-                n = load_node(workspace_root, nid)
-            except (ValueError, TypeError) as exc:
-                logger.warning("Skipping invalid switchable node %r: %s", nid, exc)
-                continue
-            if n is None or n.type != "ai" or n.id in entries:
-                continue
-            entries[n.id] = {
-                "id": n.id,
-                "name": n.name,
-                "description": n.description or n.name,
-                "targets": set(n.delegate_targets),
-                "switchable": is_switchable_node(n.id, n.extra, n.control_tools),
-            }
-    # 插件声明节点并入：同 id 覆盖文件来源（Paradox 语义）。
-    for decl_entry in _plugin_nodes.iter_declared_nodes():
-        data = decl_entry["data"]
-        if str(data.get("kind") or "node").strip() != "node":
-            continue
-        if str(data.get("type") or "ai").strip().lower() != "ai":
-            continue
-        nid = decl_entry["id"]
-        name = str(data.get("name") or nid).strip() or nid
-        raw_targets = data.get("delegate_targets")
-        targets = {
-            str(x).strip()
-            for x in (raw_targets if isinstance(raw_targets, list) else [])
-            if isinstance(x, str) and x.strip()
-        }
-        entries[nid] = {
-            "id": nid,
-            "name": name,
-            "description": str(data.get("description") or "").strip() or name,
-            "targets": targets,
-            "switchable": is_switchable_node(nid, data, data.get('control_tools')),
-        }
-    all_nodes: list[dict[str, Any]] = [
-        {"id": e["id"], "name": e["name"], "description": e["description"]}
-        for e in entries.values() if e["switchable"]
-    ]
-    all_targets: set[str] = set()
-    for e in entries.values():
-        all_targets.update(e["targets"])
-    # 根节点 = 不被任何节点 delegate 引用的节点
-    roots = [n for n in all_nodes if n["id"] not in all_targets]
-    if not roots:
-        roots = list(all_nodes)
-    # 排除当前节点自己
-    return [n for n in roots if n["id"] != current_node_id]
-
-
-# [2026-05-04] Only currently supported static pseudo tools are listed here.
-# Why: removed aggregate dispatch tools must not be treated as active static
-# pseudo tools. How: dynamic dispatch history records are still detected by
-# prefix below. Purpose: keep restored history cleanup aligned with the active
-# pseudo-tool surface.
-_PSEUDO_TOOL_NAMES = {"finish", "intermediate_reply", "switch_node"}
+# Snapshot cleanup only: old switch_node records are not executable control tools.
+_HISTORY_PSEUDO_NAMES = {"finish", "intermediate_reply", "switch_node"}
 
 
 def _find_pseudo_history_marker(content: str) -> tuple[str, int]:
@@ -338,7 +267,7 @@ def _find_pseudo_history_marker(content: str) -> tuple[str, int]:
     # dispatch:child_coder. How: first check the fixed static names, then parse
     # the dispatch: prefix until the common "was executed" separator. Purpose:
     # keep history restoration from leaking pseudo-tool call records.
-    for name in _PSEUDO_TOOL_NAMES:
+    for name in _HISTORY_PSEUDO_NAMES:
         tag = f"[Tool call history record: {name} was executed with args: "
         pos = content.find(tag)
         if pos >= 0:
@@ -1494,8 +1423,6 @@ async def _run_node_task(
     ds_info = _collect_node_info(ws_root, list(node.delegate_targets))
 
     runtime_cfg = load_runtime_config(ws_root)
-    sw_info = _discover_switchable_nodes(ws_root, node.id)
-    entry_node_id = get_entry_node_id(runtime_cfg)
 
     provider = None
     if node.type == "ai":
@@ -1609,11 +1536,7 @@ async def _run_node_task(
 
     input_attachments = input_data.get("attachments") if isinstance(input_data.get("attachments"), list) else None
 
-    # 如果是被 switch 过来的节点，在 instruction 前注入提示
     instruction = str(input_data.get("instruction") or "").strip()
-    switched_from = str(input_data.get("switched_from") or "").strip()
-    if switched_from:
-        instruction = f"[系统提示：你当前是通过节点切换接管此会话的。会话的默认入口节点是 {switched_from}。用户可以要求切回默认节点，你可以使用 switch_node 工具（target 传空字符串）恢复默认。]\n\n{instruction}"
 
     # Step 2（2026-04-16）：主节点 ConversationStore 模式下的 resume 去重保护。
     # resume 时（compact_done / child_result / child_preempted 等），JSONL 已包含原
@@ -1775,7 +1698,6 @@ async def _run_node_task(
             history=history, run_id=task_id, context_ref=context_ref,
             resume_data=resume_data_raw,
             downstream_info=ds_info,
-            switch_info=sw_info,
             streaming=bool(get_bool(runtime_cfg, "engine.streaming", False)),
             attachments=input_attachments,
         )
@@ -1864,6 +1786,9 @@ async def _run_node_task(
     # 轮摘要节点化：传递 _tool_call_count 和 _total_tokens 给 supervisor 做门控判断
     _result["_tool_call_count"] = _tool_call_count
     _result["_total_tokens"] = _total_tokens
+    # Use the node configuration that actually executed, not a later session binding.
+    if node.extra.get("memory_book"):
+        _result["_memory_book"] = str(node.extra["memory_book"]).strip()
     # Forward canonical actions for memory-extraction mutual exclusion.
     if rctx.tool_call_log:
         _result["_tool_actions"] = [
