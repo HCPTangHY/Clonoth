@@ -29,12 +29,11 @@ def case(tmp_path):
             patch('engine.hooks.loader.load_external_plugins', return_value=0):
         state = SupervisorState(workspace_root=tmp_path, policy=SimpleNamespace(),
                                 eventlog=EventLog(tmp_path / 'data/events.jsonl', run_id='tables'))
-    state._default_entry_node = lambda: 'main'
     state._maybe_trigger_turn_summary_locked = lambda task: None
     with state.hook_registry.collecting('agent_table'):
         register_declared_nodes('agent_table', agent_table.PLUGIN_META, state._supervisor_ctx, agent_table)
     rt = state.execution_runtime
-    sid = state.get_or_create_session(channel='web', conversation_key='web:publisher')
+    sid = state.get_or_create_session(channel='web', conversation_key='web:publisher', entry_node_id='main')
     rt.submit_input(sid, 'research', 'first')
     c = SimpleNamespace(state=state, rt=rt, service=TableService(rt, tmp_path, background=False),
                         history=ConversationStore(tmp_path / 'data/conversations'))
@@ -455,7 +454,6 @@ def test_supervisor_restart_between_speakers(case):
         c.state = SupervisorState(workspace_root=root, policy=SimpleNamespace(),
                                   eventlog=EventLog(root / 'data/events.jsonl', run_id='after-restart'))
     c.rt = c.state.execution_runtime
-    c.state._default_entry_node = lambda: 'main'
     c.service = TableService(c.rt, root, background=False)
     c.rt.submit_input(c.owner['session_id'], 'resume', 'after-restart')
     owner = claim(c)

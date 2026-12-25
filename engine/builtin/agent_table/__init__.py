@@ -20,6 +20,19 @@ PLUGIN_META = {
     "priority": -110,  # Observe the accepted provider response after fallback.
     "description": "平级成员的聊天、共享待办和成果协作",
     "author": "core",
+    "web": {
+        "panels": [{"id": "team", "slot": "right", "title": "团队协作", "standalone": False,
+                    "entry": "/v1/plugins/agent_table/web/table.html"}],
+        "styles": {"file": "web/groups.css"},
+        "slots": [
+            {"slot_id": "agent_table.history", "slot": "header_actions",
+             "script": {"file": "web/history.js"}},
+            {"slot_id": "agent_table.groups", "slot": "child_session_groups",
+             "script": {"file": "web/groups.js"}},
+            *[{"slot_id": f"agent_table.{tool}", "slot": f"tool_card_content:{tool}",
+               "script": {"file": "web/card.js"}} for tool in ("spawn_table", "manage_table")],
+        ],
+    },
     "tools": TOOLS,
     "nodes": [yaml.safe_load(_NODE.read_text(encoding='utf-8'))],
 }
@@ -37,12 +50,17 @@ class AgentTablePlugin:
         if runtime is None or routes is None:
             return
 
+        from engine.faces.routes import static_router
+        from fastapi import APIRouter
         from .routes import make_router
         from .service import TableService
 
         self.service = TableService(runtime, runtime.workspace_root)
         try:
             routes.register(make_router(runtime, self.service), description="Table 会话协作工具")
+            client = APIRouter()
+            client.include_router(static_router(Path(__file__).parent / 'web'), prefix='/web')
+            routes.register(client, description="Table 协作面板（需鉴权）")
         except Exception:
             self.service.close()
             raise

@@ -5,6 +5,7 @@ import hashlib
 import logging
 import re
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 from engine.node import load_node
@@ -214,7 +215,7 @@ class TableService:
                 raise ValueError('Table service unavailable')
             sid = actor['session_id']
             if tool == 'manage_table':
-                return self._manage(actor, args, request_id)
+                return self._manage(sid, actor['generation'], args, request_id)
             t, member = self._membership(sid)
             if tool == 'spawn_table':
                 if t and t['status'] != 'active':
@@ -282,6 +283,7 @@ class TableService:
                 fork_from=actor.get('runtime_session_id', sid) if mode == 'fork' else '')
             m.update(session_id=info['session_id'], generation=info['generation'])
         table = {'schema_version': 1, 'id': tid, 'name': name, 'objective': objective,
+                 'created_at': datetime.now(timezone.utc).isoformat(),
                  'owner': sid, 'owner_generation': actor['generation'], 'origin': actor['task_id'],
                  'depth': depth, 'root': root, 'members': members, 'pins': [], 'cursor': 0,
                  'status': 'active', 'phase': 'discussion', 'round': 1, 'position': 0,
@@ -292,9 +294,9 @@ class TableService:
         self._schedule()
         return self._summary(table)
 
-    def _manage(self, actor, args, request):
-        owned = [t for t in self.tables.values() if t['owner'] == actor['session_id']
-                 and t['owner_generation'] == actor['generation']]
+    def _manage(self, sid, generation, args, request):
+        owned = [t for t in self.tables.values() if t['owner'] == sid
+                 and t['owner_generation'] == generation]
         action = args.get('action')
         if action == 'list':
             return {'tables': [self._summary(t) for t in owned]}

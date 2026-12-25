@@ -1,4 +1,4 @@
-"""Task-scoped Table API. Resolve the sender from a live claim, never from tool arguments."""
+"""Authenticated Web controls and execution-scoped tools share the Table service."""
 from __future__ import annotations
 
 import hashlib
@@ -11,6 +11,7 @@ from engine.node import load_node
 from supervisor.admin_api import require_admin_token
 
 from .tools import TOOLS
+from .web_api import register_web_routes
 
 _SPECS = {spec["name"]: spec for spec in TOOLS}
 
@@ -35,6 +36,7 @@ def _permitted(node, tool, args):
 
 def make_router(runtime, service):
     router = APIRouter(dependencies=[Depends(require_admin_token)])
+    register_web_routes(router, service)
 
     @router.post('/usage')
     def usage(args: dict, task_id: str, worker_id: str, generation: int, execution_id: str):

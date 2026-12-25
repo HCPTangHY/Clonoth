@@ -41,6 +41,22 @@
 
 用量只在响应后上报，不在请求前检查、不提醒或暂停。现有暂停桌仍由发布者手动恢复，旧的额度字段不再生效。
 
+### Web 团队面板
+
+侧栏列出进行中、暂停的 Table，子团队随创建它的成员所在分组展开。聊天区每个根团队只占一行，子团队数包含所有进行中或暂停的后代，待办进度仍是根团队自己的。点击团队名称或进度行打开右侧面板，点击成员查看只读执行记录。已结束团队保留在会话顶部的“团队”入口，也可展开历史中的 `spawn_table`、`manage_table` 工具卡片重新打开。团队分组脚本未加载时，子会话按常规方式显示，成员仍不可直接收信。
+
+- **概览**：目标、阶段、轮次、当前发言位置、成员、共享待办及上下级团队。可暂停、恢复、取消。取消需确认，也会取消尚未结束的子团队。
+- **公屏**：按页查看发言、定位置顶消息、以发布者身份发言。选择成员才会通知，正文中单独输入 `@B` 不算提及。查看公屏不改变任何成员的 `read_after`。
+- **文档和用量**：查看交付文档、工作笔记及各自的修订版本；用量按根桌汇总，首请求与全量分开统计。终态团队只读。
+
+插件使用 Web 管理员认证，以下路径均以 `/v1/plugins/agent_table` 为前缀，`session_id` 为根桌发布者会话。服务端按会话代次、成员归属链和根桌标识筛选，不能通过更换 `table_id` 访问其他会话的团队。普通会话输入与模型工具身份校验不变。
+
+| 请求 | 说明 |
+|---|---|
+| `GET /tables?session_id=…` | 按创建时间倒序返回摘要。`root_id` 是根团队 ID，`parent_id` 和 `parent_member_id` 分别为直接上级团队 ID 和创建者的成员会话 ID，根团队的这两项为空。 |
+| `GET /tables/{table_id}?session_id=…&after=0&limit=100` | 详情和公屏分页；`after` 为已读到的消息编号，`limit` 最大 200，`has_more` 表示是否还有后续消息。 |
+| `POST /tables/{table_id}?session_id=…` | JSON 请求体含 `action`（`message`、`pause`、`resume`、`cancel`）与 `request_id`。发言另传 `text`、可选 `mentions` 数组。同一操作重试应沿用原请求编号。 |
+
 ### 文件与限制
 
 每桌的 `data/tables/<table_id>/` 下按需创建 `table.json`（成员、进度、游标和用量）、`messages.jsonl`（追加的公屏记录）、`todos.json`（共享待办）、`notes.md`（过程笔记）、`result.md`（交付文档）。两份文档独立计版本。成员上下文仍由 ConversationStore 保存。共享文件由 Supervisor 写入，成员不直接修改这些文件。
@@ -249,10 +265,10 @@ Table 依次向成员 Session 发送发言通知。轮到谁才为谁安排本�
 
 - 在线模型实际使用时，检查讨论长度、重复认领、定向消息和共享文档冲突。
 - 评估按依赖只通知相关成员和归档清理。首版不自动清除已完成团队的持久成员会话。
-- 未实现独立 Web 管理页面。工具层与调度层可通过以下离线测试验证：
+- Web 端使用 `adapters/web/frontend/test/timeline.cjs` 中的 Table 浏览器用例验证分组、成员导航、面板操作及卸载回退。后端可运行：
 
 ```sh
-python -m pytest -q tests/test_member_runtime.py tests/test_agent_table.py tests/test_table_tools.py tests/test_table_store.py
+python -m pytest -q tests/test_member_runtime.py tests/test_agent_table.py tests/test_table_*.py tests/test_web_member_session.py
 ```
 
 ## 6. 研究资料与适用范围

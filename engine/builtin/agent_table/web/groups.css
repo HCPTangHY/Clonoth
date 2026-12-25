@@ -1,0 +1,14 @@
+.table-history,.table-progress,.table-link {
+  border:0; border-radius:0; background:transparent; color:var(--duties-text);
+  font:inherit; font-size:12px; line-height:1.5; text-align:left; cursor:pointer;
+}
+.table-history { padding:4px; color:var(--duties-secondary); white-space:nowrap; }
+.table-progress {
+  display:flex; align-items:center; justify-content:space-between; width:100%; min-height:32px;
+  padding:4px 12px; border-bottom:1px solid var(--duties-border); background:var(--duties-panel);
+}
+.table-progress strong { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:600; }
+.table-progress span { padding-left:8px; flex:none; max-width:75%; color:var(--duties-secondary); overflow-wrap:anywhere; }
+.table-link { display:block; max-width:100%; padding:4px 0; overflow-wrap:anywhere; text-decoration:underline; text-underline-offset:3px; }
+.table-history:hover,.table-progress:hover,.table-link:hover { color:var(--duties-text); background:var(--duties-muted); }
+.table-history:focus-visible,.table-progress:focus-visible,.table-link:focus-visible { outline:2px solid var(--duties-text); outline-offset:-2px; }

@@ -15,7 +15,6 @@ def boot(root, run_id):
             patch('engine.hooks.loader.load_external_plugins', return_value=0):
         state = SupervisorState(workspace_root=root,
             eventlog=EventLog(root / 'data/events.jsonl', run_id=run_id), policy=SimpleNamespace())
-    state._default_entry_node = lambda: 'main'
     state._maybe_trigger_turn_summary_locked = lambda task: None
     return state
 
@@ -26,7 +25,7 @@ def env(tmp_path):
     nodes.mkdir(parents=True)
     (nodes / 'main.yaml').write_text('id: main\ntype: ai\noutput_mode: hybrid\n')
     state = boot(tmp_path, 'boot')
-    owner = state.get_or_create_session(channel='web', conversation_key='web:owner')
+    owner = state.get_or_create_session(channel='web', conversation_key='web:owner', entry_node_id='main')
     state.sessions[owner].workspace = {'name': 'work'}
     return state.execution_runtime, state, owner
 
@@ -154,15 +153,18 @@ def test_registration_failure_and_restart_guard(env, tmp_path):
     assert not state.tasks
 
 
-def test_dispatch_callback_reenters_member_session_without_fork(env):
+def test_dispatch_callback_reenters_member_session_without_fork(env, tmp_path):
     rt, state, owner = env
-    sid = rt.ensure_member_session(owner, 'main', 'A')['session_id']
+    (tmp_path / 'config/nodes/peer.yaml').write_text('id: peer\ntype: ai\nswitchable: false\n')
+    sid = rt.ensure_member_session(owner, 'peer', 'A')['session_id']
     child = state.get_or_create_session(channel='internal', conversation_key='agent:worker')
     state._create_task_from_hook_locked(session_id=child, node_id='main', input_data={
         '_dispatch_origin': {'parent_session_id': sid, 'target_generation': 1}})
     complete(state, state.assign_next_task(worker_id='engine'))
     current = state.assign_next_task(worker_id='engine')
     assert current['session_id'] == sid and current['input']['_member_entry']
+    assert state.tasks[current['task_id']].node_id == 'peer'
+    assert state.sessions[owner].entry_node_id == 'main'
     assert current['input']['inbound_message_type'] == 'dispatch_result'
     admit(state, current)
     complete(state, current)

@@ -1,7 +1,8 @@
 """Offline Engine tools -> authenticated ASGI -> live execution, with a recording Table service."""
 import asyncio
 import json
-import sys
+from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -14,7 +15,7 @@ from engine.builtin import agent_table
 from engine.context import EngineContext
 from engine.faces.nodes import PluginNodesFace
 from engine.faces.routes import PluginRoutesFace
-from engine.hooks.loader import register_meta_handler
+from engine.hooks.loader import _resolve_client_assets, register_meta_handler
 from engine.hooks.registry import HookRegistry
 from engine.inference.pseudo_tools import build_node_tool_specs
 from engine.node import load_node
@@ -36,9 +37,8 @@ def table(tmp_path, monkeypatch):
             patch("engine.hooks.loader.load_external_plugins", return_value=0):
         state = SupervisorState(workspace_root=tmp_path, policy=SimpleNamespace(),
                                 eventlog=EventLog(tmp_path / "data/events.jsonl", run_id="table"))
-    state._default_entry_node = lambda: "main"
     runtime = state.execution_runtime
-    sid = state.get_or_create_session(channel="web", conversation_key="web:test")
+    sid = state.get_or_create_session(channel="web", conversation_key="web:test", entry_node_id="main")
     tid = runtime.submit_input(sid, "work", "first")["task_id"]
     claim = state.assign_next_task(worker_id="engine")
     assert claim["task_id"] == tid
@@ -56,7 +56,7 @@ def table(tmp_path, monkeypatch):
     service = Mock()
     service.operate.return_value = {"id": "table_1"}
     factory = Mock(return_value=service)
-    monkeypatch.setitem(sys.modules, agent_table.__name__ + ".service", SimpleNamespace(TableService=factory))
+    monkeypatch.setattr('engine.builtin.agent_table.service.TableService', factory)
     register_meta_handler(hooks, agent_table, agent_table.PLUGIN_META, ledger_name="agent_table",
                           context=ctx, tool_registry=tools)
     factory.assert_called_once_with(runtime, tmp_path)
@@ -75,6 +75,21 @@ def table(tmp_path, monkeypatch):
 
 HEADER = {"Authorization": "Bearer local-table-test"}
 BASE = "/v1/plugins/agent_table/tools/"
+
+
+def test_table_web_manifest_and_panel(table):
+    meta = {'web': deepcopy(agent_table.PLUGIN_META['web'])}
+    _resolve_client_assets(Path(agent_table.__file__).parent, meta)
+    web = meta['web']
+    scripts = {slot['slot']: slot['script'] for slot in web['slots']}
+    assert {'child_session_groups', 'header_actions', 'tool_card_content:spawn_table',
+            'tool_card_content:manage_table'} <= scripts.keys()
+    assert all('export default' in script for script in scripts.values())
+    panel, = web['panels']
+    assert panel['slot'] == 'right' and 'plugin:agent_table:' + panel['id'] in scripts['child_session_groups']
+    response = table.client.get(panel['entry'], headers=HEADER)
+    assert response.status_code == 200 and '__CLONOTH_PANEL__' in response.text
+    assert table.client.get('/v1/plugins/agent_table/tables', params={'session_id': table.sid}).status_code == 401
 
 
 def test_member_tools_and_post(table):

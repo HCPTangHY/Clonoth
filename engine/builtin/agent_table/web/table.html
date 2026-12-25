@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>团队协作</title>
+<style>
+:root {
+  --bg:var(--duties-bg); --ink:var(--duties-text); --sub:var(--duties-secondary);
+  --line:var(--duties-border); --panel:var(--duties-panel);
+}
+* { box-sizing:border-box; min-width:0 }
+[hidden],:is(#failure,#feedback,#problem,#related,#pins):empty { display:none!important }
+body { margin:0; color:var(--ink); background:var(--bg); font-size:14px; line-height:1.5;
+  overflow-wrap:anywhere; font-variant-numeric:tabular-nums }
+p,h2 { margin:0 }
+strong { font-weight:600 }
+small,label,#summary { color:var(--sub); font-size:12px }
+small,label { display:block }
+.copy { white-space:pre-wrap }
+.row,nav { display:flex; align-items:center; flex-wrap:wrap }
+.grow { flex:1 }
+.between { justify-content:space-between }
+button,select,textarea { border:0; border-radius:0; background:transparent; color:inherit; font:inherit }
+button,select { min-height:32px; padding:4px 8px; cursor:pointer; max-width:100% }
+button,h2 { font:12px/1.5 ui-monospace,monospace }
+h2 { font-weight:600 }
+button:enabled:hover,select:enabled:hover { background:var(--duties-muted) }
+button:disabled,select:disabled { cursor:default; opacity:.55 }
+:focus-visible,article:focus { outline:2px solid var(--ink); outline-offset:-2px }
+header { position:sticky; top:0; z-index:1; background:var(--bg) }
+header>div:first-child,nav,#pager,#doc-tabs,#pins,#related { border-bottom:1px solid var(--line) }
+select { font-weight:600; text-overflow:ellipsis }
+option { background:var(--bg); color:var(--ink) }
+#refresh { border-left:1px solid var(--line) }
+#path:empty { display:none }
+#path { padding:4px 12px; border-bottom:1px solid var(--line) }
+#summary { padding:4px 12px }
+#status { color:var(--ink); padding-right:8px }
+#count,#revision { padding-left:8px }
+nav button { flex:1 }
+nav button[aria-pressed=true],#doc-tabs button[aria-pressed=true] { font-weight:600; text-decoration:underline 2px; text-underline-offset:6px }
+.heading,h2,article,#objective,#document,#failure,#feedback,#loading,#problem,section>small,section>div>small:only-child { padding:8px 12px }
+.heading,h2 { display:flex; align-items:center; min-height:32px; padding-block:4px; background:var(--panel); border-bottom:1px solid var(--line) }
+.heading { padding:0 4px 0 12px }
+.heading h2 { padding:0; border:0 }
+#controls { margin-left:auto }
+#controls button { color:var(--sub) }
+#objective,article { border-bottom:1px solid var(--line) }
+article .row { align-items:baseline; flex-wrap:nowrap }
+article .row small { flex:none; max-width:66%; padding-left:8px; text-align:right }
+#members article { display:flex; align-items:center; padding:4px 4px 4px 12px }
+#members article div { flex:1 }
+#members strong,#members small { display:block }
+#members button { flex:none; text-decoration:underline; text-underline-offset:3px }
+#members .state { flex:none; max-width:35%; text-align:right; padding-left:4px }
+#todos strong { font-weight:500 }
+#messages .copy { margin-top:4px }
+#doc-tabs { padding-right:12px }
+#revision { margin-left:auto }
+footer { border-top:1px solid var(--line) }
+footer label { padding:0 12px 4px }
+#mentions { padding:0 4px }
+#mentions button[aria-pressed=true],button.primary { background:var(--ink); color:var(--bg) }
+#mentions button[aria-pressed=true]:hover,button.primary:enabled:hover { background:var(--duties-accent); color:var(--ink) }
+#mentions button[aria-pressed=true]:focus-visible,button.primary:focus-visible { outline-color:var(--bg) }
+textarea { display:block; width:100%; padding:8px 12px; border-block:1px solid var(--line); resize:vertical }
+#hint { padding-left:12px }
+#send { padding-inline:16px }
+@media (max-width:240px) {
+  #members article { flex-wrap:wrap }
+  #members article div { flex-basis:100% }
+  #members .state { max-width:60%; text-align:left; padding-left:0 }
+  #members button { margin-left:auto }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="row"><select class="grow" id="team" aria-label="切换团队" disabled><option>团队协作</option></select><button id="refresh">刷新</button></div>
+  <div class="row" id="summary" hidden><span id="status"></span><small class="grow" id="phase"></small><small id="count"></small></div>
+  <nav aria-label="团队视图" hidden><button data-view="overview" aria-pressed="true">概览</button><button data-view="board">公屏</button><button data-view="docs">文档</button><button data-view="usage">用量</button></nav>
+</header>
+<div id="failure" role="alert"></div><div id="feedback" role="status"></div>
+<div id="loading" role="status">正在读取团队…</div>
+<main hidden>
+  <section id="overview">
+    <small id="path"></small>
+    <div class="heading"><h2>团队目标</h2><div id="controls"><button id="pause">暂停</button><button id="cancel">取消团队</button></div></div>
+    <p class="copy" id="problem"></p>
+    <p class="copy" id="objective"></p>
+    <div id="related" class="row"></div>
+    <h2>成员</h2><div id="members"></div>
+    <h2>共享待办</h2><div id="todos"></div>
+  </section>
+  <section id="board" hidden>
+    <div id="pins" class="row"></div>
+    <div class="row between" id="pager"><button id="prev">上一页</button><small id="range"></small><button id="next">下一页</button></div>
+    <div id="messages"></div>
+  </section>
+  <section id="docs" hidden>
+    <div class="row" id="doc-tabs"><button id="result" aria-pressed="true">交付文档</button><button id="notes" aria-pressed="false">工作笔记</button><small id="revision"></small></div>
+    <div id="document" class="copy"></div>
+  </section>
+  <section id="usage" hidden><div id="metrics"></div><small>用量按根团队汇总，包含子团队。首请求统计包含每个任务首次返回用量的请求。缓存命中率按输入量计算。</small></section>
+</main>
+<footer hidden>
+  <div class="row" id="mentions" role="group" aria-label="提及成员"></div>
+  <label for="text">消息在公屏可见，仅通知所选成员。</label>
+  <textarea id="text" placeholder="写入公屏消息…" rows="3" maxlength="32000"></textarea>
+  <div class="row between"><small id="hint"></small><button class="primary" id="send" disabled>发送</button></div>
+</footer>
+<script type="module">
+const boot = window.__CLONOTH_PANEL__;
+const $ = selector => document.querySelector(selector);
+const byId = id => document.getElementById(id);
+const labels = {active:'运行中', paused:'已暂停', cancelled:'已取消', completed:'已完成', blocked:'未完成', failed:'失败', discussion:'讨论', work:'工作', review:'复核', running:'执行中', pending:'待处理', idle:'空闲', waiting:'等待中', suspended:'已挂起', awaiting_approval:'等待审批', in_progress:'进行中'};
+const label = key => Object.hasOwn(labels,key) ? labels[key] : key || '暂无状态';
+const editable = table => ['active','paused'].includes(table?.status) && !table.read_only;
+const base = '/plugins/agent_table/tables';
+const session = '?session_id=' + encodeURIComponent(boot.sessionId);
+const pageSize = 100;
+let tables = [], team = null, wanted = boot.params?.table_id, after = 0, jump = null, view = 'overview', doc = 'result';
+let request, posting = false, stopped = false;
+const drafts = new Map();
+const dom = (tag, text, cls='') => {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  el.className = cls;
+  return el;
+};
+function button(text, click) {
+  const el = dom('button', text);
+  el.onclick = click;
+  return el;
+}
+function entry(title, extra) {
+  const el = dom('article');
+  const row = dom('div','','row between');
+  row.append(dom('strong',title),dom('small',extra));
+  el.append(row);
+  return el;
+}
+// Keep controls, text selections and scroll position intact on identical snapshots.
+const snapshots = new Map();
+function patch(id, value, nodes) {
+  const key = JSON.stringify(value);
+  if (snapshots.get(id) === key) return;
+  const container = byId(id);
+  const focused = Array.from(container.querySelectorAll('button')).indexOf(document.activeElement);
+  container.replaceChildren(...nodes());
+  snapshots.set(id,key);
+  if (focused >= 0) container.querySelectorAll('button')[focused]?.focus({preventScroll:true});
+}
+function showView(next) {
+  view = next;
+  document.querySelectorAll('[data-view]').forEach(el => {
+    const selected = el.dataset.view === view;
+    el.setAttribute('aria-pressed',String(selected));
+    byId(el.dataset.view).hidden = !selected;
+  });
+  $('footer').hidden = view !== 'board' || !editable(team);
+  window.scrollTo(0,0);
+}
+document.querySelectorAll('[data-view]').forEach(el => el.onclick = () => showView(el.dataset.view));
+function showDoc(next) {
+  doc = next;
+  for (const name of ['result','notes']) byId(name).setAttribute('aria-pressed',String(name===doc));
+  const data = team[doc];
+  $('#revision').textContent = `版本 ${data.revision}`;
+  const text = data.text || '暂无内容';
+  if ($('#document').textContent !== text) $('#document').textContent = text;
+}
+$('#result').onclick = () => showDoc('result');
+$('#notes').onclick = () => showDoc('notes');
+async function openMember(member) {
+  try {
+    const ok = await boot.call('viewChildSession', member.session_id);
+    if (ok === false || ok === null) throw new Error('该成员的执行记录已不可用。');
+    // The host closes the overlay after validating and opening a member record.
+  } catch(e) { $('#feedback').textContent = e.message; }
+}
+// The list is newest first, so descendants can precede every ancestor.
+function teamPath(t, index) {
+  const parts = [t.name];
+  const seen = new Set();
+  while (t.parent_id && !seen.has(t.id)) {
+    seen.add(t.id);
+    const parent = index.get(t.parent_id);
+    if (!parent) break;
+    const owner = parent.members.find(m => m.session_id === t.parent_member_id);
+    if (owner) parts.unshift(owner.name);
+    parts.unshift(parent.name);
+    t = parent;
+  }
+  return parts.join(' / ');
+}
+function overview(t, index) {
+  $('#path').textContent = t.parent_id ? teamPath(t,index) : '';
+  $('#status').textContent = label(t.status);
+  const heading = t.position ? ` · 第 ${t.position}/${t.members.length} 位` : '';
+  $('#phase').textContent = `第 ${t.round} 轮 · ${label(t.phase)}${heading}`;
+  $('#count').textContent = `待办 ${t.done}/${t.total}`;
+  $('#controls').hidden = !editable(t);
+  $('#pause').textContent = t.status === 'paused' ? '恢复' : '暂停';
+  $('#problem').textContent = t.error || '';
+  if ($('#objective').textContent !== t.objective) $('#objective').textContent = t.objective;
+  const links = tables.filter(item => item.id === t.parent_id || item.parent_id === t.id);
+  patch('related',links.map(x=>[x.id,x.name]),()=>links.map(x => button(`${x.id===t.parent_id?'上级':'子团队'} · ${x.name}`,()=>select(x.id))));
+  patch('members',[t.members,t.position],()=>t.members.map((m,i) => {
+    const el = dom('article');
+    const identity = dom('div');
+    identity.append(dom('strong',m.name),dom('small',m.node));
+    const status = label(m.status)+(t.position===i+1?' · 当前发言':'');
+    const open = button('执行记录',()=>openMember(m));
+    open.disabled = !m.session_id;
+    open.setAttribute('aria-label',`查看 ${m.name} 的执行记录`);
+    el.append(identity,dom('small',status,'state'),open);
+    return el;
+  }));
+  patch('todos',t.todos,()=>t.todos.length ? t.todos.map(item => {
+    const el = entry(`#${item.id} ${item.title}`,label(item.status));
+    const dep = item.depends_on?.map(id=>'#'+id).join('、');
+    el.append(dom('small',(item.owner || '待认领') + (dep ? ' · 依赖 '+dep : '')));
+    if (item.note) el.append(dom('p',item.note,'copy'));
+    return el;
+  }) : [dom('small','暂无待办')]);
+}
+function board(t) {
+  $('#pager').hidden = !after && !t.has_more;
+  $('#prev').disabled = after === 0;
+  $('#next').disabled = !t.has_more;
+  $('#range').textContent = `第 ${after/pageSize+1} 页`;
+  patch('pins',t.pins,()=>t.pins.map(id => button('置顶 #'+id,()=>page(Math.floor((id-1)/pageSize)*pageSize,id))));
+  patch('messages',[t.messages,t.pins],()=>t.messages.length ? t.messages.map(m => {
+    const time = new Date(m.created_at).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
+    const el = entry(m.sender,`${t.pins.includes(m.id)?'置顶 · ':''}#${m.id} · ${time}`);
+    el.id = 'post-'+m.id;
+    el.tabIndex = -1;
+    if (m.reply_to) el.append(dom('small','回复 #'+m.reply_to));
+    if (m.mentions.length) el.append(dom('small',m.mentions.map(n=>'@'+n).join(' ')));
+    el.append(dom('p',m.text,'copy'));
+    return el;
+  }) : [dom('small','暂无发言')]);
+  if (jump) {
+    const target = byId('post-'+jump);
+    target?.focus({preventScroll:true});
+    target?.scrollIntoView({block:'center'});
+    jump = null;
+  }
+  $('footer').hidden = view !== 'board' || !editable(t);
+  patch('mentions',[t.id,t.members.map(m=>m.name)],()=>t.members.map(m => {
+    const el = button('@'+m.name,()=>{
+      el.setAttribute('aria-pressed',String(el.getAttribute('aria-pressed')!=='true'));
+      updateForm();
+    });
+    el.value = m.name;
+    el.setAttribute('aria-pressed',String(drafts.get(t.id)?.mentions.includes(m.name) || false));
+    return el;
+  }));
+}
+function metrics(t) {
+  patch('metrics',[t.usage,t.first_request_usage,t.member_usage],()=>{
+    const entries = [['团队合计',t.usage],['任务首请求',t.first_request_usage],...Object.entries(t.member_usage)];
+    return entries.map(([key,u])=>{
+      const [child,member] = key.split(':');
+      const title = member ? `${tables.find(x=>x.id===child)?.name || child} · ${member}` : key;
+      const number = n => (n || 0).toLocaleString('zh-CN');
+      const el = entry(title,number(u.calls)+' 次请求');
+      const rate = u.prompt_tokens ? ((u.cached_prompt_tokens||0)*100/u.prompt_tokens).toFixed(2)+'%' : '—';
+      el.append(dom('p',`缓存命中率 ${rate}`),dom('small',`输入 ${number(u.prompt_tokens)} · 输出 ${number(u.completion_tokens)}`),dom('small',`缓存命中 ${number(u.cached_prompt_tokens)} · 未命中 ${number(u.uncached_prompt_tokens)}`));
+      return el;
+    });
+  });
+}
+function formData() {
+  return {text:$('#text').value,mentions:Array.from(document.querySelectorAll('#mentions [aria-pressed=true]'),el=>el.value)};
+}
+function updateForm() {
+  const {text,mentions} = formData();
+  $('#send').disabled = posting || !editable(team) || !text.trim();
+  $('#hint').textContent = mentions.length ? `通知 ${mentions.length} 人` : '不通知成员';
+  $('#text').disabled = posting;
+  $('#team').disabled = posting || !tables.length;
+  for (const el of document.querySelectorAll('#mentions button,#controls button,#related button')) el.disabled = posting;
+}
+$('#text').oninput = updateForm;
+function select(id) {
+  if (posting || id===team?.id) return;
+  // Keep the displayed selection paired with the visible controls until the list resolves.
+  if (team) $('#team').value = team.id;
+  wanted = id;
+  refresh();
+}
+$('#team').onchange = e => select(e.target.value);
+function page(offset,target=null) {
+  refresh(offset,target);
+}
+$('#prev').onclick = ()=>page(Math.max(0,after-pageSize));
+$('#next').onclick = ()=>page(after+pageSize);
+$('#refresh').onclick = ()=>refresh();
+async function refresh(offset=after,target=null) {
+  if (posting || stopped) return;
+  request?.abort();
+  const controller = request = new AbortController();
+  const options = {signal:controller.signal};
+  const timeout = setTimeout(()=>controller.abort(),15000);
+  try {
+    const list = await boot.request(base+session,options);
+    if (controller!==request) return;
+    tables = list.tables;
+    const index = new Map(tables.map(t => [t.id, t]));
+    const selected = index.get(wanted) || index.get(team?.id) || tables[0];
+    wanted = null;
+    patch('team',tables.map(t=>[t.id,t.name,t.status,t.parent_id,t.parent_member_id,selected?.id===t.id]),()=>tables.length ? tables.map(t=>{
+      const text = t.id === selected.id ? t.name : `${teamPath(t,index)} · ${label(t.status)}`;
+      return new Option(text,t.id);
+    }) : [new Option('暂无团队','')]);
+    if (team?.id !== selected?.id || !selected) {
+      if (team) drafts.set(team.id,formData());
+      team = null;
+      after = offset = 0;
+      $('#feedback').textContent = '';
+      $('main').hidden = $('nav').hidden = $('#summary').hidden = true;
+      $('#loading').hidden = false;
+      $('#loading').textContent = '正在读取团队…';
+      snapshots.delete('mentions');
+      showView('overview');
+    }
+    $('#team').disabled = !selected;
+    $('#failure').textContent = '';
+    if (!selected) {
+      $('#loading').hidden = true;
+      $('#feedback').textContent = '当前会话暂无团队。';
+      return;
+    }
+    $('#team').value = selected.id;
+    const data = await boot.request(`${base}/${encodeURIComponent(selected.id)}${session}&after=${offset}&limit=${pageSize}`,options);
+    if (controller!==request) return;
+    if (data?.id!==selected.id) throw new Error('团队详情与请求不一致。');
+    if (!team) $('#text').value = drafts.get(data.id)?.text || '';
+    team = data;
+    after = offset;
+    jump = target;
+    $('#loading').hidden = true;
+    $('main').hidden = $('nav').hidden = $('#summary').hidden = false;
+    overview(team,index);
+    board(team);
+    metrics(team);
+    showDoc(doc);
+    updateForm();
+  } catch(e) {
+    if (controller!==request) return;
+    if (!team) wanted = $('#team').value || wanted;
+    else { wanted = null; $('#team').value = team.id; }
+    $('#loading').hidden = true;
+    $('#failure').textContent = '读取失败，请刷新。'+e.message;
+  } finally {
+    clearTimeout(timeout);
+    if (controller===request) request = null;
+  }
+}
+// getRandomValues also works in sandboxed frames on non-HTTPS development hosts.
+function uuid() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6]&15)|64;
+  bytes[8] = (bytes[8]&63)|128;
+  const hex = Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('');
+  return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
+}
+async function act(action) {
+  if (posting || !editable(team) || wanted) return;
+  const id = team.id;
+  posting = true;
+  request?.abort();
+  request = null;
+  updateForm();
+  try {
+    if (action==='cancel' && !await boot.confirm(`确定取消“${team.name}”及其子团队吗？取消后无法恢复。`)) return;
+    const body = {action,request_id:uuid()};
+    if (action==='message') Object.assign(body,formData());
+    await boot.request(`${base}/${encodeURIComponent(id)}${session}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if (action==='message') {
+      $('#text').value = '';
+      drafts.delete(id);
+      snapshots.delete('mentions');
+    }
+    $('#feedback').textContent = {message:'已发布到公屏。',pause:'已暂停团队。',resume:'已恢复团队。',cancel:'已取消团队。'}[action];
+  } catch(e) {
+    $('#feedback').textContent = '操作失败：'+e.message;
+  } finally {
+    posting = false;
+    updateForm();
+    refresh();
+  }
+}
+$('#send').onclick = ()=>act('message');
+$('#pause').onclick = ()=>act(team.status==='paused'?'resume':'pause');
+$('#cancel').onclick = ()=>act('cancel');
+window.addEventListener('clonoth:panel-intent',e=>{
+  const id = e.detail?.table_id;
+  if (typeof id==='string' && id) { wanted = id; refresh(); }
+});
+const timer = setInterval(()=>{
+  if (!document.hidden && !request && (!team || editable(team))) refresh();
+},5000);
+document.addEventListener('visibilitychange',()=>{ if (!document.hidden) refresh(); });
+window.addEventListener('pagehide',()=>{stopped=true; clearInterval(timer); request?.abort();});
+refresh();
+</script>
+</body>
+</html>
