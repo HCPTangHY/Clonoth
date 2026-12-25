@@ -173,7 +173,6 @@ def runner_tool_actions(log) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 RUNTIME = {
-    "routing": {"entry_node_id": "entry"},
     "memory": {"auto_extract": {
         "enabled": True,
         "min_increment": 3,
@@ -194,7 +193,7 @@ def gate_suppressed(result) -> bool:
         session_id="sess-1",
         session_generation=1,
         caller_task_id=None,
-        input={},
+        input={"task_context": {"entry_node_id": "entry"}},
         result=result,
     )
     with temporary_workspace() as tmp:

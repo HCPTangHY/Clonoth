@@ -2,6 +2,7 @@
 Only model responses and test-tool bodies are supplied locally; no live restart.
 """
 import asyncio
+import threading
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -32,7 +33,7 @@ def test_interrupted_tools_resume_same_task_and_history_without_restart_inbound(
         (tmp_path/'config/nodes/main.yaml').write_text('id: main\ntype: ai\noutput_mode: hybrid\ntool_mode: native\ntool_access:\n  mode: all\n')
         sid = state.get_or_create_session(channel='web', conversation_key='web:restart')
         evt = state.eventlog.append(session_id=sid, component='test', type_='inbound_message',
-                                   payload={'text': 'Keep original work', 'use_branch': branch})
+                                   payload={'entry_node_id': 'main', 'text': 'Keep original work', 'use_branch': branch})
         state.record_inbound_message_event(evt)
         item = state.assign_next_task(worker_id='worker')
         tid = item['task_id']
@@ -140,7 +141,7 @@ def test_request_restart_initiator_checkpoints_proactively_without_sigterm_and_r
         sid = state.get_or_create_session(channel='web', conversation_key='web:initiator')
         evt = state.eventlog.append(
             session_id=sid, component='test', type_='inbound_message',
-            payload={'text': 'Deploy and verify', 'use_branch': False},
+            payload={'entry_node_id': 'main', 'text': 'Deploy and verify', 'use_branch': False},
         )
         state.record_inbound_message_event(evt)
         item = state.assign_next_task(worker_id='worker')
@@ -165,7 +166,7 @@ def test_request_restart_initiator_checkpoints_proactively_without_sigterm_and_r
 
         with patch.object(admin_api, '_admin_token', 'restart-test-token'), patch.object(admin_api, '_web_auth', None), \
              patch('toolbox.builtins.system.request_guard', new=AsyncMock(return_value=({'safety_level': 'auto'}, None))), \
-             patch('supervisor.api.threading.Thread', side_effect=capture_thread), \
+             patch('supervisor.api.threading', SimpleNamespace(Thread=capture_thread, Lock=threading.Lock)), \
              patch.object(runner, 'fetch_llm_secret', new=AsyncMock(return_value={})), \
              patch.object(runner, 'normalize_llm_secret', return_value=('test-key', 'http://model.invalid/v1', 'test-model')), \
              patch.object(ai_step, 'auto_discover_and_register'), patch.object(ai_step, 'load_external_plugins'), \

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 from typing import Any
@@ -464,6 +465,16 @@ def assemble_initial_messages(
         inbound_message=inbound_message,
     )
     return messages, _is_block_mode, system_prompt
+
+
+async def rebuild_dynamic_context_async(messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any] | None:
+    """Render synchronous prompt sections off-loop; only publish on the calling task."""
+    snapshot = list(messages)
+    kwargs['history'] = snapshot
+    message = await asyncio.to_thread(rebuild_dynamic_context, snapshot, **kwargs)
+    if message is not None:
+        messages.append(message)
+    return message
 
 
 def rebuild_dynamic_context(

@@ -1572,7 +1572,9 @@ async def run_ai_node(
         except Exception:
             step_count = 0
     else:
-        messages, _is_block_mode, system_prompt = assemble_initial_messages(
+        # Synchronous prompt sections may parse memory books and flush hit timestamps.
+        messages, _is_block_mode, system_prompt = await asyncio.to_thread(
+            assemble_initial_messages,
             workspace_root=rctx.workspace_root,
             runtime_cfg=runtime_cfg,
             node=node,

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +15,8 @@ import yaml
 
 from engine.builtin import memory_hits as hits
 from engine.builtin import knowledge_inject as knowledge
-from engine.builtin.dream import DreamHandler
+from engine.builtin.dream import _catalog
+from engine.dream_budget import plan_dream_batch
 from engine.tool_step import result_to_raw
 
 
@@ -82,7 +85,7 @@ def test_legacy_ids_not_guessed_and_last_deleted_id_is_removed(tmp_path):
     path = sidecar(tmp_path, {"same": now, "unknown": now})
     assert asyncio.run(knowledge.delete_memory({"book": "a", "id": "same"}, ctx(tmp_path)))["ok"]
     assert hits.read_hits(tmp_path)["same"] == now
-    assert json.loads(DreamHandler()._load_hit_cache_json(tmp_path)) == {}
+    assert not _catalog(tmp_path)  # Remaining item is manual, not a maintenance candidate.
     assert hits.read_hits(tmp_path)["same"] == now  # Dream is read-only.
     assert asyncio.run(knowledge.delete_memory({"book": "b", "id": "same"}, ctx(tmp_path, "other")))["ok"]
     assert json.loads(path.read_text()) == {"unknown": now}
@@ -90,9 +93,9 @@ def test_legacy_ids_not_guessed_and_last_deleted_id_is_removed(tmp_path):
 
 
 def test_dream_scoped_view_does_not_rewrite_other_scopes_or_old_hits(tmp_path):
-    a = book(tmp_path, "owner")
-    b = book(tmp_path, "other/@work")
-    scratch = book(tmp_path, "system.dream")
+    a = book(tmp_path, "owner", source="auto")
+    b = book(tmp_path, "other/@work", source="auto")
+    scratch = book(tmp_path, "system.dream", source="auto")
     record(tmp_path, "owner")
     record(tmp_path, "other/@work")
     hits.flush_hits(tmp_path)
@@ -101,14 +104,20 @@ def test_dream_scoped_view_does_not_rewrite_other_scopes_or_old_hits(tmp_path):
     data["legacy"] = "2000-01-01T00:00:00+00:00"
     path = sidecar(tmp_path, data)
     before = path.read_bytes()
-    dream = DreamHandler()
-    entries = dream._load_memory_topology_entries(tmp_path)
-    view = json.loads(dream._load_hit_cache_json(tmp_path, entries=entries))
-    assert set(view) == {hits.hit_key(tmp_path, p, "same") for p in (a, b)}
-    assert json.loads(dream._load_hit_cache_json(tmp_path, valid_ids=set())) == {}
+    entries = _catalog(tmp_path)
+    assert {e['_hit_key'] for e in entries} == {hits.hit_key(tmp_path, p, 'same') for p in (a, b)}
+    now = datetime.now(timezone.utc)
+    first = plan_dream_batch(entries, data, {}, now)
+    second = plan_dream_batch(entries, data, first['state'], now)
+    # Each run names its own physical source. Equal IDs in other workspaces
+    # must not become merge candidates or supply a timestamp.
+    for batch in (first, second):
+        row = json.loads(batch['instruction'].splitlines()[-1])
+        assert not row['group']
+        source = next(e for e in entries if e['_source_ns'] == batch['routes']['notes/same']['ns'])
+        assert row['last_hit'] == data[source['_hit_key']]
+    assert first['state']['scope'] != second['state']['scope']
     assert path.read_bytes() == before
-    clusters = json.loads(dream._build_keyword_topology_json(tmp_path))["clusters"]
-    assert {e["hit_key"] for e in clusters[0]["entries"]} == set(view)
 
 
 def test_root_isolation_and_flush_all(tmp_path):
@@ -205,3 +214,126 @@ def test_scoped_key_rejects_escape(tmp_path):
         hits.hit_key(tmp_path, tmp_path / "outside.yaml", "same")
     with pytest.raises(ValueError):
         hits._scoped_entry_exists(tmp_path, json.dumps(["../outside.yaml", "same"]))
+
+
+def test_delete_does_not_scan_or_flush_unrelated_hits(tmp_path, monkeypatch):
+    target = book(tmp_path, 'owner', 'target')
+    other = book(tmp_path, 'owner', 'other')
+    record(tmp_path, 'owner')
+    target_key, other_key = [hits.hit_key(tmp_path, p, 'same') for p in (target, other)]
+    sidecar(tmp_path, {target_key: 'before', other_key: 'before', 'unrelated': 'legacy'})
+    previous = hits._last_flush.copy()
+    main_thread = threading.get_ident()
+    threads = []
+    read = hits.read_hits
+
+    def track_read(root):
+        threads.append(threading.get_ident())
+        return read(root)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hits, 'read_hits', track_read)
+        patch.setattr(Path, 'rglob', lambda *a: pytest.fail('unexpected full scan'))
+        patch.setattr(hits, '_book_ids', lambda *a: pytest.fail('unrelated book read'))
+        assert asyncio.run(knowledge.delete_memory({'book': 'target', 'id': 'same'}, ctx(tmp_path)))['ok']
+    assert threads and main_thread not in threads
+    assert hits._last_flush == previous
+    assert set(hits._pending[tmp_path.resolve()]) == {other_key}
+    assert read(tmp_path) == {other_key: 'before', 'unrelated': 'legacy'}
+
+
+def test_flush_reads_each_book_once_and_rechecks_deleted_ids(tmp_path, monkeypatch):
+    path = book(tmp_path, 'owner')
+    rows = [{'id': str(i), 'content': 'test'} for i in range(37)]
+    path.write_text(yaml.safe_dump({'entries': rows}))
+    keys = record(tmp_path, 'owner')
+    removed = hits.hit_key(tmp_path, path, rows.pop()['id'])
+    path.write_text(yaml.safe_dump({'entries': rows}))
+    reads = []
+    original = hits._book_ids
+
+    def count(p):
+        reads.append(p)
+        return original(p)
+
+    monkeypatch.setattr(hits, '_book_ids', count)
+    hits.flush_hits(tmp_path)
+    assert reads == [path.resolve()]
+    assert set(hits.read_hits(tmp_path)) == keys - {removed}
+
+
+def test_retry_rechecks_legacy_id_after_failed_cleanup(tmp_path, monkeypatch):
+    book(tmp_path, 'owner')
+    sidecar(tmp_path, {'same': 'legacy'})
+    with monkeypatch.context() as patch:
+        patch.setattr(hits.os, 'replace', lambda *a: (_ for _ in ()).throw(OSError('disk full')))
+        assert asyncio.run(knowledge.delete_memory({'book': 'notes', 'id': 'same'}, ctx(tmp_path)))['ok']
+    book(tmp_path, 'other')
+    hits.flush_hits(tmp_path)
+    assert hits.read_hits(tmp_path) == {'same': 'legacy'}
+
+
+def test_catalog_reuses_unchanged_books_and_detects_external_edits(tmp_path, monkeypatch):
+    first = book(tmp_path, 'owner', 'a')
+    second = book(tmp_path, 'owner', 'b')
+    reads = []
+    original = Path.read_text
+
+    def read(path, *args, **kwargs):
+        reads.append(path)
+        return original(path, *args, **kwargs)
+
+    def load():
+        return [e['content'] for e in knowledge.load_memory_catalog(tmp_path, memory_book='owner')]
+
+    monkeypatch.setattr(Path, 'read_text', read)
+    assert load() == load() == ['owner/a', 'owner/b']
+    assert reads == [first, second]
+    old = first.stat()
+    replacement = first.with_suffix('.new')
+    replacement.write_text(original(first).replace('owner/a', 'owner/c'))
+    os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+    replacement.replace(first)
+    assert load() == ['owner/c', 'owner/b']
+    assert reads == [first, second, first]
+    second.unlink()
+    third = book(tmp_path, 'owner', 'd')
+    assert load() == ['owner/c', 'owner/d']
+    assert reads[-1] == third and len(reads) == 4
+    knowledge._invalidate_cache(tmp_path, memory_book='owner', path=first)
+    assert load() == ['owner/c', 'owner/d']
+    assert len(reads) == 5 and reads[-1] == first
+    first.write_text('entries: [')
+    assert load() == ['owner/d']
+    knowledge.invalidate_memory_cache(tmp_path, memory_book='owner')
+    assert load() == ['owner/d'] and reads[-2:] == [first, third]
+
+
+@pytest.mark.asyncio
+async def test_dynamic_rebuild_keeps_loop_responsive_and_cancellation_safe(monkeypatch):
+    from engine.inference import message_assembly as assembly
+
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    release = threading.Event()
+    messages = []
+
+    def render(snapshot, **kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        snapshot.append({'role': 'user', 'content': 'cancelled'})
+        loop.call_soon_threadsafe(finished.set)
+        return snapshot[-1]
+
+    monkeypatch.setattr(assembly, 'rebuild_dynamic_context', render)
+    task = asyncio.create_task(assembly.rebuild_dynamic_context_async(messages))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    await asyncio.wait_for(finished.wait(), 3)
+    assert messages == []

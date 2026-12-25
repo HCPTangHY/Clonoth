@@ -63,19 +63,21 @@ def read_hits(root: Path) -> dict[str, str]:
     return {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, str)}
 
 
-def _contains_id(path: Path, entry_id: str) -> bool:
+_SAFE_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+
+
+def _book_ids(path: Path) -> set[str]:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = yaml.load(path.read_text(encoding="utf-8"), Loader=_SAFE_LOADER)
     except FileNotFoundError:
-        return False
+        return set()
     entries = data.get("entries") if isinstance(data, dict) else None
-    return isinstance(entries, list) and any(
-        isinstance(e, dict) and str(e.get("id") or "").strip() == entry_id
-        for e in entries
-    )
+    if not isinstance(entries, list):
+        return set()
+    return {str(e.get("id") or "").strip() for e in entries if isinstance(e, dict)}
 
 
-def _scoped_entry_exists(root: Path, key: str) -> bool:
+def _scoped_entry_exists(root: Path, key: str, books: dict[Path, set[str]] | None = None) -> bool:
     identity = json.loads(key)
     if (not isinstance(identity, list) or len(identity) != 2
             or not all(isinstance(part, str) and part for part in identity)):
@@ -86,13 +88,18 @@ def _scoped_entry_exists(root: Path, key: str) -> bool:
     base = (root / "data" / "memory").resolve()
     path = (base / relative).resolve()
     path.relative_to(base)
-    return _contains_id(path, entry_id)
+    if books is None:
+        books = {}
+    if path not in books:
+        books[path] = _book_ids(path)
+    return entry_id in books[path]
 
 
-def _flush_locked(root: Path) -> None:
-    changes = _pending.get(root)
-    if not changes:
+def _flush_locked(root: Path, *, only: str | None = None) -> None:
+    pending = _pending.get(root)
+    if not pending:
         return
+    changes = pending if only is None else {only: pending[only]}
     directory = root / "data" / "memory"
     directory.mkdir(parents=True, exist_ok=True)
     # Merge only our changes under a process-shared lock; Dream never rewrites
@@ -100,11 +107,30 @@ def _flush_locked(root: Path) -> None:
     with (directory / ".hit_cache.lock").open("a") as guard:
         _lock_exclusive(guard)
         data = read_hits(root)
+        # Keep this index local to a single locked merge. Never use the prompt
+        # cache here: another process may have deleted an entry since injection.
+        books: dict[Path, set[str]] = {}
+        legacy = set()
         for key, timestamp in changes.items():
-            if timestamp is None or not _scoped_entry_exists(root, key):
+            if timestamp is None:
+                data.pop(key, None)
+                entry_id = json.loads(key)[1]
+                if entry_id in data:
+                    legacy.add(entry_id)
+            elif not _scoped_entry_exists(root, key, books):
                 data.pop(key, None)
             else:
                 data[key] = max(timestamp, data.get(key, ""))
+        # A legacy ID has no owner. Remove it only after its last copy is gone.
+        if legacy:
+            for path in directory.rglob('*.yaml'):
+                path = path.resolve()
+                path.relative_to(directory.resolve())
+                legacy.difference_update(books[path] if path in books else _book_ids(path))
+                if not legacy:
+                    break
+            for entry_id in legacy:
+                data.pop(entry_id, None)
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
@@ -117,8 +143,12 @@ def _flush_locked(root: Path) -> None:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-    changes.clear()
-    _last_flush[root] = time.monotonic()
+    if only is None:
+        pending.clear()
+        _last_flush[root] = time.monotonic()
+    else:
+        # A deletion must not postpone the normal flush of unrelated hits.
+        pending.pop(only)
 
 
 def flush_hits(root: Path | None = None) -> None:
@@ -152,13 +182,10 @@ def forget_hit(root: Path, book_path: Path, entry_id: str) -> None:
     root = root.resolve()
     with _lock:
         changes = _pending.setdefault(root, {})
-        changes[hit_key(root, book_path, entry_id)] = None
-        # Old ID-only hits have no reliable owner. Preserve them as unscoped
-        # evidence while any same-ID memory survives; never assign them to it.
+        key = hit_key(root, book_path, entry_id)
+        changes[key] = None
         try:
-            if not any(_contains_id(p, entry_id) for p in (root / "data" / "memory").rglob("*.yaml")):
-                changes[entry_id] = None
-            _flush_locked(root)
+            _flush_locked(root, only=key)
         except Exception:
             log.warning("Memory deleted but hit cache cleanup is pending", exc_info=True)
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 
 # [AutoC 2026-08-28] supervisor 端点路由所需。engine 进程同样可导入（与 mcp
@@ -41,6 +42,7 @@ import yaml
 from clonoth_runtime import get_int
 from engine.node import Node
 from engine.builtin.memory_hits import (
+    _SAFE_LOADER,
     hit_key as _memory_hit_key,
     record_hits as _record_hits,
     flush_hits as _flush_hit_cache,
@@ -477,42 +479,26 @@ def build_skill_messages(
 # ---------------------------------------------------------------------------
 
 class _MemoryCache:
-    """Per-workspace memory catalog cache keyed on time."""
+    """Per-directory snapshots. Readers recheck each file, including atomic replacements."""
 
-    # Why: memory catalog scans are now in this plugin, but prompt builds still
-    # need the same short cache. How: preserve the old cache API including
-    # invalidate(). Purpose: keep memory extraction and CRUD invalidation working.
-    # [2026-05-28] cache key 从 str(workspace_root) 改为 (str(workspace_root), memory_book)。
-    # 为什么：记忆 namespace 隔离后，不同 memory_book 的 catalog 互不相同。
-    # 怎么改：所有方法增加 keyword-only memory_book 参数，cache key 改为元组。
-    # 目的：不同 namespace 各自独立缓存，互不污染。
     _lock = threading.Lock()
-    _entries: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
-    _TTL = 2.0
+    _entries: dict[Path, dict[Path, tuple[tuple[int, ...], list[dict[str, Any]]]]] = {}
+
+    @staticmethod
+    def stamp(path: Path) -> tuple[int, ...]:
+        st = path.stat()
+        return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
 
     @classmethod
-    def get(cls, workspace_root: Path, *, memory_book: str = "") -> list[dict[str, Any]] | None:
-        key = (str(workspace_root), memory_book)
+    def invalidate(cls, workspace_root: Path, *, memory_book: str = "", path: Path | None = None) -> None:
+        directory = memory_dir(workspace_root, memory_book)
         with cls._lock:
-            entry = cls._entries.get(key)
-            if entry is None:
-                return None
-            ts, items = entry
-            if time.monotonic() - ts > cls._TTL:
-                return None
-            return items
-
-    @classmethod
-    def put(cls, workspace_root: Path, items: list[dict[str, Any]], *, memory_book: str = "") -> None:
-        key = (str(workspace_root), memory_book)
-        with cls._lock:
-            cls._entries[key] = (time.monotonic(), items)
-
-    @classmethod
-    def invalidate(cls, workspace_root: Path, *, memory_book: str = "") -> None:
-        key = (str(workspace_root), memory_book)
-        with cls._lock:
-            cls._entries.pop(key, None)
+            if path is None:
+                cls._entries.pop(directory, None)
+            elif directory in cls._entries:
+                remaining = cls._entries[directory].copy()
+                remaining.pop(path, None)
+                cls._entries[directory] = remaining
 
 
 def memory_dir(workspace_root: Path, memory_book: str = "") -> Path:
@@ -551,22 +537,25 @@ def load_memory_catalog(
     为什么：持久化子节点的记忆应存储在独立子目录，与主节点互不干扰。
     怎么改：memory_book 非空时扫 data/memory/{memory_book}/*.yaml，
     否则扫 data/memory/*.yaml（现有行为，不递归）。
-    缓存 key 用 (workspace_root, memory_book) 元组区分。
+    按目录隔离缓存，每次只重新解析新增或已变更的文件。
     """
-    if _use_cache:
-        cached = _MemoryCache.get(workspace_root, memory_book=memory_book)
-        if cached is not None:
-            return cached
-
     mem_dir = memory_dir(workspace_root, memory_book)
-    if not mem_dir.exists() or not mem_dir.is_dir():
-        return []
-
+    with _MemoryCache._lock:
+        previous = _MemoryCache._entries.get(mem_dir)
+    cached = previous if _use_cache and previous else {}
+    current = {}
     items: list[dict[str, Any]] = []
     for yaml_path in sorted(mem_dir.glob("*.yaml")):
         try:
+            stamp = _MemoryCache.stamp(yaml_path)
+            saved = cached.get(yaml_path)
+            if saved is not None and saved[0] == stamp:
+                current[yaml_path] = saved
+                items.extend(saved[1])
+                continue
             text = yaml_path.read_text(encoding="utf-8")
-            data = yaml.safe_load(text)
+            data = yaml.load(text, Loader=_SAFE_LOADER)
+            rows = []
             if not isinstance(data, dict):
                 continue
             book = str(data.get("book") or yaml_path.stem).strip()
@@ -619,7 +608,7 @@ def load_memory_catalog(
                 created_at = str(entry.get("created_at", "")).strip()
                 last_hit_at = str(entry.get("last_hit_at", "")).strip()
 
-                items.append({
+                rows.append({
                     "book": book,
                     "id": eid,
                     "_hit_key": _memory_hit_key(workspace_root, yaml_path, eid),
@@ -634,10 +623,19 @@ def load_memory_catalog(
                     "created_at": created_at,
                     "last_hit_at": last_hit_at,
                 })
+            if _MemoryCache.stamp(yaml_path) == stamp:
+                current[yaml_path] = (stamp, rows)
+            items.extend(rows)
         except Exception:
             continue
 
-    _MemoryCache.put(workspace_root, items, memory_book=memory_book)
+    # Publish only if no other load or explicit invalidation superseded us.
+    with _MemoryCache._lock:
+        if _MemoryCache._entries.get(mem_dir) is previous:
+            if current:
+                _MemoryCache._entries[mem_dir] = current
+            else:
+                _MemoryCache._entries.pop(mem_dir, None)
     return items
 
 
@@ -1416,8 +1414,6 @@ def build_knowledge_context(
         node.id in _SYSTEM_MEMORY_NODES
         and not str((node.extra or {}).get("memory_book") or "").strip()
     ):
-        from clonoth_runtime import get_entry_node_id
-
         _routed_ns = str((task_context or {}).get("_memory_route_ns") or "").strip()
         if not _routed_ns:
             _route_tbl = (task_context or {}).get("_memory_route")
@@ -1425,10 +1421,13 @@ def build_knowledge_context(
                 _first_rt = next((v for v in _route_tbl.values() if isinstance(v, dict)), None)
                 if _first_rt is not None:
                     _routed_ns = str(_first_rt.get("ns") or "").strip()
-        _mb = _routed_ns or get_entry_node_id(safe_runtime_cfg) or _mb
-        _effective_node_id = _mb
+        if _routed_ns:
+            _mb = _routed_ns
+            _effective_node_id = str(task_context.get("_memory_source_node") or _mb).strip()
     # [AutoC 2026-08-10] Workspace-scoped memory: load workspace dir first, then node dir.
     _ws_name = str((task_context or {}).get("workspace_name") or "").strip()
+    if node.id in _SYSTEM_MEMORY_NODES and (task_context or {}).get("_memory_route_ns"):
+        _ws_name = str(task_context.get("_memory_route_ws") or "").strip().lstrip("@")
     mem_entries = []
     if _ws_name:
         _ws_dir = _workspace_memory_dir(workspace_root, _mb, _ws_name)
@@ -1550,6 +1549,17 @@ async def _guard_mutation(
             ctx.node_id = original_id
     if err is not None:
         return _tool_err(err.get("error", "denied"), cancelled=bool(err.get("cancelled", False)))
+    if getattr(ctx, '_dream_batch', None) is not None:
+        # Approval is an await point. Do not replace another writer's changes,
+        # including changes to other entries in the same YAML file.
+        if path != ctx._dream_path or path.resolve() != path.absolute():
+            return _tool_err('Dream path changed while awaiting approval')
+        try:
+            current = path.read_bytes() if path.exists() else None
+        except OSError:
+            return _tool_err('Dream cannot recheck the selected book')
+        if current != ctx._dream_raw:
+            return _tool_err('Dream book changed while awaiting approval; defer this operation')
     return None
 
 
@@ -1783,7 +1793,7 @@ def _load_book(path: Path) -> dict[str, Any]:
         return {"book": path.stem, "entries": []}
     try:
         text = path.read_text(encoding="utf-8")
-        data = yaml.safe_load(text)
+        data = yaml.load(text, Loader=_SAFE_LOADER)
     except Exception:
         return {"book": path.stem, "entries": []}
     if not isinstance(data, dict):
@@ -1827,7 +1837,7 @@ def _memory_tool_scope(ctx: ToolContext) -> tuple[str, str]:
     return _effective_memory_ns(extra, node_id), str(getattr(ctx, "workspace_name", "") or "").strip()
 
 
-def _invalidate_cache(workspace_root: Path, *, memory_book: str = "") -> None:
+def _invalidate_cache(workspace_root: Path, *, memory_book: str = "", path: Path | None = None) -> None:
     """Clear the memory cache so the next prompt build picks up changes.
 
     [2026-05-28] 增加 memory_book 参数，与 _MemoryCache.invalidate 对齐。
@@ -1835,7 +1845,7 @@ def _invalidate_cache(workspace_root: Path, *, memory_book: str = "") -> None:
     目的：精确清除对应 namespace 的缓存。
     """
     try:
-        _MemoryCache.invalidate(workspace_root, memory_book=memory_book)
+        _MemoryCache.invalidate(workspace_root, memory_book=memory_book, path=path)
     except Exception:
         pass
 
@@ -1916,6 +1926,8 @@ async def save_memory(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     _ns_memory_book, _ws_name = _memory_tool_scope(ctx)
     # scope: "workspace" writes to @{workspace_name}/ subdir.
     _scope = str(args.get("scope") or "workspace").strip().lower()
+    if getattr(ctx, '_dream_exact_target', False):
+        _scope = 'workspace' if _ws_name else 'node'
     if _scope == "workspace" and _ws_name:
         _target_ns = f"{_ns_memory_book}/@{_ws_name}"
     else:
@@ -1928,21 +1940,22 @@ async def save_memory(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     _caller_nid = str(
         getattr(ctx, "_caller_node_id", "") or ctx.node_id or getattr(ctx, "_node_id", "") or ""
     ).strip()
-    _is_sys_mem_node = _caller_nid in _SYSTEM_MEMORY_NODES
+    _is_sys_mem_node = _caller_nid in _SYSTEM_MEMORY_NODES or hasattr(ctx, '_dream_batch')
     if _is_sys_mem_node:
         if constant:
             return _tool_err(f"system node ({_caller_nid}) cannot set constant=true")
         # Background extraction/cleanup must not create historical-scan triggers.
         scan_depth = 0
         for _check_ns in dict.fromkeys([_target_ns, _ns_memory_book, ""]):
-            for _cat_item in load_memory_catalog(ctx.workspace_root, memory_book=_check_ns):
+            catalog = await asyncio.to_thread(load_memory_catalog, ctx.workspace_root, memory_book=_check_ns)
+            for _cat_item in catalog:
                 if _cat_item.get("id") == mid and bool(_cat_item.get("constant", False)):
                     return _tool_err(
                         f"system node ({_caller_nid}) cannot modify constant memory: "
                         f"{_cat_item.get('book')}/{mid}"
                     )
     book_path = memory_dir(ctx.workspace_root, _target_ns) / f"{book}.yaml"
-    data = _load_book(book_path)
+    data = ctx._dream_data if hasattr(ctx, '_dream_batch') else await asyncio.to_thread(_load_book, book_path)
     data.setdefault("book", book)
 
     # [AutoC 2026-05-31] Why: save_memory 之前不写 created_at 和 source，
@@ -1970,8 +1983,15 @@ async def save_memory(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     found = False
     for i, e in enumerate(entries):
         if isinstance(e, dict) and str(e.get("id") or "").strip() == mid:
+            if getattr(ctx, '_dream_insert_only', False):
+                return _tool_err('Dream cannot overwrite an entry outside this batch')
             # 更新：保留原 created_at 和 source，刷新 updated_at；
             # 未显式传 node_ids 时保留原可见性，避免更新把条目 broadcast 给所有节点。
+            if hasattr(ctx, '_dream_batch'):
+                # A body-only edit must not silently erase omitted metadata.
+                for field in ('keywords', 'enabled', 'priority'):
+                    if args.get(field) is None and field in e:
+                        new_entry[field] = e[field]
             if raw_node_ids is None and e.get("node_ids"):
                 new_entry["node_ids"] = e.get("node_ids")
             new_entry["created_at"] = str(e.get("created_at") or "").strip() or _now_iso
@@ -1995,13 +2015,17 @@ async def save_memory(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
     _save_book(book_path, data)
     # invalidate 时也传 memory_book，精确清除对应 namespace 的缓存
-    _invalidate_cache(ctx.workspace_root, memory_book=_target_ns)
+    _invalidate_cache(ctx.workspace_root, memory_book=_target_ns, path=book_path)
     return _tool_ok(f"Memory {'updated' if found else 'saved'}: {book}/{mid}", book=book, id=mid, updated=found,
                     scope=_scope, workspace=_ws_name if _scope == 'workspace' and _ws_name else None)
 
 
 async def list_memories(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """List memory entries, optionally filtered by book."""
+    return await asyncio.to_thread(_list_memories, args, ctx)
+
+
+def _list_memories(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     # Why: list_memories is now plugin-owned like the memory catalog. How: keep
     # the old book scan and preview fields. Purpose: preserve the tool response.
     # [AutoC 2026-08-31] 与 save_memory 的 scope 语义对齐：workspace 作用域的
@@ -2109,23 +2133,31 @@ async def delete_memory(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
         candidates.append((memory_dir(ctx.workspace_root, _ns_memory_book) / f"{_ns_memory_book}.yaml", _ns_memory_book))
         candidates.append((memory_dir(ctx.workspace_root, "") / f"{_ns_memory_book}.yaml", ""))
 
-    book_path: Path | None = None
+    if getattr(ctx, '_dream_exact_target', False):
+        # A batch item may have disappeared; do not delete its namesake elsewhere.
+        candidates = candidates[:1]
+    data = None
     for _cand_path, _cand_ns in candidates:
         if not _cand_path.exists():
             continue
-        if book_path is None:
+        if hasattr(ctx, '_dream_batch'):
+            # Already loaded and version-checked by _prepare_dream_memory.
+            data = ctx._dream_data
             book_path, _ns_memory_book = _cand_path, _cand_ns
-        _cand_data = _load_book(_cand_path)
+            break
+        _cand_data = await asyncio.to_thread(_load_book, _cand_path)
         if any(
             isinstance(e, dict) and str(e.get("id") or "").strip() == mid
             for e in _cand_data.get("entries", [])
         ):
             book_path, _ns_memory_book = _cand_path, _cand_ns
+            data = _cand_data
             break
-    if book_path is None:
+    if data is None:
+        if any(path.exists() for path, _ in candidates):
+            return _tool_err(f"memory not found: {mid}")
         return _tool_err(f"book not found: {book}")
 
-    data = _load_book(book_path)
     entries = data.get("entries", [])
 
     # Why: constant memories are treated as protected baseline context. How: keep
@@ -2163,9 +2195,107 @@ async def delete_memory(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
                 pass  # Other books or concurrent writes keep the directory alive.
 
     # [2026-05-28] invalidate 时传 memory_book，精确清除对应 namespace 的缓存
-    _invalidate_cache(ctx.workspace_root, memory_book=_ns_memory_book)
-    _forget_memory_hit(ctx.workspace_root, book_path, mid)
+    _invalidate_cache(ctx.workspace_root, memory_book=_ns_memory_book, path=book_path)
+    await asyncio.to_thread(_forget_memory_hit, ctx.workspace_root, book_path, mid)
     return _tool_ok(f"Memory deleted: {book}/{mid}", book=book, id=mid, deleted=True)
+
+
+def _dream_page(args: dict, run: Any, key: str, entry: dict) -> dict:
+    """Record progress only for a contiguous page of the version we selected."""
+    if not hasattr(run, '_dream_offsets'):
+        run._dream_offsets = {}
+    if not hasattr(run, '_dream_full_reads'):
+        run._dream_full_reads = set()
+    offsets = run._dream_offsets
+    resume = run.task_context.get('_dream_resume') or {}
+    expected = offsets.get(key, resume.get(key, 0))
+    if expected == -1:
+        expected = 0
+    offset = args.get('offset') if args.get('offset') is not None else expected
+    limit = args.get('limit') if args.get('limit') is not None else 3000
+    text = str(entry.get('content') or '')
+    if type(offset) is not int or offset < 0 or offset not in (0, expected) or (offset and offset >= len(text)):
+        return _tool_err('Use the next consecutive character offset or restart at 0')
+    if type(limit) is not int or not 1 <= limit <= 3000:
+        return _tool_err('Dream page limit must be an integer from 1 to 3000')
+    end = min(offset + limit, len(text))
+    if offset == 0:
+        run._dream_full_reads.add(key)
+    more = end < len(text)
+    book, mid = key.split('/', 1)
+    page = {'offset': offset, 'next_offset': end if more else None, 'has_more': more,
+            'total_chars': len(text), 'can_modify': not more and key in run._dream_full_reads,
+            'entries': [{'book': book, 'id': mid, 'content': text[offset:end]}]}
+    result = _tool_ok(json.dumps(page, ensure_ascii=False), **page)
+    offsets[key] = end if more else -1
+    return result
+
+
+def _read_dream_book(path: Path, book: str) -> tuple[bytes | None, Any]:
+    raw = path.read_bytes() if path.exists() else None
+    data = yaml.load(raw, Loader=_SAFE_LOADER) if raw is not None else {'book': book, 'entries': []}
+    return raw, data
+
+
+async def _prepare_dream_memory(args: dict, ctx: ToolContext, action: str) -> dict | None:
+    """Use the batch's exact file, never ordinary listing or fallback search."""
+    from engine.dream_budget import entry_version
+
+    run = ctx._dream_batch
+    book, mid = str(args.get('book') or '').strip(), str(args.get('id') or '').strip()
+    if not _BOOK_NAME_RE.fullmatch(book) or not _MEMORY_ID_RE.fullmatch(mid):
+        return _tool_err('Dream requires an explicit valid book and id')
+    routes = run.task_context.get('_memory_route') or {}
+    key = f'{book}/{mid}'
+    exact = key in routes
+    target = routes.get(key) if exact else routes.get(book) if action == 'upsert' else None
+    if not isinstance(target, dict):
+        return _tool_err('Ambiguous or unauthorized Dream target')
+    ns, ws = target.get('ns'), target.get('ws')
+    selected = [(row.get('ns'), row.get('ws')) for name, row in routes.items()
+                if '/' in name and isinstance(row, dict)]
+    if not selected or any(scope != (ns, ws) for scope in selected):
+        return _tool_err('Dream cannot cross the selected scope')
+    if any(not isinstance(s, str) or s.strip() != s or s in ('.', '..') or any(c in s for c in '/\\:\0')
+           for s in (ns, ws)):
+        return _tool_err('Invalid Dream scope')
+    ws = ws.removeprefix('@')
+    if ns.startswith('@') or (not ns and ws) or ws.startswith('@') or target.get('ws') == '@':
+        return _tool_err('Invalid Dream workspace')
+    folder = memory_dir(ctx.workspace_root, ns)
+    path = (folder / f'@{ws}' if ws else folder) / f'{book}.yaml'
+    if path.resolve() != path.absolute():
+        return _tool_err('Dream cannot follow symbolic links')
+    try:
+        raw, data = await asyncio.to_thread(_read_dream_book, path, book)
+    except (OSError, yaml.YAMLError, UnicodeError):
+        return _tool_err('Dream cannot read the selected book')
+    if not isinstance(data, dict) or not isinstance(data.get('entries'), list):
+        return _tool_err('Invalid Dream book')
+    matches = [row for row in data['entries'] if isinstance(row, dict) and str(row.get('id', '')).strip() == mid]
+    if exact:
+        if len(matches) != 1 or target.get('version') != entry_version(matches[0]):
+            return _tool_err('Dream entry changed, disappeared or is ambiguous')
+        entry = matches[0]
+        if entry.get('source') != 'auto' or entry.get('constant'):
+            return _tool_err('Manual and constant memories are protected')
+        if action == 'list':
+            return _dream_page(args, run, key, entry)
+        # Reading and deleting in the same model response is not a review: the
+        # model must have received the last page in a subsequent request.
+        offsets = getattr(run, '_dream_offsets', {})
+        seen = getattr(run, '_dream_seen', offsets)
+        if (offsets.get(key) != -1 or seen.get(key) != -1
+                or key not in getattr(run, '_dream_full_reads', ())):
+            return _tool_err('Read the full entry from offset 0 in this run before changing it')
+    elif matches:
+        return _tool_err('Dream cannot overwrite an entry outside this batch')
+    # Pin new entries too: scope=node must not redirect a workspace insert.
+    ctx._memory_target = (ns, ws)
+    ctx._dream_exact_target = True
+    ctx._dream_insert_only = not exact
+    ctx._dream_data, ctx._dream_path, ctx._dream_raw = data, path, raw
+    return None
 
 
 async def manage_memory(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -2177,6 +2307,10 @@ async def manage_memory(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     if not isinstance(args, dict):
         return _tool_err("arguments must be an object")
     action = _resolve_action(args)
+    if hasattr(ctx, '_dream_batch'):
+        response = await _prepare_dream_memory(args, ctx, action)
+        if response is not None:
+            return response
     if action == "list":
         return await list_memories(args, ctx)
     if action == "upsert":
@@ -2712,7 +2846,7 @@ def _memory_raw_put_endpoint(ns: str, book: str, payload: Any, request: Any) -> 
     data.setdefault("book", book)
     p.parent.mkdir(parents=True, exist_ok=True)
     _save_book(p, data)
-    _invalidate_cache(ws, memory_book=(ns or "").strip("/"))
+    _invalidate_cache(ws, memory_book=(ns or "").strip("/"), path=p)
     return {"ok": True}
 
 
@@ -2735,7 +2869,7 @@ def _memory_delete_entry_endpoint(ns: str, book: str, id: str, request: Any) -> 
             p.unlink()
         except Exception:
             pass
-    _invalidate_cache(ws, memory_book=(ns or "").strip("/"))
+    _invalidate_cache(ws, memory_book=(ns or "").strip("/"), path=p)
     return {"ok": True, "deleted": id}
 
 

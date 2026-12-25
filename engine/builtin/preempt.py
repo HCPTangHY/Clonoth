@@ -8,7 +8,7 @@ from engine.attachments import build_multimodal_content
 # How: return a local HookResult-compatible shape instead. Purpose: avoid
 # cycles while keeping the existing hook registry duck-typed.
 from .result import hook_result
-from engine.inference.message_assembly import rebuild_dynamic_context
+from engine.inference.message_assembly import rebuild_dynamic_context_async as rebuild_dynamic_context
 from engine.protocol import ACTION_CANCELLED, ACTION_FAIL, ACTION_PREEMPTED, TaskAction
 
 logger = logging.getLogger(__name__)
@@ -303,7 +303,7 @@ async def _inject_preempt_message(ctx: Any, ls: Any) -> None:
     # Publish to the live prompt only after the input row is durable.
     if not delivery_ids or not any(row.get("id") == message.get("id") for row in ls.messages):
         ls.messages.append(message)
-    rebuild_dynamic_context(
+    await rebuild_dynamic_context(
         ls.messages,
         workspace_root=ls.rctx.workspace_root,
         node=ls.node,

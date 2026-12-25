@@ -345,6 +345,27 @@ class MutationGuardTests(TempRootCase):
 
 
 class SystemNodeConstantBaselineTests(TempRootCase):
+    async def test_extractor_uses_source_identity_and_workspace_without_runtime_fallback(self) -> None:
+        from engine.runner import _build_task_context
+        source = self.root / "data" / "memory" / "shared" / "@private"
+        source.mkdir(parents=True)
+        (source / "rules.yaml").write_text(yaml.safe_dump({"book": "rules", "entries": [
+            {"id": node, "node_ids": [node], "constant": True, "content": "FOR-" + node}
+            for node in ("coder", "shared", "other")
+        ]}), encoding="utf-8")
+        data = yaml.safe_load((NODES_DIR / "system.memory_extractor.yaml").read_text(encoding="utf-8"))
+        node = _node_from_dict(self.root, "system.memory_extractor", data)
+        cfg = {"routing": {"entry_node_id": "shared"}}
+        ctx = _build_task_context({"_memory_route_ns": "shared", "_memory_source_node": "coder",
+                                   "_memory_route_ws": "private", "_system_task": True})
+        _, _, baseline, _ = build_knowledge_context(self.root, node, "", [], cfg, task_context=ctx)
+        text = "\n".join(m["content"] for m in baseline)
+        self.assertIn("FOR-coder", text)
+        self.assertNotIn("FOR-other", text)
+        self.assertNotIn("FOR-shared", text)
+        _, _, unrouted, _ = build_knowledge_context(self.root, node, "", [], cfg, task_context={"workspace_name": "private"})
+        self.assertFalse(unrouted)
+
     async def test_system_node_constant_block_comes_from_routed_namespace(self) -> None:
         source = self.root / "data" / "memory" / "child_source"
         source.mkdir(parents=True)
@@ -594,7 +615,7 @@ def fake_task(
         session_id=session_id,
         session_generation=1,
         caller_task_id=caller_task_id,
-        input=input_data or {},
+        input={"task_context": {"entry_node_id": node_id}, **(input_data or {})},
         result=result if result is not None else {"action": "finish"},
     )
 
@@ -607,7 +628,6 @@ def message(role: str, content: str, *, task_id: str = "t1", message_type: str =
 
 
 RUNTIME = {
-    "entry_node_id": "entry",
     "memory": {"auto_extract": {
         "enabled": True, "min_increment": 3, "min_messages": 1,
         "idle_fallback_delay_sec": 60, "min_fallback_tasks": 1,
@@ -627,7 +647,7 @@ class BackgroundExtractHarness(unittest.IsolatedAsyncioTestCase):
             "session_id": "sess-1",
             "workspace_root": self.root,
             "create_task": lambda **kw: self.created.append(kw),
-            "acquire_lock": lambda: _NullLock(),
+            "acquire_lock": _NullLock(),
             "current_session_generation": lambda sid: 1,
         }
 
@@ -647,7 +667,6 @@ class BackgroundExtractHarness(unittest.IsolatedAsyncioTestCase):
         store_cls = _FakeStore
         return [
             patch.object(mem_extract, "load_runtime_config", lambda _root: RUNTIME),
-            patch.object(mem_extract, "get_entry_node_id", lambda cfg: cfg.get("entry_node_id", "")),
             patch.object(mem_extract.threading, "Timer", self._fake_timer),
             patch("engine.conversation_store.ConversationStore", store_cls),
         ]
@@ -680,8 +699,55 @@ class _NullLock:
 
 
 class BackgroundExtractTests(BackgroundExtractHarness):
+    async def test_only_real_entry_finishes_count(self) -> None:
+        for task in (
+            fake_task(node_id="system.dream"), fake_task(node_id="_worker"),
+            fake_task(caller_task_id="parent", input_data={"dispatch_context_mode": "accumulate"}),
+            fake_task(input_data={"task_context": {}}),
+            fake_task(input_data={"task_context": {"entry_node_id": "someone_else"}}),
+            fake_task(input_data={"task_context": {"entry_node_id": "entry", "is_system_task": True}}),
+            *(fake_task(input_data={key: True}) for key in (
+                "_system_task", "_member_entry", "_async_dispatch", "_dispatch_origin",
+                "child_session_id", "_output_chain", "schedule_id", "_execution_origin_task_id",
+                "_dispatch_owner_root_task_id",
+            )),
+        ):
+            await self._complete(task, messages=[message("user", "internal")])
+        self.assertFalse(self.handler._memory_extract_pending_task_ids)
+        self.assertFalse(self.timers)
+
+    async def test_switch_isolates_batches_and_preserves_old_branch_idle_work(self) -> None:
+        messages = [message("user", "a only", task_id="a")]
+        await self._complete(fake_task(node_id="a", task_id="a", session_id="branch_a"), messages=messages)
+        stale = self.timers[-1][1]
+        for i in range(3):
+            self.handler.on_inbound(self.ctx)
+            tid = f"b{i}"
+            messages.append(message("user", f"b only {i}", task_id=tid))
+            await self._complete(fake_task(node_id="b", task_id=tid,
+                                          result={"action": "finish", "_memory_book": "shared"}), messages=messages)
+            self.assertEqual(len(self.created), int(i == 2))
+        first = self.created[0]["input_data"]
+        self.assertEqual(first["_memory_route_ns"], "shared")
+        self.assertEqual(first["_memory_source_node"], "b")
+        self.assertNotIn("a only", first["instruction"])
+        self.assertEqual(first["instruction"].count("b only"), 3)
+        with patch.object(mem_extract.threading, "current_thread", return_value=stale):
+            stale.fn(*stale.args)
+        self.assertEqual(len(self.created), 1)
+        timer = self.timers[-1][1]
+        with patch.object(mem_extract.threading, "current_thread", return_value=timer):
+            timer.fn(*timer.args)
+        self.assertEqual(len(self.created), 2)
+        second = self.created[1]["input_data"]
+        self.assertEqual(second["_memory_route_ns"], "a")
+        self.assertIn("a only", second["instruction"])
+        self.assertNotIn("b only", second["instruction"])
+        self.assertEqual(self.created[1]["session_id"], "sess-1")
+        self.assertFalse(self.handler._task_routes)
+
     async def test_inbound_type_blocks_dispatch_and_tool_results(self) -> None:
-        for inbound_type in ("dispatch_result", "async_tool_result"):
+        for inbound_type in ("dispatch_result", "async_tool_result", "agent_message"):
             await self._complete(
                 fake_task(input_data={"inbound_message_type": inbound_type}),
                 messages=[message("user", "hello"), message("assistant", "hi")],
