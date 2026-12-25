@@ -12,7 +12,6 @@ export const NodeSettingsPage = () => {
   const {
     adminToken,
     availableNodes,
-    defaultNodeId,
     entryNodeId,
     isAuthenticated,
     setAvailableNodes,
@@ -39,7 +38,7 @@ export const NodeSettingsPage = () => {
       <div className="mb-5">
         <p className="font-mono text-[0.6rem] uppercase tracking-[0.22em] text-[var(--duties-tertiary)]">设置</p>
         <h2 className="mt-1 font-mono text-xl font-semibold tracking-[-0.04em]">入口节点</h2>
-        <p className="mt-2 max-w-xl text-sm text-[var(--duties-secondary)]">选择新聊天消息未指定覆盖节点时使用的默认节点。</p>
+        <p className="mt-2 max-w-xl text-sm text-[var(--duties-secondary)]">此选择保存在本客户端，只用于连接此服务器时的新对话，不改变已有会话。</p>
       </div>
 
       {!isAuthenticated ? (
@@ -54,13 +53,13 @@ export const NodeSettingsPage = () => {
             onChange={e => setEntryNodeId(e.target.value)}
             value={entryNodeId}
           >
-            <option value="">跟随服务端默认入口</option>
+            <option value="" disabled>{availableNodes.length ? '请选择入口节点' : '暂无可用节点'}</option>
             {availableNodes.map(n => (
               <option key={n.id} value={n.id}>{n.name || n.id}{n.description ? ` — ${n.description}` : ''}</option>
             ))}
           </select>
           {loadError && <p className="mt-2 text-xs text-red-500">{loadError}</p>}
-          <p className="mt-3 font-mono text-[0.6rem] text-[var(--duties-tertiary)]">当前值：{entryNodeId || defaultNodeId || '跟随服务端'}</p>
+          <p className="mt-3 font-mono text-[0.6rem] text-[var(--duties-tertiary)]">当前值：{entryNodeId || '未选择'}</p>
         </div>
       )}
     </section>

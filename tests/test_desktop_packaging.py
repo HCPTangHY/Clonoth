@@ -65,6 +65,7 @@ class DesktopPackagingTests(unittest.TestCase):
             dist = Path('adapters/web/frontend/dist')
             sdk = 'remote_worker_sdk/clonoth_remote_worker/__init__.py'
             tracked = ['main.py', 'engine/__main__.py', 'config/runtime.yaml', 'plugins/ide/web/index.html', sdk]
+            tracked.append('tools/switch_node.py.disabled')
             preview = ['supervisor/desktop.py', 'supervisor/notifications.py', 'toolbox/shells.py',
                        'supervisor/worker_directory.py', 'supervisor/worker_api.py', *package.SDK_FILES[1:]]
             preview += ['plugins/computer_use/' + p for p in package.CU_FILES]

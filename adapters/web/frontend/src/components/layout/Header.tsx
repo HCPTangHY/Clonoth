@@ -5,11 +5,12 @@
 // aligned with the reducer-backed chat flow.
 import { useEffect, useState } from 'react';
 
-import { getActiveNode, getAppConfig, getNodes, getSessionWorkspace } from '../../api/supervisorClient';
+import { getAppConfig, getNodes, getSessionWorkspace, regenerateSessionTitle } from '../../api/supervisorClient';
 import { usePluginsStore } from '../../store/pluginsStore';
-import { useSettingsStore } from '../../store/settingsStore';
+import { refreshActiveNode, useSettingsStore } from '../../store/settingsStore';
 import { useViewStore } from '../../store/viewStore';
-import { Button, Icon } from '../common';
+import { Button, Icon, Modal } from '../common';
+import { useChildGroups } from '../plugins/ChildGroups';
 import { PluginSlotHost } from '../plugins/PluginSlotHost';
 import { SessionConfigModal } from '../settings/SessionConfigModal';
 
@@ -17,65 +18,102 @@ interface HeaderProps {
   title: string;
   sessionId: string;
   isGenerating: boolean;
-  onTitleChange?: (newTitle: string) => void;
+  onTitleChange?: (newTitle: string) => Promise<void>;
   viewingChildNodeId?: string;
   onExitChildSession?: () => void;
 }
 
-export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingChildNodeId, onExitChildSession }: HeaderProps) => {
+function TitleEditor({ title, sessionId, save, close }: {
+  title: string; sessionId: string; save: (value: string) => Promise<void>; close: () => void;
+}) {
+  const canGenerate = usePluginsStore(s => s.plugins.some(plugin => plugin.name === 'session_title'));
+  // Follow incoming titles until the user starts editing. An unrelated WS update must not discard their draft.
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState<'save' | 'generate' | null>(null);
+  const [error, setError] = useState('');
+  const [submitted, setSubmitted] = useState(false);
+  const value = draft ?? title;
+  const trimmed = value.trim();
+  const tooLong = [...trimmed].length > 120;
+  const submit = async (action: 'save' | 'generate') => {
+    if (busy) return;
+    setBusy(action);
+    setError('');
+    try {
+      if (action === 'save') {
+        await save(trimmed);
+        close();
+      } else {
+        setDraft(null);
+        await regenerateSessionTitle(sessionId);
+        setSubmitted(true);
+      }
+    } catch (err) {
+      setError(`${action === 'save' ? '保存' : '提交'}失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <Modal open title="编辑对话标题" maxWidth="max-w-sm" onClose={() => { if (!busy) close(); }}>
+      <form className="space-y-3 p-4" onSubmit={event => {
+        event.preventDefault();
+        if (trimmed && !tooLong && trimmed !== title) void submit('save');
+      }}>
+        <input autoFocus aria-label="对话标题" value={value} disabled={!!busy} aria-invalid={tooLong}
+          className="w-full rounded-none border border-[var(--duties-border)] bg-[var(--duties-bg)] px-3 py-2 text-sm outline-none focus:border-[var(--duties-text)]"
+          onChange={event => { setDraft(event.target.value); setError(''); }} />
+        {tooLong || error ? <p role="alert" className="break-words text-xs text-[var(--duties-text)]">{tooLong ? '标题不能超过 120 个字符。' : error}</p>
+          : submitted && <p role="status" className="text-xs text-[var(--duties-secondary)]">已提交生成任务。生成后会自动更新标题。</p>}
+        <div className="flex flex-wrap justify-end gap-2">
+          {canGenerate && <Button compact className="mr-auto gap-1" disabled={!!busy || submitted || value !== title}
+            title="根据已有对话重新生成标题" onClick={() => void submit('generate')}>
+            <Icon name="refresh" size={14} />{busy === 'generate' ? '提交中…' : '重新生成'}
+          </Button>}
+          <Button compact disabled={!!busy} onClick={close}>{submitted ? '关闭' : '取消'}</Button>
+          <Button compact type="submit" variant="primary" disabled={!!busy || !trimmed || tooLong || trimmed === title}>
+            {busy === 'save' ? '保存中…' : '保存'}
+          </Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+export const Header = ({ title: sessionTitle, sessionId, isGenerating, onTitleChange, viewingChildNodeId, onExitChildSession }: HeaderProps) => {
   const {
-    adminToken, availableNodes, activeNodeId, pendingEntryNodeId, entryNodeId, defaultNodeId, activeEffectiveModel,
+    adminToken, availableNodes, activeNodeId, pendingEntryNodeId, entryNodeId, activeEffectiveModel,
     setActiveNode, setGlobalConfig, setAvailableNodes,
     sessionWorkspaceName: workspaceName, setSessionWorkspaceName: setWorkspaceName,
   } = useSettingsStore();
+  const { claimed, bySession } = useChildGroups();
+  const title = claimed.get(sessionId) || sessionTitle;
+  const childGroupIds = bySession.get(sessionId)?.map(group => group.id);
   const hasSession = sessionId && sessionId !== 'no-session';
-  const displayNodeId = hasSession ? activeNodeId : pendingEntryNodeId || entryNodeId || defaultNodeId;
+  const displayNodeId = hasSession ? activeNodeId : pendingEntryNodeId || entryNodeId;
   const activeNode = availableNodes.find(n => n.id === displayNodeId);
   const [configModalFocus, setConfigModalFocus] = useState<'node' | 'model' | 'workspace' | 'title' | null>(null);
-  const [draftTitle, setDraftTitle] = useState(title);
+  const editTitle = hasSession && !viewingChildNodeId ? onTitleChange : undefined;
   // [AutoC 2026-08-27] Standalone panel entries come from the unified registry
   // (host built-ins may declare standalone too; today only plugins do).
   const pluginPanels = usePluginsStore((s) => s.standalonePanels);
 
-  // Sync draft when title prop changes from outside
-  useEffect(() => { setDraftTitle(title); }, [title]);
+  useEffect(() => { setConfigModalFocus(focus => focus === 'title' ? null : focus); }, [sessionId]);
 
   // 后端 /active_node 返回已解析的有效模型；Header 不再自行拼 fallback。
   const nodeLabel = activeNode?.name || displayNodeId || '选择节点';
   const displayModel = (hasSession && activeEffectiveModel) || '(默认)';
 
   const openSessionConfigModal = (focus: 'node' | 'model' | 'workspace' | 'title') => {
-    if (focus === 'title') {
-      setDraftTitle(title);
-    }
     setConfigModalFocus(focus);
-  };
-
-  const handleTitleSave = () => {
-    const trimmed = draftTitle.trim();
-    setConfigModalFocus(null);
-    if (trimmed && trimmed !== title && onTitleChange) {
-      onTitleChange(trimmed);
-    } else {
-      setDraftTitle(title);
-    }
   };
 
   // Fetch active node from backend when sessionId changes — backend is source of truth
   useEffect(() => {
     if (!sessionId || sessionId === 'no-session') return;
-    let cancelled = false;
-    getActiveNode(sessionId)
-      .then(r => {
-        if (cancelled) return;
-        setActiveNode(r.node_id, r.is_override, r.default_node_id, {
-          provider: r.effective_provider || '',
-          model: r.effective_model || '',
-          baseUrl: r.effective_base_url || '',
-        });
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
+    void refreshActiveNode(sessionId).catch(() => {});
+    return () => setActiveNode('');
   }, [sessionId, setActiveNode]);
 
   // Fetch global config once
@@ -115,12 +153,10 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
               click affordance while viewingChildNodeId is present. Purpose: the
               title editor remains scoped to parent conversations only. */}
           <div className="flex items-center gap-2">
-            <h2
-              className={`min-w-0 truncate font-mono text-sm font-semibold tracking-[-0.03em]${onTitleChange && !viewingChildNodeId ? ' cursor-pointer transition-colors hover:text-[var(--duties-text)]' : ''}`}
-              onClick={onTitleChange && !viewingChildNodeId ? () => openSessionConfigModal('title') : undefined}
-              title={onTitleChange && !viewingChildNodeId ? '点击编辑标题' : undefined}
-            >
-              {title}
+            <h2 className="min-w-0 truncate font-mono text-sm font-semibold tracking-[-0.03em]">
+              {editTitle ? <button type="button" aria-haspopup="dialog" aria-label={`编辑对话标题：${title}`} title="点击编辑标题"
+                className="block max-w-full truncate transition-colors hover:text-[var(--duties-text)] focus-visible:underline active:text-[var(--duties-text)]"
+                onClick={() => openSessionConfigModal('title')}>{title}</button> : title}
             </h2>
             <span
               className="inline-flex max-w-[45%] shrink-0 cursor-pointer items-center gap-0.5 border border-[var(--duties-border)] px-1.5 py-0.5 font-mono text-[0.55rem] text-[var(--duties-tertiary)] transition-colors hover:border-[var(--duties-text)] hover:text-[var(--duties-text)]"
@@ -144,7 +180,7 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
               }}
               title={workspaceName ? '左键打开文件树 · 右键编辑工作区' : '设置工作区'}
             >
-              <Icon name="folder" size={11} className="relative -top-[3px] shrink-0" />
+              <Icon name="folder" size={11} className="shrink-0" />
               <span className="truncate">{workspaceName || '设置工作区'}</span>
             </span>
           </div>
@@ -205,31 +241,13 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
           ))}
 
           {/* Reserved slot: plugins may append small header widgets. */}
-          <PluginSlotHost slot="header_actions" data={{ sessionId, isChildSession: Boolean(viewingChildNodeId) }} />
+          <PluginSlotHost slot="header_actions" data={{ sessionId, childGroupIds, isChildSession: Boolean(viewingChildNodeId) }} />
         </div>
       </div>
     </header>
       {/* Title edit modal */}
-      {configModalFocus === 'title' && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={() => setConfigModalFocus(null)}>
-          <div className="w-full max-w-sm border border-[var(--duties-border)] bg-[var(--duties-panel)] p-4 shadow-lg" onClick={(e) => e.stopPropagation()}>
-            <p className="mb-3 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-[var(--duties-tertiary)]">编辑对话标题</p>
-            <input
-              autoFocus
-              className="mb-3 w-full border border-[var(--duties-border)] bg-[var(--duties-bg)] px-2 py-1.5 font-mono text-sm outline-none focus:border-[var(--duties-accent)]"
-              onChange={(e) => setDraftTitle(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleTitleSave();
-                if (e.key === 'Escape') setConfigModalFocus(null);
-              }}
-              value={draftTitle}
-            />
-            <div className="flex justify-end gap-2">
-              <Button className="h-7 px-3 text-[0.6rem]" onClick={() => setConfigModalFocus(null)} variant="ghost">取消</Button>
-              <Button className="h-7 px-3 text-[0.6rem]" onClick={handleTitleSave}>保存</Button>
-            </div>
-          </div>
-        </div>
+      {configModalFocus === 'title' && editTitle && (
+        <TitleEditor key={sessionId} sessionId={sessionId} title={title} save={editTitle} close={() => setConfigModalFocus(null)} />
       )}
       {configModalFocus && configModalFocus !== 'title' && (
         <SessionConfigModal

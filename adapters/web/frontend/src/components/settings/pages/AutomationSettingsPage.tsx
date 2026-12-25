@@ -13,11 +13,8 @@ import { AuthRequired, Card, FieldLabel, PageHeader, PageShell, StatusText, Text
 import { parseSchedules, serializeSchedules, type ScheduleFormState } from '../settingsStructuredConfig';
 
 function emptySchedule(id: string): ScheduleFormState {
-  // [2026-06-02] Provide a normalized schedule draft. Why: the backend exposes only
-  // raw schedules.yaml writes. How: create a message-type task with disabled false
-  // defaults and required fields. Purpose: new tasks can be created from the list and
-  // then completed in the right-panel form.
-  return { id, cron: '0 0 * * *', type: 'message', text: '', command: '', enabled: true, once: false, conversation_key: '', entry_node_id: '', workflow_id: '', timeout: '', silent: true };
+  // Keep drafts disabled until the delivery target and message are configured.
+  return { id, cron: '0 0 * * *', type: 'message', text: '', command: '', enabled: false, once: false, conversation_key: '', entry_node_id: '', workflow_id: '', timeout: '', silent: true };
 }
 
 export const AutomationSettingsPage = () => {
@@ -94,7 +91,7 @@ export const AutomationSettingsPage = () => {
 
   return (
     <PageShell>
-      <PageHeader description="查看 data/schedules.yaml 中的定时任务。cron 时间按 UTC 解释，选择任务后在右栏编辑字段。" title="自动化" />
+      <PageHeader description="cron 时间按 UTC 解释。新建任务默认停用，请在右栏配置后启用。向未绑定入口的会话发送消息时，请在高级字段中填写 entry_node_id。" title="自动化" />
       {!isAuthenticated ? <AuthRequired /> : (
         <Card title="定时任务列表" description="每项显示 ID、cron、类型、启用状态和 text 预览。字段表单与 Raw YAML fallback 位于右栏。">
           <div className="mb-3 flex flex-wrap gap-2">

@@ -54,7 +54,7 @@ export const Modal = ({
           </div>
           <button
             aria-label={`关闭${title}`}
-            className="rounded-sm p-1 text-[var(--duties-tertiary)] transition-colors hover:bg-[var(--duties-muted)] hover:text-[var(--duties-text)]"
+            className="p-1 text-[var(--duties-tertiary)] transition-colors hover:bg-[var(--duties-muted)] hover:text-[var(--duties-text)]"
             onClick={onClose}
             type="button"
           >

@@ -6,6 +6,7 @@ import type { ButtonHTMLAttributes, PropsWithChildren } from 'react';
 type ButtonVariant = 'primary' | 'ghost' | 'danger';
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  compact?: boolean;
   variant?: ButtonVariant;
 }
 
@@ -20,9 +21,9 @@ const variantClassName: Record<ButtonVariant, string> = {
   danger: 'border-red-700 bg-red-950/30 text-red-300 hover:border-red-400 hover:bg-red-900/40 hover:text-red-100',
 };
 
-export const Button = ({ children, className = '', variant = 'ghost', type = 'button', ...props }: PropsWithChildren<ButtonProps>) => (
+export const Button = ({ children, className = '', compact = false, variant = 'ghost', type = 'button', ...props }: PropsWithChildren<ButtonProps>) => (
   <button
-    className={`inline-flex h-10 items-center justify-center border px-3 font-mono text-xs uppercase tracking-[0.18em] transition-colors focus:border-[var(--duties-text)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${variantClassName[variant]} ${className}`}
+    className={`inline-flex items-center justify-center border font-mono text-xs uppercase transition-colors focus:border-[var(--duties-text)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${compact ? 'h-8 px-2 tracking-normal' : 'h-10 px-3 tracking-[0.18em]'} ${variantClassName[variant]} ${className}`}
     type={type}
     {...props}
   >

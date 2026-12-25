@@ -97,7 +97,7 @@ class MainActivity : TauriActivity() {
                     val mode = request.optString("mode")
                     val allowed = when (mode) {
                         "" -> instance
-                        "copy", "save" -> instance || (!host.startsWith("cln1-") && !host.startsWith("cln3-") && !host.endsWith(".invalid"))
+                        "copy", "save", "session" -> instance || (!host.startsWith("cln1-") && !host.startsWith("cln3-") && !host.endsWith(".invalid"))
                         else -> false
                     }
                     if (!allowed || !transfer.matches(Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) ||

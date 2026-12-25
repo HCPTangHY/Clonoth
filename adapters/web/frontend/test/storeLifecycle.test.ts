@@ -153,7 +153,8 @@ defineGlobal('WebSocket', FakeWebSocket);
 // 浏览器里也是 pluginsStore 先完成（它持有订阅），这里显式复现同样的顺序，
 // 只影响测试的加载顺序，不改变任何生产代码语义。
 await import('../src/store/pluginsStore');
-const { useChatStore } = await import('../src/store/chatStore');
+const { useChatStore, ensureComposerSession } = await import('../src/store/chatStore');
+const { useSettingsStore } = await import('../src/store/settingsStore');
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
@@ -178,6 +179,7 @@ const resetEnvironment = (): void => {
   intervals.clear();
   requests.length = 0;
   storage.clear();
+  useSettingsStore.getState().setAvailableNodes([{ id: 'demo', type: 'ai', switchable: true }]);
   handler = defaultHandler;
   fakeWindow.location.hash = '';
 };
@@ -443,7 +445,7 @@ check('child history that lands after logout cannot refill childSessionMessages'
 
 check('a startup that reached no sessions still lets the next login establish one pump', async () => {
   resetEnvironment();
-  // 后端不可达：listSessions 把失败吞成空页，loadStartup 仍要建立事件流。
+  // 后端不可达：列表请求失败时，loadStartup 仍要建立事件流。
   handler = () => { throw new Error('network down'); };
   useChatStore.getState().loadStartup();
   await flush();
@@ -495,7 +497,6 @@ check('session approval reads are isolated, save failure keeps confirmed rules, 
 
 check('new chats validate preferences, ignore list order and never reuse another session’s node', async () => {
   resetEnvironment();
-  const { useSettingsStore } = await import('../src/store/settingsStore');
   const settings = useSettingsStore.getState;
   const nodes = [
     { id: 'ide.goal_reviewer', type: 'ai', switchable: false },
@@ -505,12 +506,11 @@ check('new chats validate preferences, ignore list order and never reuse another
   ];
   const key = 'clonoth_entry_node';
   storage.set(key, 'ide.goal_reviewer');
-  settings().setAvailableNodes(nodes, 'assistant');
-  assert.deepEqual(settings().availableNodes.map(n => n.id), ['other', 'assistant']);
-  assert.equal(settings().defaultNodeId, 'assistant');
+  settings().setAvailableNodes(nodes);
+  assert.deepEqual(settings().availableNodes.map(n => n.id), ['other', 'child', 'assistant']);
   assert.equal(settings().entryNodeId, '');
   assert.equal(storage.has(key), false);
-  settings().setActiveNode('ide.goal_reviewer', false, 'assistant');
+  settings().setActiveNode('ide.goal_reviewer');
   const sent: Record<string, unknown>[] = [];
   handler = (url, init) => {
     if (url !== '/v1/inbound') return defaultHandler(url);
@@ -519,27 +519,55 @@ check('new chats validate preferences, ignore list order and never reuse another
     return json({ session_id: body.conversation_key, inbound_seq: sent.length, accepted: true });
   };
   const chat = useChatStore.getState;
-  await chat().sendMessage('follow server');
-  assert.equal('entry_node_id' in sent[0], false);
-  settings().setEntryNodeId('other');
-  settings().setAvailableNodes([...nodes].reverse(), 'assistant');
+  await assert.rejects(chat().sendMessage('no choice'), /请先选择/);
+  assert.equal(sent.length, 0);
+  settings().setAvailableNodes([nodes[0], nodes[1]]);
   assert.equal(settings().entryNodeId, 'other');
-  await chat().sendMessage('existing session');
+  await chat().sendMessage('single eligible node');
+  assert.equal(sent[0].entry_node_id, 'other');
+  settings().setAvailableNodes(nodes);
+  assert.equal(settings().entryNodeId, '');
+  await chat().sendMessage('existing session without preference');
   assert.equal('entry_node_id' in sent[1], false);
+  settings().setEntryNodeId('other');
+  settings().setAvailableNodes([...nodes].reverse());
+  assert.equal(settings().entryNodeId, 'other');
+  assert.equal(storage.get(key), 'other');
+  await chat().sendMessage('initialization hint for existing session');
+  assert.equal(sent[2].entry_node_id, 'other');
   chat().createConversation();
   settings().setPendingEntryNodeId('assistant');
   await chat().sendMessage('one chat only');
-  assert.equal(sent[2].entry_node_id, 'assistant');
+  assert.equal(sent[3].entry_node_id, 'assistant');
   assert.equal(settings().pendingEntryNodeId, '');
   chat().createConversation();
   await chat().sendMessage('saved preference');
-  assert.equal(sent[3].entry_node_id, 'other');
+  assert.equal(sent[4].entry_node_id, 'other');
   settings().setEntryNodeId('');
-  settings().setAvailableNodes(nodes, 'other');
+  settings().setAvailableNodes(nodes);
   assert.equal(storage.has(key), false);
-  assert.equal(settings().defaultNodeId, 'other');
   assert.equal(settings().entryNodeId, '');
-  settings().setAdminToken(null);
+  await settings().setAdminToken(null);
+  resetEnvironment();
+});
+
+check('pre-created composer sessions bind at creation, never via a forced switch', async () => {
+  resetEnvironment();
+  const settings = useSettingsStore.getState;
+  settings().setAvailableNodes([{ id: 'a', type: 'ai', switchable: true }, { id: 'b', type: 'ai', switchable: true }]);
+  await assert.rejects(ensureComposerSession('draft', () => true), /请先选择/);
+  assert.equal(requests.length, 0);
+  settings().setEntryNodeId('a');
+  settings().setPendingEntryNodeId('b');
+  handler = (url, init) => {
+    if (url === '/v1/sessions/get_or_create') {
+      assert.equal(JSON.parse(String(init?.body)).entry_node_id, 'b');
+      return json({ session_id: 'prepared' });
+    }
+    assert.equal(url, '/v1/sessions/prepared/approval_rules');
+    return json({});
+  };
+  assert.equal(await ensureComposerSession('draft', () => true), 'prepared');
   resetEnvironment();
 });
 
@@ -547,6 +575,11 @@ check('temporary sends wait for acceptance, keep navigation and reject an unsucc
   resetEnvironment();
   const chat = useChatStore.getState;
   useChatStore.setState({ viewingChildSessionId: 'child', viewingChildConversationKey: 'external:child' });
+  await assert.rejects(chat().sendMessage('pending lookup'), /只读/);
+  useChatStore.setState({ viewingMemberSession: true });
+  await assert.rejects(chat().sendMessage('direct member input'), /只读/);
+  await assert.rejects(chat().preemptCurrentTask('direct member interrupt'), /只读/);
+  useChatStore.setState({ viewingMemberSession: false });
   const gate = deferred();
   handler = async (url, init) => {
     if (url === '/v1/inbound') {
@@ -617,6 +650,152 @@ check('first inbound includes sparse defaults but later messages never overwrite
   assert.equal(bodies[0].approval_rules.rules.length, 4);
   assert.equal('approval_rules' in bodies[1], false);
   resetEnvironment();
+});
+
+check('server titles supersede cache, delayed lists and PUTs; renaming does not reorder or reload the chat', async () => {
+  resetEnvironment();
+  const { reconcileNotifications } = await import('../src/store/notifications');
+  const { getState: get, setState: set } = useChatStore;
+  const key = 'clonoth_conversation_titles';
+  const cached = JSON.stringify({ 'conv-old': '浏览器旧标题' });
+  storage.set(key, cached);
+  const rows = [sessionRow('conv-old'), { ...sessionRow('B'), title: '已有标题', title_revision: '9' },
+    { ...sessionRow('C'), title: '', title_source: 'new', title_revision: '0' },
+    { ...sessionRow('D'), title: '', title_source: 'manual', title_revision: '1' }];
+  handler = url => url.startsWith('/v1/sessions?') ? json(rows) : defaultHandler(url);
+  get().loadStartup(); await flush();
+  const before = get();
+  assert.deepEqual(before.conversations.map(c => c.title), ['conv-old', '已有标题', '新对话', '新对话']);
+  assert.equal(requests.some(url => url.endsWith('/title')), false);
+  const current = () => get().conversations[1];
+  const gate = deferred();
+  const edit = { session_id: 'B', title: '手动修改', title_source: 'manual', title_revision: '10' };
+  handler = async (url, init) => {
+    if (url.startsWith('/v1/sessions?')) { await gate.promise; return json(rows); }
+    if (url !== '/v1/sessions/B/title') return defaultHandler(url);
+    assert.equal(init?.method, 'PUT');
+    assert.deepEqual(JSON.parse(String(init?.body)), { title: edit.title });
+    await gate.promise;
+    return json(edit);
+  };
+  const delayed = reconcileNotifications(set, get, 'sidebar');
+  const saving = get().renameConversation('B', '  手动修改  ');
+  await flush();
+  assert.equal(current().title, '已有标题');
+  const socket = FakeWebSocket.live[0];
+  const emit = (title: string, revision: string) => socket.onmessage?.({ data: JSON.stringify({
+    type: 'session_title_changed', session_id: 'B', event_id: revision, ts: new Date().toISOString(),
+    payload: { ...edit, title, title_revision: revision },
+  }) });
+  emit('另一个客户端', '11');
+  emit('重放旧事件', '9');
+  gate.resolve(); await Promise.all([delayed, saving]);
+  assert.equal(current().title, '另一个客户端');
+  assert.equal(current().updatedAt, before.conversations[1].updatedAt);
+  assert.equal(get().messagesById, before.messagesById);
+  assert.equal(get().eventLog, before.eventLog);
+  handler = () => json({ detail: '保存失败' }, 500);
+  await assert.rejects(get().renameConversation('B', '修改失败'), /保存失败/);
+  assert.equal(current().title, '另一个客户端');
+  handler = () => json({ ...edit, title_revision: '12' });
+  await get().renameConversation('B', '手动修改');
+  assert.equal(current().title, '手动修改');
+  handler = () => json(rows.map(row => row.session_id === 'B' ? { ...row, title: '重连后', title_revision: '13' } : row));
+  await reconcileNotifications(set, get);
+  assert.equal(current().title, '重连后');
+  assert.equal(storage.get(key), cached);
+  resetEnvironment();
+});
+
+check('a title event preceding the first inbound response is applied to the accepted Web session only', async () => {
+  resetEnvironment();
+  const get = useChatStore.getState;
+  get().loadStartup(); await flush();
+  const gate = deferred();
+  handler = async url => {
+    if (url !== '/v1/inbound') return defaultHandler(url);
+    await gate.promise;
+    return json({ accepted: true, session_id: 'new-sid', inbound_seq: 42, title: '旧值', title_revision: '1' });
+  };
+  const sending = get().sendMessage('不应由客户端截取');
+  await flush();
+  for (const sid of ['unknown', 'new-sid']) {
+    FakeWebSocket.live[0].onmessage?.({ data: JSON.stringify({
+      type: 'session_title_changed', session_id: sid, event_id: sid, seq: 31,
+      payload: { session_id: sid, title: `已生成：${sid}`, title_revision: '2', title_source: 'model' },
+    }) });
+  }
+  assert.equal(get().conversations.length, 0);
+  gate.resolve(); await sending;
+  assert.deepEqual(get().conversations.map(c => c.title), ['已生成：new-sid']);
+  resetEnvironment();
+});
+
+check('sidebar polling merges only complete Web snapshots and does not reload history or delete on the server', async () => {
+  resetEnvironment();
+  const { reconcileNotifications } = await import('../src/store/notifications');
+  const { getState: get, setState: set } = useChatStore;
+  const poll = () => reconcileNotifications(set, get, 'sidebar');
+  const rows = ['A', 'B', 'C'].map(sessionRow);
+  handler = url => url.startsWith('/v1/sessions?') ? json(rows) : defaultHandler(url);
+  get().loadStartup(); await flush();
+  requests.length = 0;
+  const initial = get();
+  await poll();
+  assert.equal(get(), initial);
+  handler = () => json([], 503);
+  await poll();
+  handler = url => url.includes('offset=200') ? json([], 502)
+    : json(Array.from({ length: 200 }, (_, i) => sessionRow('new' + i)));
+  await poll();
+  assert.equal(get(), initial);
+  const updated_at = '2026-10-03T00:00:00Z';
+  handler = () => json([rows[0], { ...rows[1], updated_at, workspace_name: 'work' }, sessionRow('D'),
+    { ...sessionRow('child'), parent_session_id: 'A' }, sessionRow('branch_45')]);
+  await poll();
+  assert.deepEqual(get().conversations.map(c => c.id), ['B', 'A', 'D']);
+  assert.equal(get().conversations[0].workspaceName, 'work');
+  assert.equal(get().conversations[1], initial.conversations[0]);
+  assert.equal(get().conversationIdsBySession.C, undefined);
+  assert.equal(get().conversationIdsBySession.D, 'D');
+  assert.equal(get().activeConversationId, 'A');
+  const merged = get();
+  await poll();
+  assert.equal(get(), merged);
+  set({ conversations: [...get().conversations, { id: 'draft', title: 'draft', sessionId: '', updatedAt: updated_at }] });
+  handler = () => json([]);
+  await poll();
+  assert.deepEqual(get().conversations.map(c => c.id), ['A', 'draft']);
+  assert.ok(requests.every(url => url.startsWith('/v1/sessions?')
+    && new URL(url, 'http://localhost').searchParams.get('channel') === 'web'));
+});
+
+check('sidebar polls do not overlap, undo live changes or cross logout', async () => {
+  resetEnvironment();
+  const { reconcileNotifications } = await import('../src/store/notifications');
+  const { getState: get, setState: set } = useChatStore;
+  const poll = () => reconcileNotifications(set, get, 'sidebar');
+  const rows = ['A', 'B'].map(sessionRow);
+  handler = url => url.startsWith('/v1/sessions?') ? json(rows) : defaultHandler(url);
+  get().loadStartup(); await flush();
+  const gate = deferred();
+  handler = async () => { await gate.promise; return json(rows); };
+  const first = poll();
+  await poll();
+  assert.equal(sessionScans(), 2);
+  const updatedAt = '2026-10-04T00:00:00Z';
+  set({ conversations: [{ ...get().conversations[0], workspaceName: 'live', updatedAt },
+    { id: 'local', sessionId: 'local', title: 'local', updatedAt }] });
+  gate.resolve(); await first;
+  assert.deepEqual(get().conversations.map(c => c.id), ['A', 'local']);
+  assert.equal(get().conversations[0].workspaceName, 'live');
+  assert.equal(get().conversations[0].updatedAt, updatedAt);
+  const late = deferred();
+  handler = async () => { await late.promise; return json(rows); };
+  const last = poll();
+  get().resetState();
+  late.resolve(); await last;
+  assert.deepEqual(get().conversations, []);
 });
 
 check('notification recovery, delivery before read, approval priority and cross-device read', async () => {

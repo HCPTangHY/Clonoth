@@ -16,7 +16,6 @@ import {
   listPlugins,
   type PluginListItem,
 } from '../api/supervisorClient';
-import { scopedKey } from '../api/connection';
 import { refreshAnnotators } from './annotators';
 import { subscribePluginEvent } from './pluginRuntime';
 
@@ -88,7 +87,6 @@ interface PluginsState {
   manifestSlots: SlotContribution[];
   slotsBySlot: Record<string, SlotContribution[]>;
   stylesByOwner: Record<string, string>;
-  clientScriptsEnabled: boolean;
   /**
    * [AutoC 2026-08-28] Active settings-editor target. A plugin settings page
    * (list-mode iframe) asks the host to edit an item via postMessage; the host
@@ -98,7 +96,6 @@ interface PluginsState {
   pluginEditorTarget: { panelKey: string; params: Record<string, string> } | null;
   refresh: () => Promise<void>;
   panelWinner: (overlayId: string) => PanelContribution | null;
-  setClientScripts: (enabled: boolean) => void;
   setPluginEditorTarget: (target: { panelKey: string; params: Record<string, string> } | null) => void;
 }
 
@@ -109,11 +106,9 @@ function deriveStandalone(host: PanelContribution[], manifest: PanelContribution
 function deriveSlotsBySlot(
   host: SlotContribution[],
   manifest: SlotContribution[],
-  scriptsEnabled: boolean,
 ): Record<string, SlotContribution[]> {
   const bySlot: Record<string, SlotContribution[]> = {};
-  const active = scriptsEnabled ? [...host, ...manifest] : [...host];
-  for (const entry of active) {
+  for (const entry of [...host, ...manifest]) {
     const slot = String(entry.slot || '').trim();
     if (!slot || slot === '__proto__' || slot === 'constructor' || slot === 'prototype') continue;
     if (!Object.prototype.hasOwnProperty.call(bySlot, slot)) {
@@ -127,16 +122,6 @@ function deriveSlotsBySlot(
   return bySlot;
 }
 
-const LS_CLIENT_SCRIPTS = scopedKey('clonoth_client_scripts');
-
-function readClientScriptsPref(): boolean {
-  try {
-    return localStorage.getItem(LS_CLIENT_SCRIPTS) !== 'off';
-  } catch {
-    return true;
-  }
-}
-
 export const usePluginsStore = create<PluginsState>((set, get) => ({
   loaded: false,
   plugins: [],
@@ -148,7 +133,6 @@ export const usePluginsStore = create<PluginsState>((set, get) => ({
   manifestSlots: [],
   slotsBySlot: {},
   stylesByOwner: {},
-  clientScriptsEnabled: readClientScriptsPref(),
   pluginEditorTarget: null,
 
   setPluginEditorTarget: (target) => set({ pluginEditorTarget: target }),
@@ -213,12 +197,12 @@ export const usePluginsStore = create<PluginsState>((set, get) => ({
       settingsPanels,
       standalonePanels: deriveStandalone(s.hostPanels, manifestPanels),
       manifestSlots,
-      slotsBySlot: deriveSlotsBySlot(s.hostSlots, manifestSlots, s.clientScriptsEnabled),
+      slotsBySlot: deriveSlotsBySlot(s.hostSlots, manifestSlots),
       stylesByOwner,
     }));
     // annotators are rebuilt from the same manifest fetch; fire-and-forget so a
     // slow annotator script never blocks slot/panel rendering.
-    void refreshAnnotators(get().clientScriptsEnabled ? plugins : []);
+    void refreshAnnotators(plugins);
   },
 
   panelWinner: (overlayId) => {
@@ -234,20 +218,6 @@ export const usePluginsStore = create<PluginsState>((set, get) => ({
       if (winner === null || entry.priority > winner.priority) winner = entry;
     }
     return winner;
-  },
-
-  setClientScripts: (enabled) => {
-    try {
-      localStorage.setItem(LS_CLIENT_SCRIPTS, enabled ? 'on' : 'off');
-    } catch {
-      /* storage unavailable; in-memory flag still flips */
-    }
-    void refreshAnnotators(enabled ? get().plugins : []);
-    set((s) => ({
-      clientScriptsEnabled: enabled,
-      slotsBySlot: deriveSlotsBySlot(s.hostSlots, s.manifestSlots, enabled),
-    }));
-    void get().refresh();
   },
 }));
 
@@ -289,7 +259,7 @@ export function registerHostSlot(entry: Omit<SlotContribution, 'owner'>): void {
     const hostSlots = [...s.hostSlots, full];
     return {
       hostSlots,
-      slotsBySlot: deriveSlotsBySlot(hostSlots, s.manifestSlots, s.clientScriptsEnabled),
+      slotsBySlot: deriveSlotsBySlot(hostSlots, s.manifestSlots),
     };
   });
 }

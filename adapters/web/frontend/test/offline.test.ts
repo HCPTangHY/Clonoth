@@ -424,6 +424,22 @@ check('a child history failure keeps previously loaded messages', async () => {
   assert.equal(snapshot.childSessionEmpty['child-keep'], false);
 });
 
+check('compaction success requires a committed result, not a finished model call', () => {
+  let state = createInitialChatState();
+  const emit = (seq: number, type: string, payload: Record<string, unknown>) => {
+    state = reduceChatEvent(state, { seq, event_id: `compact-${seq}`, session_id: 's', type,
+      ts: '2026-12-01T00:00:00Z', payload: { conversation_key: 'web:compact', node_id: 'system.compactor', ...payload } });
+  };
+  const notices = () => Object.values(state.messagesById).flatMap(m => m.blocks)
+    .flatMap(b => b.kind === 'notice' ? [b.eventType] : []);
+  emit(1, 'task_completed', { task_id: 'model', status: 'completed' });
+  assert.deepEqual(notices(), []);
+  emit(2, 'compact_done', { success: false, skipped: true });
+  emit(3, 'compact_failed', { success: false });
+  emit(4, 'compact_done', { success: true });
+  assert.deepEqual(notices(), ['compact_skipped', 'compact_failed', 'context_compacted']);
+});
+
 // ── reconnect history hydration preempt deduplication ─────────────────────
 
 check('preserve-mode hydration deduplicates live/prior preempts and scopes offline preempts to their own task', () => {

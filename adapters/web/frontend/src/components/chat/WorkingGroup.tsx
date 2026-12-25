@@ -10,6 +10,7 @@ import { memo, useMemo, useState, useEffect } from 'react';
 
 import type { TextBlock, ToolExecution, WsMessage } from '../../types/message';
 import { Icon } from '../common';
+import { useMessageActions } from '../plugins/SessionActions';
 import { MessageCard, MessageCopyButton, MessageMetaInfo, formatTime, sameMessageTools } from './MessageCard';
 import { AttachmentList } from './AttachmentList';
 import { RenderBlockView } from './RenderBlockView';
@@ -131,12 +132,14 @@ export const WorkingGroup = memo(function WorkingGroup({ cards, toolsById, defau
     };
   }, [hasCompletion, lastCard]);
 
+  const text = completionTextBlocks.map((b) => (b as TextBlock).text).join('\n');
+  const actions = useMessageActions(lastCard, text);
   if (cards.length === 0) return null;
 
   return (
     <>
       {/* Working header — same structure as MessageCard article */}
-      <article className={`group/card ${expanded ? '' : (hasCompletion ? '' : 'border-b border-[var(--duties-border)]')} bg-[var(--duties-panel)] px-3 pt-3 pb-2 sm:px-4`}>
+      <article onContextMenu={actions.onContextMenu} className={`group/card ${expanded ? '' : (hasCompletion ? '' : 'border-b border-[var(--duties-border)]')} bg-[var(--duties-panel)] px-3 pt-3 pb-2 sm:px-4`}>
         <div className="mx-auto max-w-3xl">
           <header className="mb-1.5 flex flex-wrap items-center gap-2">
             <span className="font-mono text-[0.6rem] font-semibold uppercase tracking-[0.18em] text-blue-600">
@@ -149,12 +152,11 @@ export const WorkingGroup = memo(function WorkingGroup({ cards, toolsById, defau
               {hasPendingApproval ? '等待审批' : isActive ? '输出中' : '已完成'}
             </span>
             {isActive && <span aria-label="工作进行中" className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-blue-500" />}
-            {hasCompletion && lastCard && completionTextBlocks.length > 0 && (
+            {hasCompletion && lastCard && (text || actions.button) && (
               <div className="msg-footer-row ml-auto">
-                <MessageCopyButton
-                  text={completionTextBlocks.map((b) => (b as TextBlock).text).join('\n')}
-                />
+                {text && <MessageCopyButton text={text} />}
                 <MessageMetaInfo source={lastCard.source} />
+                {actions.button}
               </div>
             )}
           </header>
@@ -192,7 +194,7 @@ export const WorkingGroup = memo(function WorkingGroup({ cards, toolsById, defau
 
       {/* Finish text blocks: always visible, no gap with fold above */}
       {hasCompletion && lastCard && (completionTextBlocks.length > 0 || (lastCard.attachments && lastCard.attachments.length > 0)) && completionContext && (
-        <article className="group/card overflow-hidden border-b border-[var(--duties-border)] bg-[var(--duties-panel)] px-3 pt-0 pb-3 sm:px-4">
+        <article onContextMenu={actions.onContextMenu} className="group/card overflow-hidden border-b border-[var(--duties-border)] bg-[var(--duties-panel)] px-3 pt-0 pb-3 sm:px-4">
           <div className="mx-auto max-w-3xl min-w-0">
             <div className={BLOCK_STACK_CLASS}>
               {completionTextBlocks.map((block) => (

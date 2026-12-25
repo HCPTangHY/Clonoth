@@ -55,10 +55,10 @@ export function SessionWorkers({ sessionId }: { sessionId: string }) {
   }
 
   if (loading) return <div role="status" className="h-16 animate-pulse bg-[var(--duties-muted)] p-3 text-sm">正在读取设备…</div>;
-  return <section aria-label="远程设备设置" className="mt-3 space-y-3 text-sm leading-relaxed">
+  return <section aria-label="远程设备设置" className="mt-2 space-y-2 text-xs leading-5">
     {!error && <>
       <select aria-label="会话设备策略" disabled={saving} value={mode}
-        className="h-10 w-full border border-[var(--duties-border)] bg-[var(--duties-bg)] px-2 text-sm focus:border-[var(--duties-text)]"
+        className="h-8 w-full border border-[var(--duties-border)] bg-[var(--duties-bg)] px-2 text-xs focus:border-[var(--duties-text)]"
         onChange={event => { setMode(event.target.value as WorkerOverride['mode']); setSaved(false); }}>
         <option value="inherit">继承默认配置</option>
         <option value="custom">仅使用指定设备</option>
@@ -73,7 +73,7 @@ export function SessionWorkers({ sessionId }: { sessionId: string }) {
         <p className="text-xs text-[var(--duties-secondary)]">Android 0.2.6 起，手机连接时授权文件共享，启用该手机的会话在锁屏时也可访问文件。旧版请在手机上核对会话 ID：<span className="break-all font-mono">{sessionId}</span></p>
       )}
       {mode !== 'disabled' && !visible.length && <p className="text-xs">暂无可用设备。</p>}
-      {visible.map(w => <label key={w.worker_id} className="flex min-w-0 items-center gap-3 bg-[var(--duties-muted)] p-3">
+      {visible.map(w => <label key={w.worker_id} className="flex min-w-0 items-center gap-2 bg-[var(--duties-muted)] p-2">
         {custom && <input type="checkbox" className="size-4 shrink-0 accent-[var(--duties-text)]"
           disabled={saving || (selected.length >= 128 && !selectedGroups.has(w.namespace))}
           checked={selected.includes(w.worker_id)} onChange={event => select(w, event.target.checked)} />}
@@ -82,20 +82,20 @@ export function SessionWorkers({ sessionId }: { sessionId: string }) {
         </span>
         <span className="shrink-0 text-xs">{w.online ? '在线' : '离线'}</span>
       </label>)}
-      {custom && unavailable.map(id => <label key={id} className="flex items-center gap-3 break-all">
+      {custom && unavailable.map(id => <label key={id} className="flex items-center gap-2 break-all">
         <input type="checkbox" className="size-4 shrink-0 accent-[var(--duties-text)]" checked disabled={saving}
           onChange={() => { setSelected(selected.filter(key => key !== id)); setSaved(false); }} />
         {id} 已不可用，请取消勾选。
       </label>)}
-      <div className="flex flex-wrap gap-2">
-        <Button variant="primary" disabled={saving || (custom && (!selected.length || unavailable.length > 0))} onClick={() => save(mode)}>
+      <div className="flex flex-wrap gap-1">
+        <Button compact variant="primary" disabled={saving || (custom && (!selected.length || unavailable.length > 0))} onClick={() => save(mode)}>
           {saving ? '保存中…' : '保存设备设置'}
         </Button>
-        {mode !== 'inherit' && <Button disabled={saving} onClick={() => save('inherit')}>恢复默认</Button>}
+        {mode !== 'inherit' && <Button compact disabled={saving} onClick={() => save('inherit')}>恢复默认</Button>}
       </div>
       {saved && <p role="status" className="text-xs">已保存。请在新任务中使用所选设备。</p>}
     </>}
     {error && <div className="flex flex-wrap items-center gap-2"><p role="alert">{error}</p>
-      <Button onClick={() => setRefresh(value => value + 1)}>重新读取</Button></div>}
+      <Button compact onClick={() => setRefresh(value => value + 1)}>重新读取</Button></div>}
   </section>;
 }

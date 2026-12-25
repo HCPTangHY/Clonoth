@@ -1,6 +1,6 @@
 // [2026-05-16] Node picker — centered modal (IdoFront style).
 import { useSettingsStore } from '../../store/settingsStore';
-import { Button, Icon } from '../common';
+import { Icon } from '../common';
 
 interface NodePickerModalProps {
   open: boolean;
@@ -52,16 +52,6 @@ export const NodePickerModal = ({ open, onClose, onSwitch }: NodePickerModalProp
               </div>
             </button>
           ))}
-        </div>
-        {/* Reset to default */}
-        <div className="border-t border-[var(--duties-border)] p-2">
-          <Button className="w-full text-[0.65rem]" onClick={() => onSwitch('')} variant="ghost">
-            {/* [2026-06-01] Why: replace the reset arrow glyph with Material Symbols.
-                How: render keyboard_return before the existing label. Purpose: node
-                reset action follows the shared icon system. */}
-            <Icon name="keyboard_return" size={14} />
-            <span>重置为默认节点</span>
-          </Button>
         </div>
       </div>
     </div>

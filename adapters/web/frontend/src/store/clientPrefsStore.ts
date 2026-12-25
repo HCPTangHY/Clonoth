@@ -2,7 +2,6 @@
 // Existing sessions always render and execute their server-owned approval rules.
 import { create } from 'zustand';
 
-export type TitleGenerationMode = 'auto' | 'manual' | 'first-message';
 export type ApprovalLevel = 'manual' | 'smart' | 'yolo';
 
 export interface ClientPrefs {
@@ -12,7 +11,6 @@ export interface ClientPrefs {
   // path can resolve the same manual, smart, or yolo behavior after a page reload.
   approvalLevel: ApprovalLevel;
   autoApproveTools: Record<string, boolean>;
-  titleGeneration: TitleGenerationMode;
   thinkingDefaultCollapsed: boolean;
   toolResultsDefaultCollapsed: boolean;
 }
@@ -20,7 +18,6 @@ export interface ClientPrefs {
 interface ClientPrefsState extends ClientPrefs {
   setApprovalLevel: (level: ApprovalLevel) => void;
   setAutoApproveTool: (toolName: string, enabled: boolean) => void;
-  setTitleGeneration: (mode: TitleGenerationMode) => void;
   setThinkingDefaultCollapsed: (collapsed: boolean) => void;
   setToolResultsDefaultCollapsed: (collapsed: boolean) => void;
   resetClientPrefs: () => void;
@@ -46,14 +43,9 @@ export const DEFAULT_AUTO_APPROVE_TOOLS: Record<string, boolean> = {
 export const DEFAULT_CLIENT_PREFS: ClientPrefs = {
   approvalLevel: 'smart',
   autoApproveTools: { ...DEFAULT_AUTO_APPROVE_TOOLS },
-  titleGeneration: 'first-message',
   thinkingDefaultCollapsed: true,
   toolResultsDefaultCollapsed: true,
 };
-
-function isTitleGenerationMode(value: unknown): value is TitleGenerationMode {
-  return value === 'auto' || value === 'manual' || value === 'first-message';
-}
 
 function isApprovalLevel(value: unknown): value is ApprovalLevel {
   // [2026-06-05] Why: persisted localStorage can contain stale or hand-edited approval
@@ -78,7 +70,6 @@ function readStoredPrefs(): Partial<ClientPrefs> {
       autoApproveTools: parsed.autoApproveTools && typeof parsed.autoApproveTools === 'object'
         ? Object.fromEntries(Object.entries(parsed.autoApproveTools).map(([key, value]) => [key, value === true]))
         : undefined,
-      titleGeneration: isTitleGenerationMode(parsed.titleGeneration) ? parsed.titleGeneration : undefined,
       thinkingDefaultCollapsed: typeof parsed.thinkingDefaultCollapsed === 'boolean' ? parsed.thinkingDefaultCollapsed : undefined,
       toolResultsDefaultCollapsed: typeof parsed.toolResultsDefaultCollapsed === 'boolean' ? parsed.toolResultsDefaultCollapsed : undefined,
     };
@@ -109,7 +100,6 @@ function publicPrefs(state: ClientPrefsState): ClientPrefs {
   return {
     approvalLevel: state.approvalLevel,
     autoApproveTools: state.autoApproveTools,
-    titleGeneration: state.titleGeneration,
     thinkingDefaultCollapsed: state.thinkingDefaultCollapsed,
     toolResultsDefaultCollapsed: state.toolResultsDefaultCollapsed,
   };
@@ -148,12 +138,6 @@ export const useClientPrefsStore = create<ClientPrefsState>((set, get) => ({
     };
     persistPrefs(publicPrefs(nextState));
     return { autoApproveTools: nextState.autoApproveTools };
-  }),
-
-  setTitleGeneration: (mode) => set((state) => {
-    const nextState = { ...state, titleGeneration: mode };
-    persistPrefs(publicPrefs(nextState));
-    return { titleGeneration: mode };
   }),
 
   setThinkingDefaultCollapsed: (collapsed) => set((state) => {

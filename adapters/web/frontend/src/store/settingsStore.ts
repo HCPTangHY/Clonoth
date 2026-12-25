@@ -7,6 +7,7 @@
 import { create } from 'zustand';
 
 import type { NodeDef } from '../types';
+import { getActiveNode, type ActiveNodeResponse } from '../api/supervisorClient';
 
 import { saveToken, scopedKey, storedToken } from '../api/connection';
 const LS_KEY_NODE = scopedKey('clonoth_entry_node');
@@ -39,8 +40,6 @@ interface SettingsState {
   modelConfig: { model: string; base_url: string; api_key_present: boolean } | null;
   // Active node tracking
   activeNodeId: string;
-  activeNodeIsOverride: boolean;
-  defaultNodeId: string;
   activeEffectiveProvider: string;
   activeEffectiveModel: string;
   activeEffectiveBaseUrl: string;
@@ -78,9 +77,9 @@ interface SettingsState {
   setConnected: (v: boolean) => void;
   setEntryNodeId: (id: string) => void;
   setPendingEntryNodeId: (id: string) => void;
-  setAvailableNodes: (nodes: NodeDef[], defaultId?: string) => void;
+  setAvailableNodes: (nodes: NodeDef[]) => void;
   setModelConfig: (cfg: { model: string; base_url: string; api_key_present: boolean } | null) => void;
-  setActiveNode: (nodeId: string, isOverride: boolean, defaultId: string, effective?: { provider?: string; model?: string; baseUrl?: string }) => void;
+  setActiveNode: (nodeId: string, effective?: ActiveNodeResponse) => void;
   setGlobalConfig: (model: string, baseUrl: string, providerModels?: Record<string, string>) => void;
   setSessionProviderOverride: (override: SessionProviderOverride | null) => void;
   setPendingProviderOverride: (override: SessionProviderOverride | null) => void;
@@ -90,6 +89,14 @@ interface SettingsState {
   setRightPanelWidth: (width: number) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   setNeedsSetup: (v: boolean) => void;
+}
+
+// A switch or navigation invalidates any slower reads from the previous binding.
+let nodeRead = 0;
+export async function refreshActiveNode(sessionId: string) {
+  const read = ++nodeRead;
+  const active = await getActiveNode(sessionId);
+  if (read === nodeRead) useSettingsStore.getState().setActiveNode(active.node_id, active);
 }
 
 export const useSettingsStore = create<SettingsState>((set) => ({
@@ -102,8 +109,6 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   availableNodes: [],
   modelConfig: null,
   activeNodeId: '',
-  activeNodeIsOverride: false,
-  defaultNodeId: '',
   activeEffectiveProvider: '',
   activeEffectiveModel: '',
   activeEffectiveBaseUrl: '',
@@ -125,7 +130,7 @@ export const useSettingsStore = create<SettingsState>((set) => ({
     await saveToken(token);
     set(token ? { adminToken: token } : {
       adminToken: null, availableNodes: [], entryNodeId: '', pendingEntryNodeId: '',
-      activeNodeId: '', activeNodeIsOverride: false, defaultNodeId: '',
+      activeNodeId: '',
     });
   },
   setAuthenticated: (v) => set({ isAuthenticated: v }),
@@ -136,11 +141,8 @@ export const useSettingsStore = create<SettingsState>((set) => ({
     set({ entryNodeId: id });
   },
   setPendingEntryNodeId: (id) => set({ pendingEntryNodeId: id }),
-  setAvailableNodes: (nodes, defaultId) => set((state) => {
-    const defaultNodeId = defaultId ?? state.defaultNodeId;
-    const delegated = new Set(nodes.flatMap(n => n.delegate_targets || []));
-    const availableNodes = nodes.filter(n => n.type === 'ai' && n.switchable === true &&
-      (n.id === defaultNodeId || !delegated.has(n.id)));
+  setAvailableNodes: nodes => set(state => {
+    const availableNodes = nodes.filter(n => n.switchable === true);
     const valid = (id: string) => availableNodes.some(n => n.id === id);
     const saved = localStorage.getItem(LS_KEY_NODE) || '';
     // Do not erase a preference when talking to a server without eligibility metadata.
@@ -148,19 +150,21 @@ export const useSettingsStore = create<SettingsState>((set) => ({
       localStorage.removeItem(LS_KEY_NODE);
     }
     return {
-      availableNodes, defaultNodeId, entryNodeId: valid(saved) ? saved : '',
+      availableNodes,
+      entryNodeId: valid(saved) ? saved : availableNodes.length === 1 ? availableNodes[0].id : '',
       pendingEntryNodeId: valid(state.pendingEntryNodeId) ? state.pendingEntryNodeId : '',
     };
   }),
   setModelConfig: (cfg) => set({ modelConfig: cfg }),
-  setActiveNode: (nodeId, isOverride, defaultId, effective) => set({
-    activeNodeId: nodeId,
-    activeNodeIsOverride: isOverride,
-    defaultNodeId: defaultId,
-    activeEffectiveProvider: effective?.provider || '',
-    activeEffectiveModel: effective?.model || '',
-    activeEffectiveBaseUrl: effective?.baseUrl || '',
-  }),
+  setActiveNode: (nodeId, effective) => {
+    ++nodeRead;
+    set({
+      activeNodeId: nodeId,
+      activeEffectiveProvider: effective?.effective_provider || '',
+      activeEffectiveModel: effective?.effective_model || '',
+      activeEffectiveBaseUrl: effective?.effective_base_url || '',
+    });
+  },
   setGlobalConfig: (model, baseUrl, providerModels) => set({ globalModel: model, globalBaseUrl: baseUrl, providerModels: providerModels || {} }),
   setSessionProviderOverride: (override) => set({ sessionProviderOverride: override }),
   setPendingProviderOverride: (override) => set({ pendingProviderOverride: override }),

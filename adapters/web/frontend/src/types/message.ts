@@ -141,6 +141,7 @@ export interface ResponseInfo {
 }
 
 export interface MessageSource {
+  storedId?: string;
   inboundSeq?: number;
   taskId?: string;
   // [AutoC 2026-06-04] Why: a task can span several visible LLM request cards.

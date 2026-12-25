@@ -14,6 +14,7 @@
 // contributions in that slot are not mounted.
 // Purpose: small widgets (badges, counters) extend the chat UI without iframes.
 import { useEffect, useMemo, useRef } from 'react';
+import type { SessionAction } from './SessionActions';
 import type { ComposerApi } from '../../store/composerModes';
 
 import { usePluginsStore, type SlotContribution } from '../../store/pluginsStore';
@@ -33,6 +34,7 @@ interface SlotContextShape {
   state: Record<string, unknown>;
   /** Scoped event subscriber; subscriptions auto-revoked when this instance dies. */
   events: PluginEventEmitter;
+  registerAction?: (action: SessionAction) => void;
   composer?: ComposerApi;
 }
 
@@ -54,6 +56,7 @@ interface PluginSlotHostProps {
   slot: string;
   data?: Record<string, unknown>;
   className?: string;
+  registerAction?: (slotId: string, action: SessionAction) => () => void;
   composer?: ComposerApi;
 }
 
@@ -62,15 +65,12 @@ interface PluginSlotHostProps {
 // module-level empty constant for both empty cases.
 const EMPTY: SlotContribution[] = [];
 
-export const PluginSlotHost = ({ slot, data, className, composer }: PluginSlotHostProps) => {
+export const PluginSlotHost = ({ slot, data, className, composer, registerAction }: PluginSlotHostProps) => {
   const latest = useRef({ data, composer });
   latest.current = { data, composer };
-  const contributions = usePluginsStore((s) => s.slotsBySlot[slot]);
-  const clientScriptsEnabled = usePluginsStore((s) => s.clientScriptsEnabled);
+  const all = usePluginsStore((s) => s.slotsBySlot[slot] ?? EMPTY);
   const containersRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const instancesRef = useRef<Map<string, SlotInstance>>(new Map());
-
-  const all: SlotContribution[] = clientScriptsEnabled ? contributions ?? EMPTY : EMPTY;
 
   // replace 模式：声明 replace 的贡献接管整个槽位区域，取优先级最高者。
   const list = useMemo(() => {
@@ -90,11 +90,11 @@ export const PluginSlotHost = ({ slot, data, className, composer }: PluginSlotHo
   useEffect(() => {
     const instances = instancesRef.current;
     const containers = containersRef.current;
-    const alive = new Set(list.map((c) => c.slotId));
-
-    // destroy contributions that disappeared (plugin unloaded or scripts disabled)
+    // Reloaded scripts can reuse the same ID. Revoke their actions as well as subscriptions.
+    const active = new Map(list.map(entry => [entry.slotId, entry]));
     for (const [slotId, inst] of instances) {
-      if (alive.has(slotId)) continue;
+      const next = active.get(slotId);
+      if (next && next.owner === inst.contribution.owner && next.script === inst.contribution.script) continue;
       try {
         inst.mod?.destroy?.();
       } catch {
@@ -103,7 +103,7 @@ export const PluginSlotHost = ({ slot, data, className, composer }: PluginSlotHo
       URL.revokeObjectURL(inst.blobUrl);
       for (const dispose of inst.eventDisposers) dispose();
       instances.delete(slotId);
-      containers.delete(slotId);
+      if (next) containers.get(slotId)?.replaceChildren();
       // contribution gone for good — its private state dies with it
       wipePluginState(slotId);
     }
@@ -139,6 +139,7 @@ export const PluginSlotHost = ({ slot, data, className, composer }: PluginSlotHo
               return;
             }
             try {
+              let action: SessionAction | undefined;
               fresh.mod.mount?.({
                 el,
                 data: latest.current.data,
@@ -146,7 +147,10 @@ export const PluginSlotHost = ({ slot, data, className, composer }: PluginSlotHo
                 api: getPluginSlotApi(),
                 state: getPluginState(contribution.slotId),
                 events: scopedEvents(fresh),
+                registerAction: registerAction && (entry => { action = entry; }),
               });
+              // Only publish actions after a successful synchronous mount.
+              if (registerAction && action) fresh.eventDisposers.add(registerAction(contribution.slotId, action));
             } catch (err) {
               console.error(`[plugin-slot:${contribution.slotId}] mount failed`, err);
             }

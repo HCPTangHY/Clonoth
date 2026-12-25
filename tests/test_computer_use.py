@@ -40,12 +40,12 @@ def case(tmp_path, monkeypatch, request):
     shutil.copytree(ROOT / 'config/nodes', tmp_path / 'config/nodes')
     state = SupervisorState(workspace_root=tmp_path, eventlog=EventLog(tmp_path / 'data/events.jsonl', run_id='cu'),
                             policy=SimpleNamespace())
-    state._default_entry_node = lambda: getattr(request, 'param', 'bootstrap.executor')
     svc = state.remote_workers.policies['computer']
     cfg = {'workers': {'test': {'token_sha256': hashlib.sha256(b'test').hexdigest(), 'namespaces': ['computer']}}}
     svc.broker.config_path.write_text(yaml.safe_dump(cfg), encoding='utf-8')
     app = create_app(state=state, process_manager=None, config_store=ConfigStore(path=tmp_path / 'data/config.yaml'))
-    sid = state.get_or_create_session(channel='web', conversation_key='web:test')
+    node_id = getattr(request, 'param', 'bootstrap.executor')
+    sid = state.get_or_create_session(channel='web', conversation_key='web:test', entry_node_id=node_id)
     tid = state.execution_runtime.submit_input(sid, 'work', 'first')['task_id']
     assert state.assign_next_task(worker_id='engine')['task_id'] == tid
     yield SimpleNamespace(state=state, app=app, service=svc, root=tmp_path, sid=sid, task=state.tasks[tid])

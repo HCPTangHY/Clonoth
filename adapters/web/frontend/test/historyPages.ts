@@ -59,6 +59,25 @@ try {
   const result: StructuredMessage = { id: 'result', role: 'tool', tool_call_id: 'call_1', tool_name: 'demo',
     created_at: stamp, content: 'ok', tool_attachments: [{ path: 'output.png' }] };
   const done: StructuredMessage = { id: 'done', role: 'assistant', content: 'finished', created_at: stamp };
+  // Imported rows can display original arguments/text, but only rehomed files are accessible.
+  for (const copied of [undefined, [], [{ path: 'copied.png' }]]) {
+    const explicit = !!copied?.length;
+    const imported = hydrateStructuredHistory(createInitialChatState(), 's', 'a', [
+      { ...user('input'), imported: true, attachments: copied && [], content: [
+        { type: 'text', text: 'read [Attached file: local | type: text/plain | path: data/attachments/local.txt]' },
+        { type: 'image_url', image_url: { url: 'file:///data/attachments/local.png' } },
+      ] },
+      { ...reply('answer', ''), imported: true, attachments: copied },
+      { ...tool, imported: true },
+      { ...result, imported: true, attachments: copied, tool_attachments: explicit ? [{ path: 'saved.png' }] : copied,
+        content: '{"attachments":["local.txt"]}', tool_result_structured: { attachments: ['private.txt'] } },
+      { ...done, imported: true },
+    ]);
+    const paths = (id: string) => (imported.messagesById[`message:a:history:${id}`].attachments || []).map(a => a.path);
+    assert.deepEqual(paths('input'), []);
+    assert.deepEqual(paths('answer'), explicit ? ['copied.png'] : []);
+    assert.deepEqual(paths('done'), explicit ? ['copied.png', 'saved.png'] : []);
+  }
   const inFlight = hydrateStructuredHistory(createInitialChatState(), 's', 'a', [tool]);
   const recovered = hydrateStructuredHistory(inFlight, 's', 'a', [tool, result, done], true);
   assert.equal(recovered.toolExecutionsById[recovered.toolExecutionOrder[0]].status, 'success');

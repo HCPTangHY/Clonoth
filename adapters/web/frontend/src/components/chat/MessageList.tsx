@@ -7,6 +7,7 @@ import { getActiveConversation, resolveChildSessionHistoryView } from '../../sto
 import { acknowledge, readableSeq } from '../../store/notifications';
 import { Button } from '../common';
 import { MessageCard, sameMessageTools } from './MessageCard';
+import { MessageActionsProvider } from '../plugins/SessionActions';
 import { WorkingGroup } from './WorkingGroup';
 
 interface MessageListProps {
@@ -219,6 +220,7 @@ export const MessageList = memo(function MessageList({ messages, toolsById }: Me
   );
 
   return (
+    <MessageActionsProvider key={sessionId} sessionId={sessionId}>
     <div className="relative h-full">
       <div ref={containerRef} className="h-full overflow-y-auto" onScroll={handleScroll}>
         <div className="mx-auto max-w-3xl">
@@ -245,6 +247,7 @@ export const MessageList = memo(function MessageList({ messages, toolsById }: Me
         </button>
       )}
     </div>
+    </MessageActionsProvider>
   );
 }, (before, after) => before.messages === after.messages && (before.toolsById === after.toolsById
   || after.messages.every(m => sameMessageTools(m, before.toolsById, after.toolsById))));

@@ -125,7 +125,7 @@ export function WorkspaceFileTree({ sessionId, onClose }: WorkspaceFileTreeProps
   // preview region when some plugin (e.g. the IDE plugin) declared the
   // workspace_file_preview slot. With no contributor, clicks do nothing.
   const hasPreview = usePluginsStore(
-    (s) => s.clientScriptsEnabled && (s.slotsBySlot['workspace_file_preview']?.length ?? 0) > 0,
+    (s) => (s.slotsBySlot['workspace_file_preview']?.length ?? 0) > 0,
   );
   const handleSelectFile = useCallback(
     (path: string) => {

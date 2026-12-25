@@ -9,7 +9,6 @@ import { useEffect, useState } from 'react';
 import {
   clearSessionProviderOverride,
   clearSessionWorkspace,
-  getActiveNode,
   getAppConfig,
   getModelConfig,
   getNodes,
@@ -20,7 +19,8 @@ import {
   updateSessionWorkspace,
 } from '../../api/supervisorClient';
 import { useChatStore } from '../../store/chatStore';
-import { useSettingsStore } from '../../store/settingsStore';
+import { getActiveConversation } from '../../store/chatTypes';
+import { refreshActiveNode, useSettingsStore } from '../../store/settingsStore';
 import { useViewStore } from '../../store/viewStore';
 import { Button } from '../common';
 import { SessionWorkers } from './SessionWorkers';
@@ -123,8 +123,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default', inModal = fal
     adminToken,
     availableNodes,
     activeNodeId,
-    activeNodeIsOverride,
-    defaultNodeId,
+    setEntryNodeId,
     entryNodeId,
     pendingEntryNodeId,
     setPendingEntryNodeId,
@@ -155,8 +154,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default', inModal = fal
   const [wsMsg, setWsMsg] = useState('');
   const connectionStatus = useChatStore((state) => state.connectionStatus);
 
-  const selectedNodeId = sid ? (activeNodeIsOverride ? activeNodeId : '') : pendingEntryNodeId;
-  const displayNodeId = sid ? activeNodeId : pendingEntryNodeId || entryNodeId || defaultNodeId;
+  const displayNodeId = sid ? activeNodeId : pendingEntryNodeId || entryNodeId;
   const activeNode = availableNodes.find(n => n.id === displayNodeId);
   // 后端 /active_node 返回已解析结果；前端只展示，不再自行推导 fallback。
   const effectiveModel = activeEffectiveModel || '（默认）';
@@ -176,13 +174,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default', inModal = fal
     let cancelled = false;
     if (sid) {
       setSessionProviderOverride(null);
-      getActiveNode(sid)
-        .then(r => !cancelled && setActiveNode(r.node_id, r.is_override, r.default_node_id, {
-          provider: r.effective_provider || '',
-          model: r.effective_model || '',
-          baseUrl: r.effective_base_url || '',
-        }))
-        .catch(() => {});
+      void refreshActiveNode(sid).catch(() => {});
     }
     getAppConfig()
       .then(r => setGlobalConfig(r.openai?.model || '', r.openai?.base_url || '', r.provider_models || {}))
@@ -239,7 +231,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default', inModal = fal
       }
     }
     return () => { cancelled = true; };
-  }, [adminToken, availableNodes.length, setActiveNode, setAvailableNodes, setGlobalConfig, setModelConfig, setSessionProviderOverride, sid]);
+  }, [adminToken, availableNodes.length, setAvailableNodes, setGlobalConfig, setModelConfig, setSessionProviderOverride, sid]);
 
   const handleCopySessionId = async () => {
     if (!sid) return;
@@ -255,22 +247,25 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default', inModal = fal
   const handleSwitchNode = async (targetId: string) => {
     setNodeMsg('');
     if (!sid) {
-      setPendingEntryNodeId(targetId);
-      setNodeMsg('已为下一条消息保存');
+      if (!entryNodeId) {
+        setEntryNodeId(targetId);
+        setNodeMsg('已保存为本客户端连接此服务器时的新对话入口。');
+      } else {
+        setPendingEntryNodeId(targetId);
+        setNodeMsg('仅用于本次新对话。');
+      }
       return;
     }
     setNodeSaving(true);
     try {
       const result = await switchNode(sid, targetId);
       if (result?.ok) {
-        setActiveNode(result.target_node_id, result.is_override, result.default_node_id || '', {
-          provider: result.effective_provider || '',
-          model: result.effective_model || '',
-          baseUrl: result.effective_base_url || '',
-        });
+        const state = useChatStore.getState();
+        if ((state.viewingChildSessionId || getActiveConversation(state)?.sessionId) !== sid) return;
+        setActiveNode(result.target_node_id, result);
         setNodeMsg('已保存');
       } else {
-        setNodeMsg('切换失败');
+        setNodeMsg(result?.error || '切换失败');
       }
     } catch (err) {
       setNodeMsg(err instanceof Error ? err.message : '切换失败');
@@ -318,12 +313,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default', inModal = fal
         api_key: '',
       });
       setApiKeyPresent(Boolean(saved.api_key));
-      const active = await getActiveNode(sid);
-      setActiveNode(active.node_id, active.is_override, active.default_node_id, {
-        provider: active.effective_provider || '',
-        model: active.effective_model || '',
-        baseUrl: active.effective_base_url || '',
-      });
+      await refreshActiveNode(sid);
       setModelMsg('已保存');
     } catch (err) {
       setModelMsg(err instanceof Error ? err.message : '保存失败');
@@ -399,12 +389,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default', inModal = fal
       setSessionProviderOverride(cleared);
       setEdit({ provider: '', model: '', base_url: '', api_key: '' });
       setApiKeyPresent(false);
-      const active = await getActiveNode(sid);
-      setActiveNode(active.node_id, active.is_override, active.default_node_id, {
-        provider: active.effective_provider || '',
-        model: active.effective_model || '',
-        baseUrl: active.effective_base_url || '',
-      });
+      await refreshActiveNode(sid);
       setModelMsg('已清除');
     } catch (err) {
       setModelMsg(err instanceof Error ? err.message : '清除失败');
@@ -466,25 +451,24 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default', inModal = fal
         <div className={`mb-3 ${inModal ? '' : 'border border-[var(--duties-border)] p-2.5'}`}>
           <div className="mb-2 flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <p className="font-mono text-[0.58rem] uppercase tracking-[0.18em] text-[var(--duties-tertiary)]">活动节点</p>
-              <p className="mt-1 truncate text-xs font-semibold">{activeNode?.name || displayNodeId || '默认节点'}</p>
+              <p className="font-mono text-[0.58rem] uppercase tracking-[0.18em] text-[var(--duties-tertiary)]">{sid ? '当前会话节点' : '新对话入口节点'}</p>
+              <p className="mt-1 truncate text-xs font-semibold">{activeNode?.name || displayNodeId || '请选择节点'}</p>
               <p className="mt-0.5 truncate font-mono text-[0.6rem] text-[var(--duties-tertiary)]">{displayNodeId || '（未设置）'}</p>
             </div>
-            <span className="flex-shrink-0 font-mono text-[0.55rem] uppercase tracking-[0.12em] text-[var(--duties-tertiary)]">
-              {selectedNodeId ? '覆盖' : '默认'}
-            </span>
           </div>
           <select
             className="mb-2 w-full border border-[var(--duties-border)] bg-[var(--duties-bg)] px-2 py-1.5 font-mono text-[0.65rem] text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
-            disabled={nodeSaving}
+            aria-label="会话节点"
+            disabled={nodeSaving || !availableNodes.length}
             onChange={e => handleSwitchNode(e.target.value)}
-            value={selectedNodeId}
+            value={activeNode?.id || ''}
           >
-            <option value="">使用默认节点</option>
+            <option value="" disabled>{!availableNodes.length ? '暂无可用节点' : displayNodeId ? '原节点不可用，请重新选择' : '请选择节点'}</option>
             {availableNodes.map(n => (
               <option key={n.id} value={n.id}>{n.name || n.id}</option>
             ))}
           </select>
+          {!sid && !entryNodeId && <p className="text-xs">首次选择会保存在本客户端，只用于此服务器的新对话。</p>}
           {nodeMsg && <p className="text-[0.62rem] text-[var(--duties-tertiary)]">{nodeMsg}</p>}
         </div>
       )}

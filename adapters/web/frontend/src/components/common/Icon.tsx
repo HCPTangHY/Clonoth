@@ -4,6 +4,7 @@ import { type ComponentType, type SVGProps } from 'react';
 // Why: the font-based ligature path required a custom subset script and a generated woff2 asset.
 // How: each icon currently used by the frontend is imported through a single-icon deep path and stored in ICON_MAP.
 // Purpose: the public Icon API remains stable while builds no longer depend on a font file or prebuild step.
+import { AddW400 } from '@material-symbols-svg/react/icons/add';
 import { ApprovalW400 } from '@material-symbols-svg/react/icons/approval';
 import { ArrowBackW400 } from '@material-symbols-svg/react/icons/arrow-back';
 import { AttachFileW400 } from '@material-symbols-svg/react/icons/attach-file';
@@ -19,6 +20,7 @@ import { ChevronLeftW400 } from '@material-symbols-svg/react/icons/chevron-left'
 import { ChevronRightW400 } from '@material-symbols-svg/react/icons/chevron-right';
 import { CloseW400 } from '@material-symbols-svg/react/icons/close';
 import { CodeW400 } from '@material-symbols-svg/react/icons/code';
+import { MoreHorizW400 } from '@material-symbols-svg/react/icons/more-horiz';
 import { DeleteW400 } from '@material-symbols-svg/react/icons/delete';
 import { EditW400 } from '@material-symbols-svg/react/icons/edit';
 import { DisplaySettingsW400 } from '@material-symbols-svg/react/icons/display-settings';
@@ -105,6 +107,7 @@ import { LockOpenW400 } from '@material-symbols-svg/react/icons/lock-open';
 type SvgIcon = ComponentType<SVGProps<SVGSVGElement>>;
 
 const ICON_MAP: Record<string, SvgIcon> = {
+  add: AddW400,
   approval: ApprovalW400,
   arrow_back: ArrowBackW400,
   attach_file: AttachFileW400,
@@ -120,6 +123,7 @@ const ICON_MAP: Record<string, SvgIcon> = {
   chevron_right: ChevronRightW400,
   close: CloseW400,
   code: CodeW400,
+  more_horiz: MoreHorizW400,
   delete: DeleteW400,
   edit: EditW400,
   display_settings: DisplaySettingsW400,

@@ -144,7 +144,8 @@ internal class InstanceDownload {
             val first = part.request
             val mode = first.optString("mode")
             val total = first.getString("total").toInt()
-            require(if (mode.isEmpty()) total in 0..24 * 1024 * 1024 else total in 1..32 * 1024 * 1024)
+            val image = mode == "copy" || mode == "save"
+            require(if (image) total in 1..32 * 1024 * 1024 else total in 0..24 * 1024 * 1024)
             fun decode(offset: Int): ByteArray {
                 check(!cancelled)
                 val request = part.request
@@ -155,7 +156,7 @@ internal class InstanceDownload {
                 return Base64.decode(data, Base64.NO_WRAP).also { require(it.size == size) }
             }
             var bytes = decode(0)
-            val format = if (mode.isEmpty()) "" else imageFormat(bytes)
+            val format = if (image) imageFormat(bytes) else ""
             fun write(output: OutputStream) {
                 var offset = 0
                 while (true) {
@@ -181,6 +182,12 @@ internal class InstanceDownload {
                     val matches = ext == format || (ext == "jpg" && format == "jpeg") || (ext == "apng" && format == "png")
                     val filename = if (matches) name else "$name.$format"
                     publishAttachment(context.contentResolver, filename, { cancelled }, "image/$format", ::write)
+                }
+                "session" -> {
+                    val name = first.getString("name")
+                    require(name.matches(Regex("session-[a-zA-Z0-9_-]{1,12}\\.clonoth")))
+                    require(bytes.size >= 4 && bytes.copyOfRange(0, 4).contentEquals(byteArrayOf(80, 75, 3, 4)))
+                    publishAttachment(context.contentResolver, name, { cancelled }, write = ::write)
                 }
                 "" -> publishAttachment(context.contentResolver, first.getString("name"), { cancelled }, write = ::write)
                 else -> error("Unsupported transfer")

@@ -54,6 +54,9 @@ export function attachPanel(port: MessagePort, owner: string, token: string, clo
         });
       } finally { requests.delete(id); }
     }
+    if (op === 'call' && first === 'viewChildSession') {
+      return callHostAction(first, second);
+    }
     if (op === 'call' && owner === 'ide' && first === 'setIndent' && [2, 4, 8].includes(Number(second))) {
       localStorage.setItem(scopedKey('clonoth_ide_indent'), String(Number(second)));
       return;

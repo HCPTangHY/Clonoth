@@ -14,8 +14,10 @@ import {
 } from '../../api/supervisorClient';
 import { useSettingsSelectionStore } from '../../store/settingsSelectionStore';
 import { useChatStore } from '../../store/chatStore';
+import { displaySessionTitle } from '../../store/chatTypes';
 import { useViewStore } from '../../store/viewStore';
 import { Button, Modal } from '../common';
+import { useSessionActions } from '../plugins/SessionActions';
 
 interface SessionBrowserModalProps {
   open: boolean;
@@ -44,14 +46,14 @@ function formatRelative(value: string): string {
 
 function sessionTitle(session: SessionListItem): string {
   const key = session.conversation_key || '';
-  if (key.startsWith('web:')) return key.slice(4) || 'web';
-  return key || session.session_id;
+  return displaySessionTitle(session, key.startsWith('web:') ? key.slice(4) || 'web' : key || session.session_id);
 }
 
 function matchSession(session: SessionListItem, query: string): boolean {
   if (!query) return true;
   const haystack = [
     session.session_id,
+    session.title,
     session.conversation_key,
     session.channel,
     session.parent_session_id || '',
@@ -77,6 +79,9 @@ export const SessionBrowserModal = ({ open, onClose, pendingApprovals = [] }: Se
   const [error, setError] = useState('');
   const [deletingBySession, setDeletingBySession] = useState<Record<string, boolean>>({});
   const [refreshTick, setRefreshTick] = useState(0);
+  const refresh = () => setRefreshTick(value => value + 1);
+  const toolbar = useSessionActions('session_browser_actions', refresh);
+  const items = useSessionActions('session_browser_item_actions', refresh);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -137,7 +142,7 @@ export const SessionBrowserModal = ({ open, onClose, pendingApprovals = [] }: Se
 
   const enterSession = (session: SessionListItem) => {
     useViewStore.getState().closeSettings();
-    useChatStore.getState().viewChildSession(session.session_id, undefined, session.conversation_key);
+    useChatStore.getState().viewChildSession(session.session_id, undefined, session.conversation_key, session.member_session);
     onClose();
   };
 
@@ -153,7 +158,7 @@ export const SessionBrowserModal = ({ open, onClose, pendingApprovals = [] }: Se
     try {
       const result = await deleteSession(session.session_id);
       if (!result.ok) setError('删除会话失败。');
-      setRefreshTick(value => value + 1);
+      refresh();
     } catch (deleteError) {
       setError(deleteError instanceof Error ? deleteError.message : '删除会话失败。');
     } finally {
@@ -174,15 +179,17 @@ export const SessionBrowserModal = ({ open, onClose, pendingApprovals = [] }: Se
       subtitle="会话管理"
       title="会话浏览"
     >
-      <div className="space-y-3 p-3">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex flex-wrap gap-2">
+      <div className="space-y-2 p-3">
+        {toolbar.host}
+        {items.host}
+        <div className="flex flex-wrap items-center justify-between gap-1">
+          <div className="flex flex-wrap gap-1">
             {channelOptions.map(option => {
               const value = option.channel;
               const active = channel === value;
               return (
                 <button
-                  className={`border px-2 py-1 font-mono text-[0.65rem] transition-colors ${active ? 'border-[var(--duties-text)] bg-[var(--duties-muted)] text-[var(--duties-text)]' : 'border-[var(--duties-border)] text-[var(--duties-secondary)] hover:border-[var(--duties-text)] hover:text-[var(--duties-text)]'}`}
+                  className={`h-8 border px-2 font-mono text-[0.65rem] transition-colors ${active ? 'border-[var(--duties-text)] bg-[var(--duties-muted)] text-[var(--duties-text)]' : 'border-[var(--duties-border)] text-[var(--duties-secondary)] hover:border-[var(--duties-text)] hover:text-[var(--duties-text)]'}`}
                   key={value || 'all'}
                   onClick={() => setChannel(value)}
                   type="button"
@@ -193,19 +200,20 @@ export const SessionBrowserModal = ({ open, onClose, pendingApprovals = [] }: Se
               );
             })}
           </div>
-          <Button disabled={loading} onClick={() => setRefreshTick(value => value + 1)}>
-            {loading ? '刷新中...' : '刷新'}
-          </Button>
+          <div className="ml-auto flex shrink-0 flex-wrap justify-end gap-1">
+            {toolbar.toolbar}
+            <Button compact disabled={loading} onClick={refresh}>{loading ? '刷新中...' : '刷新'}</Button>
+          </div>
         </div>
 
         <input
-          className="w-full border border-[var(--duties-border)] bg-[var(--duties-bg)] px-3 py-2 font-mono text-xs text-[var(--duties-text)] outline-none placeholder:text-[var(--duties-tertiary)] focus:border-[var(--duties-text)]"
+          className="h-8 w-full border border-[var(--duties-border)] bg-[var(--duties-bg)] px-2 font-mono text-xs text-[var(--duties-text)] outline-none placeholder:text-[var(--duties-tertiary)] focus:border-[var(--duties-text)]"
           onChange={(event) => setQuery(event.target.value)}
           placeholder="搜索 session id、conversation key、channel、parent session"
           value={query}
         />
 
-        <div className="flex flex-wrap items-center gap-3 font-mono text-[0.65rem] text-[var(--duties-tertiary)]">
+        <div className="flex flex-wrap items-center gap-2 font-mono text-[0.65rem] text-[var(--duties-tertiary)]">
           <span>显示 {filteredSessions.length} / {sessions.length}</span>
           <span>待审批 {pendingApprovals.length}</span>
         </div>
@@ -225,15 +233,19 @@ export const SessionBrowserModal = ({ open, onClose, pendingApprovals = [] }: Se
             没有匹配的会话
           </div>
         ) : (
-          <ul className="space-y-2">
+          <ul className="divide-y divide-[var(--duties-border)] border border-[var(--duties-border)] bg-[var(--duties-bg)]">
             {filteredSessions.map((session) => {
               const relatedApprovals = approvalsForSession(session, pendingApprovals);
               const deleting = Boolean(deletingBySession[session.session_id]);
+              const remove = () => { void handleDelete(session); };
+              const more = items.available && !deleting ? (event: React.MouseEvent) => items.open(event, {
+                sessionId: session.session_id, title: sessionTitle(session), channel: session.channel,
+              }, remove) : undefined;
               return (
-                <li className="border border-[var(--duties-border)] bg-[var(--duties-bg)] p-3" key={session.session_id}>
-                  <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                <li onContextMenu={more} className="p-2" key={session.session_id}>
+                  <div className="flex flex-col gap-2 lg:flex-row lg:items-start lg:justify-between">
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1">
                         <span className="border border-[var(--duties-border)] px-1.5 py-0.5 font-mono text-[0.6rem] text-[var(--duties-secondary)]">
                           {session.channel || 'unknown'}
                         </span>
@@ -252,10 +264,10 @@ export const SessionBrowserModal = ({ open, onClose, pendingApprovals = [] }: Se
                           </button>
                         )}
                       </div>
-                      <p className="mt-2 truncate font-mono text-xs font-semibold text-[var(--duties-text)]" title={session.conversation_key}>
+                      <p className="mt-1 truncate font-mono text-xs font-semibold text-[var(--duties-text)]" title={session.conversation_key}>
                         {sessionTitle(session)}
                       </p>
-                      <div className="mt-2 grid gap-1 text-[0.65rem] leading-5 text-[var(--duties-secondary)] sm:grid-cols-2">
+                      <div className="mt-1 grid break-all text-[0.65rem] leading-4 text-[var(--duties-secondary)] sm:grid-cols-2">
                         <p>session：<span className="font-mono">{session.session_id}</span></p>
                         <p>短号：<span className="font-mono">{shortId(session.session_id)}</span></p>
                         <p className="sm:col-span-2">conversation：<span className="font-mono">{session.conversation_key || '未提供'}</span></p>
@@ -266,14 +278,14 @@ export const SessionBrowserModal = ({ open, onClose, pendingApprovals = [] }: Se
                         )}
                       </div>
                     </div>
-                    <div className="flex flex-wrap gap-2 lg:justify-end">
-                      <Button onClick={() => enterSession(session)} title="临时打开该会话，不加入侧边栏" variant="primary">打开会话</Button>
+                    <div className="flex flex-wrap gap-1 lg:justify-end">
+                      <Button compact onClick={() => enterSession(session)} title="临时打开该会话，不加入侧边栏" variant="primary">打开会话</Button>
                       {relatedApprovals.length > 0 && (
-                        <Button onClick={() => jumpToApprovals(relatedApprovals[0])}>去审批</Button>
+                        <Button compact onClick={() => jumpToApprovals(relatedApprovals[0])}>去审批</Button>
                       )}
-                      <Button disabled={deleting} onClick={() => { void handleDelete(session); }} variant="danger">
-                        {deleting ? '删除中...' : '删除'}
-                      </Button>
+                      {more ? <Button compact onClick={more}>更多操作</Button> : (
+                        <Button compact disabled={deleting} onClick={remove} variant="danger">{deleting ? '删除中...' : '删除'}</Button>
+                      )}
                     </div>
                   </div>
                 </li>

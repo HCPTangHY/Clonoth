@@ -19,13 +19,16 @@ import { isInstance } from './api/instance';
 import { reportWindowContext } from './store/desktopWindow';
 import { ServerPicker } from './components/auth/ServerPicker';
 import { AppLayout } from './components/layout';
+import { ChildGroupsProvider } from './components/plugins/ChildGroups';
 import { PluginStyles } from './components/plugins/PluginStyles';
 import { SetupWizard } from './components/setup/SetupWizard';
 import { useChat } from './hooks/useChat';
 import { useChatStore } from './store/chatStore';
-import { unreadCount } from './store/notifications';
+import { isReadOnlyChild } from './store/chatTypes';
+import { reconcileNotifications, unreadCount } from './store/notifications';
 import { usePluginsStore } from './store/pluginsStore';
 
+import { ActionNotice } from './components/plugins/SessionActions';
 import { useSettingsStore } from './store/settingsStore';
 import { useViewStore } from './store/viewStore';
 import type { Attachment } from './types';
@@ -49,6 +52,7 @@ const MainApp = () => {
   }, [attentionCount]);
   const toolsById = useChatStore((state) => state.toolExecutionsById);
   const viewingChildSessionId = useChatStore((state) => state.viewingChildSessionId);
+  const readOnlyChild = useChatStore(isReadOnlyChild);
   const childNodes = useChatStore((state) => state.childNodes);
   const exitChildSession = useChatStore((state) => state.exitChildSession);
   const { pendingProviderOverride, setPendingProviderOverride } = useSettingsStore();
@@ -135,9 +139,15 @@ const MainApp = () => {
         checking = false;
       }
     };
+    const syncSidebar = () => {
+      if (document.hidden || !useSettingsStore.getState().isAuthenticated
+          || useChatStore.getState().connectionStatus === 'idle') return;
+      void reconcileNotifications(useChatStore.setState, useChatStore.getState, 'sidebar');
+    };
     const resume = () => {
       if (document.hidden || !useSettingsStore.getState().isAuthenticated) return;
       void check();
+      syncSidebar();
       // Android also resumes after a dialog or a brief app switch. Only a
       // missing, closed or stale stream needs history reconciliation.
       recoverSocket();
@@ -146,6 +156,7 @@ const MainApp = () => {
     const iv = setInterval(() => {
       if (android && document.hidden) return;
       void check();
+      syncSidebar();
       // A suspended WebView can report OPEN even after the network changed.
       if (android && useChatStore.getState().connectionStatus === 'open') recoverSocket();
     }, 10000);
@@ -190,6 +201,7 @@ const MainApp = () => {
     toolsById,
     isGenerating,
     viewingChildSessionId,
+    readOnlyChild,
     viewingChildNodeId: viewingChildNode?.nodeId,
     onExitChildSession: exitChildSession,
     onCreateConversation: createConversation,
@@ -202,10 +214,11 @@ const MainApp = () => {
   };
 
   return (
-    <>
+    <ChildGroupsProvider>
       {/* [AutoC 2026-08-22] Style-tier plugin contributions render as synced
           <style> tags; null component keeps it out of layout flow. */}
       <PluginStyles />
+      <ActionNotice />
       <AppLayout
         attentionCount={attentionCount}
         composer={view.composer?.(viewContext)}
@@ -218,7 +231,7 @@ const MainApp = () => {
       >
         {view.main(viewContext)}
       </AppLayout>
-    </>
+    </ChildGroupsProvider>
   );
 };
 

@@ -144,11 +144,37 @@ export async function updateSessionApprovalRules(
   return resp.json();
 }
 
+export interface SessionTitleFields {
+  title?: string;
+  title_source?: string;
+  title_revision?: string;
+}
+
+export async function updateSessionTitle(sessionId: string, title: string): Promise<SessionTitleFields> {
+  const response = await apiFetch(`/sessions/${encodeURIComponent(sessionId)}/title`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title }),
+    signal: AbortSignal.timeout(30000),
+  });
+  const row = await response.json();
+  if (row?.session_id !== sessionId || typeof row.title !== 'string' || !row.title.trim()) {
+    throw new Error('服务器未确认标题变更。');
+  }
+  return row;
+}
+
+export async function regenerateSessionTitle(sessionId: string): Promise<void> {
+  const response = await apiFetch('/plugins/session_title/regenerate', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id: sessionId }),
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!(await response.json())?.task_id) throw new Error('服务器未确认生成任务。');
+}
+
 // Creates no task. Composer plugins use this before their own API submission.
-export async function getOrCreateWebSession(conversationKey: string): Promise<{ session_id: string }> {
+export async function getOrCreateWebSession(conversationKey: string, entryNodeId: string): Promise<SessionTitleFields & { session_id: string }> {
   return (await apiFetch('/sessions/get_or_create', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ channel: 'web', conversation_key: conversationKey }),
+    body: JSON.stringify({ channel: 'web', conversation_key: conversationKey, entry_node_id: entryNodeId }),
   })).json();
 }
 
@@ -177,7 +203,7 @@ export async function postInbound(params: {
   // message. Purpose: operators can talk in the selected session without adding it to
   // the sidebar or accidentally creating a new web session.
   session_id?: string;
-}): Promise<{ session_id: string; inbound_seq: number; accepted: boolean; handled?: boolean; text?: string }> {
+}): Promise<SessionTitleFields & { session_id: string; inbound_seq: number; accepted: boolean; handled?: boolean; text?: string }> {
   const token = getStoredAdminToken();
   const requestId = params.message_id || createClientRequestId();
   const resp = await apiFetch('/inbound', {
@@ -1081,8 +1107,6 @@ export async function resetConversation(conversationKey: string): Promise<any> {
 
 export interface ActiveNodeResponse {
   node_id: string;
-  is_override: boolean;
-  default_node_id: string;
   session_id?: string;
   effective_provider?: string;
   effective_model?: string;
@@ -1097,6 +1121,7 @@ export async function getActiveNode(sessionId: string): Promise<ActiveNodeRespon
 }
 
 export async function switchNode(sessionId: string, targetNodeId: string): Promise<ActiveNodeResponse & { ok: boolean; target_node_id: string; error?: string }> {
+  if (!targetNodeId.trim()) throw new Error('请选择目标节点。');
   const resp = await apiFetch(`/sessions/${sessionId}/switch_node`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1111,20 +1136,11 @@ export interface AppConfigPublic {
   version?: number;
   provider: string;
   openai: { model: string; base_url: string; api_key_present?: boolean; api_key?: string };
-  entry_node_id?: string;
-  default_entry_node_id?: string;
-  shell?: { entry_node_id?: string };
   // [2026-06-07] Provider name → default model mapping for all configured providers.
   provider_models?: Record<string, string>;
 }
 
 export async function getConfig(): Promise<AppConfigPublic> {
-  // [2026-06-02] Expose the public config endpoint under its route name as well as
-  // getAppConfig. Why: the Client settings page needs to read the currently
-  // configured entry_node_id when the backend includes it, while older callers still
-  // use getAppConfig for model display. How: return the same /v1/config response with
-  // optional entry-node fields in the TypeScript shape. Purpose: selection state can
-  // prefer real Supervisor configuration without breaking existing config consumers.
   const resp = await apiFetch('/config');
   return resp.json();
 }
@@ -1157,7 +1173,8 @@ export async function markSessionRead(sessionId: string, seq: number): Promise<S
   })).json();
 }
 
-export interface SessionListItem {
+export interface SessionListItem extends SessionTitleFields {
+  member_session?: boolean;
   notification?: SessionNotification;
   running?: boolean;
   session_id: string;
@@ -1170,15 +1187,16 @@ export interface SessionListItem {
 }
 
 export async function listSessions(channel = 'web', limit = 50, offset = 0): Promise<SessionListItem[]> {
-  try {
-    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
-    if (channel) params.set('channel', channel);
-    const resp = await _fetch(`/sessions?${params.toString()}`);
-    if (!resp.ok) return [];
-    return resp.json();
-  } catch {
-    return [];
+  // Only a successful empty page means end of list. A failed page must never imply deletion.
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (channel) params.set('channel', channel);
+  const resp = await apiFetch(`/sessions?${params}`, { signal: AbortSignal.timeout(10000) });
+  const rows = await resp.json();
+  if (!Array.isArray(rows) || rows.some(row => !row?.session_id || typeof row.session_id !== 'string'
+    || typeof row.conversation_key !== 'string' || (channel && row.channel !== channel))) {
+    throw new Error('会话列表响应无效。');
   }
+  return rows;
 }
 
 // [2026-09-02] Why: /v1/sessions caps one page at 200 rows, so a single call can
@@ -1190,9 +1208,19 @@ export async function listAllSessions(channel = '', pageSize = 200, maxPages = 5
   for (let page = 0; page < maxPages; page += 1) {
     const batch = await listSessions(channel, pageSize, page * pageSize);
     all.push(...batch);
-    if (batch.length < pageSize) break;
+    if (batch.length < pageSize) return all;
   }
-  return all;
+  throw new Error('会话列表超过分页上限，无法确认完整列表。');
+}
+
+export async function pluginDownloadResponse(path: string, type: string, signal: AbortSignal, ticket = false) {
+  if (!/^\/[^/]/.test(path) || /[\\#\x00-\x1f]/.test(path)) throw new Error('下载地址无效。');
+  const response = await apiFetch(path, { method: ticket ? 'POST' : 'GET', signal, cache: 'no-store' });
+  if (response.headers.get('content-type')?.split(';')[0].trim() !== (ticket ? 'application/json' : type)) {
+    await response.body?.cancel();
+    throw new Error('下载文件的类型与预期不符。');
+  }
+  return response;
 }
 
 export interface ContextWindowResponse {
@@ -1284,6 +1312,7 @@ export interface StructuredThinkingBlock {
 }
 
 export interface StructuredMessage {
+  imported?: true;
   id: string;
   role: string;
   content: string | Array<Record<string, unknown>>;
@@ -1353,6 +1382,7 @@ export interface StructuredMessage {
 }
 
 export interface ChildSessionInfo {
+  member_session?: boolean;
   // [2026-06-03] Why: child session rows come from sessions.json, not chat history.
   // How: mirror the backend's snake_case response so chatStore can normalize it into
   // ChildNodeState. Purpose: refresh can restore child-node status and navigation.
@@ -1370,6 +1400,7 @@ export interface ChildSessionInfo {
 }
 
 export interface HistoryPageResponse {
+  member_session?: boolean;
   notification_seq?: number;
   messages: StructuredMessage[];
   total: number;
@@ -1397,19 +1428,20 @@ export async function getSessionHistoryPage(
   const hasMore = data.has_more ?? (total > offset + messages.length);
   if (!Number.isSafeInteger(total) || total < messages.length || typeof hasMore !== 'boolean'
       || (hasMore && !messages.length)) throw new Error('历史分页信息异常');
-  return { messages, total, has_more: hasMore, notification_seq: data.notification_seq };
+  return { messages, total, has_more: hasMore, notification_seq: data.notification_seq, member_session: data.member_session };
 }
 
 // Keep the child-session API. Its caller distinguishes 404 from a transient failure.
 export const getSessionHistoryStrict = getSessionHistory;
 
-export async function getSessionChildren(sessionId: string): Promise<ChildSessionInfo[]> {
+export async function getSessionChildren(sessionId: string, memberId?: string): Promise<ChildSessionInfo[]> {
   try {
     // [2026-06-03] Why: child-session metadata is stored in the supervisor registry,
     // while /history only returns messages. How: call the dedicated read-only endpoint
     // and tolerate missing older backends by returning an empty array. Purpose: the web
     // app can be deployed independently while still restoring childNodes when possible.
-    const resp = await _fetch(`/sessions/${sessionId}/children`);
+    const query = memberId ? `?member_id=${encodeURIComponent(memberId)}` : '';
+    const resp = await _fetch(`/sessions/${encodeURIComponent(sessionId)}/children${query}`);
     if (!resp.ok) return [];
     return resp.json();
   } catch {
@@ -1555,7 +1587,7 @@ export interface PluginListItem {
 }
 
 export async function listPlugins(): Promise<PluginListItem[]> {
-  const resp = await apiFetch('/plugins');
+  const resp = await apiFetch('/plugins', { cache: 'no-store' });
   const data = await resp.json();
   const plugins: PluginListItem[] = Array.isArray(data?.plugins) ? data.plugins : [];
   if (remoteOrigin) await Promise.all(plugins.map(filterHostAssets));

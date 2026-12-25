@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const test = require('node:test');
 const { chromium } = require('playwright-core');
+const { transfer, openBrowser } = require('./sessionActions.cjs');
 
 test('Android remote login, download ticket, resume and logout', { timeout: 45000 }, async t => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium' });
@@ -14,6 +15,7 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
   const credentials = new Map();
   const calls = [], sockets = [], errors = [];
   let currentSocket, historyRequests = 0;
+  const archive = Buffer.concat([Buffer.from([80, 75, 3, 4]), Buffer.alloc(49152, 255)]);
   const ticket = 'a'.repeat(43);
   page.on('pageerror', e => errors.push(e.message));
   await page.exposeFunction('nativeCall', request => {
@@ -44,7 +46,7 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
   const fixtures = {
     health: { status: 'ok' }, 'admin/auth/status': { mode: 'token' }, 'admin/auth/check': { ok: true },
     'config/providers': { providers: { demo: { api_key_present: true } } }, config: { openai: { model: 'demo' } },
-    plugins: { plugins: [] }, sessions: [{ session_id: 's', conversation_key: 'web:s', channel: 'web', updated_at: now, created_at: now }],
+    plugins: { plugins: [transfer] }, sessions: [{ session_id: 's', conversation_key: 'web:s', channel: 'web', updated_at: now, created_at: now }],
     'sessions/s/history': { messages: [{ role: 'user', content: 'Android test', created_at: now, id: 'm',
       attachments: [{ path: 'data/attachments/s/sample.bin', name: 'sample.bin', type: 'file' },
         { path: 'data/attachments/s/preview.png', name: 'preview.png', type: 'image' }] }], total: 1, has_more: false },
@@ -66,6 +68,10 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
     if (name === 'sessions/s/history') historyRequests++;
     const auth = route.request().headers().authorization;
     if (name === 'health' && !credentials.size) assert.equal(auth, undefined);
+    if (name === 'sessions/s/export') {
+      assert.equal(auth, 'Bearer test-mobile');
+      return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin }, contentType: 'application/zip', body: archive });
+    }
     if (name === 'sessions/s/file') return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin },
       contentType: 'image/png', path: path.join(__dirname, '../dist-standalone/favicon-192.png') });
     if (name === 'admin/remote-workers') {
@@ -118,6 +124,22 @@ test('Android remote login, download ticket, resume and logout', { timeout: 4500
   const download = calls.find(c => c.action === 'download');
   assert.equal(download.ticket, ticket);
   assert.equal(download.token, undefined);
+  await openBrowser(page);
+  await button('导入会话').click();
+  const file = page.getByRole('dialog', { name: '导入会话' }).locator('input[type=file]');
+  assert.equal(await file.getAttribute('accept'), '*/*');
+  await file.setInputFiles({ name: 'not-session.zip', mimeType: 'application/zip', buffer: archive });
+  await page.getByText('请选择 .clonoth 文件。').waitFor();
+  assert.ok(await button('确认导入').isDisabled());
+  await page.evaluate(() => window.dispatchEvent(new Event('clonoth:back', { cancelable: true })));
+  await page.getByRole('dialog', { name: '会话浏览' }).getByRole('button', { name: '更多操作' }).click();
+  await button('导出会话').click();
+  await button('确认导出').click();
+  await page.getByRole('dialog', { name: '导出会话' }).waitFor({ state: 'hidden' });
+  const parts = calls.filter(c => c.action === 'instanceChunk' && c.mode === 'session');
+  assert.deepEqual(parts.map(c => c.offset), ['0', '49152']);
+  assert.ok(parts.every(c => c.name === 'session-s.clonoth' && !c.token));
+  assert.deepEqual(Buffer.concat(parts.map(c => Buffer.from(c.data, 'base64'))), archive);
   await page.reload();
   await page.getByText('Android test', { exact: true }).waitFor();
   assert.equal(sockets.length, 2);

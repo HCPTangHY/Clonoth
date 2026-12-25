@@ -106,15 +106,14 @@ export const ContextPopover = ({ sessionId, conversationKey, usage, onClose }: C
   };
 
   const handleCompact = async () => {
-    // [2026-06-06] Why: manual compaction is asynchronous and only enqueues work on
-    // the supervisor. How: disable duplicate clicks during the request and surface
-    // the enqueue result through a toast. Purpose: the UI remains deterministic even
-    // when the engine performs compression later.
+    // Manual compaction may finish synchronously or dispatch a summarizer.
     if (!sessionId || isCompacting) return;
     setIsCompacting(true);
     try {
-      await compactSession(sessionId, keepRecent);
-      showToast('success', '已提交上下文压缩请求。');
+      const { status } = await compactSession(sessionId, keepRecent);
+      if (status === 'failed') showToast('error', '上下文压缩失败。');
+      else if (status === 'skip') showToast('success', '本次未执行上下文压缩。');
+      else showToast('success', status === 'done' ? '上下文已压缩。' : '已提交上下文压缩请求。');
     } catch (error) {
       const detail = error instanceof Error ? error.message : '未知错误';
       showToast('error', `上下文压缩请求失败：${detail}`);

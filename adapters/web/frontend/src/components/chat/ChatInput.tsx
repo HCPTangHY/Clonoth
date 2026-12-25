@@ -401,7 +401,7 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
         const uploaded = await uploadComposerAttachments([...attachments], targetKey, uploadAttachment, current);
         if (!current()) return false;
         // Temporary views already own a session: never bind it to the selected sidebar row.
-        if (!isTemporaryView) bindComposerSession(cid, sid, resolved.text, false);
+        if (!isTemporaryView) bindComposerSession(cid, sid, false);
         await resolved.mode.onSubmit({ text: resolved.text, attachments: uploaded, sessionId: sid,
           conversationKey: targetKey, requestId: createClientRequestId(), signal: controller.signal,
           state: getComposerModeState(currentScope, resolved.mode.id) });
@@ -412,7 +412,7 @@ export const ChatInput = ({ disabled = false, onSend }: ChatInputProps) => {
         setDraft(''); setAttachments([]); setInputMode('');
         if (!isTemporaryView && !activeConversationId) {
           delete welcomeState.conversationId;
-          bindComposerSession(cid, sid, resolved.text, true);
+          bindComposerSession(cid, sid, true);
         }
         return true;
       } catch (error) {

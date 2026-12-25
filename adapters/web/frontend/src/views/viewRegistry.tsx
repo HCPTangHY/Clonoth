@@ -10,13 +10,14 @@ import { ChildNodePanel, MessageList } from '../components/chat';
 import { SystemDashboard } from '../components/dashboard/SystemDashboard';
 import { Header, Sidebar } from '../components/layout';
 import { EventLogPanel } from '../components/log';
+import { ChildGroupSlot } from '../components/plugins/ChildGroups';
 import { PluginSlotHost } from '../components/plugins/PluginSlotHost';
 import { SettingsHeader } from '../components/settings/SettingsHeader';
 import { SettingsPageHost } from '../components/settings/SettingsPageHost';
 import { SettingsRightPanel } from '../components/settings/SettingsRightPanel';
 import { SettingsSidebar } from '../components/settings/SettingsSidebar';
 import { WorkspaceFileTree } from '../components/workspace/WorkspaceFileTree';
-import type { ConversationMeta } from '../store/chatStore';
+import { useChatStore, type ConversationMeta } from '../store/chatStore';
 import { useViewStore, type ViewMode, type PanelOverlayState } from '../store/viewStore';
 import type { Attachment } from '../types';
 import type { ToolExecution, WsMessage } from '../types/message';
@@ -30,13 +31,14 @@ export interface AppViewContext {
   toolsById: Record<string, ToolExecution>;
   isGenerating: boolean;
   viewingChildSessionId?: string | null;
+  readOnlyChild?: boolean;
   viewingChildNodeId?: string;
   onExitChildSession?: () => void;
   onCreateConversation: () => void;
   onSelectConversation: (conversationId: string) => void;
   onDeleteConversation: (conversationId: string) => void;
   onSendMessage: (text: string, attachments?: Attachment[], onUploaded?: () => void) => Promise<void>;
-  onTitleChange?: (newTitle: string) => void;
+  onTitleChange?: (newTitle: string) => Promise<void>;
 }
 
 export interface AppViewDefinition {
@@ -52,6 +54,17 @@ export interface AppViewDefinition {
 }
 
 const safeSessionId = (sessionId: string) => sessionId || 'no-session';
+
+const ChildReadOnlyStatus = () => {
+  const reason = useChatStore(state => {
+    const sid = state.viewingChildSessionId;
+    if (!sid || state.viewingMemberSession || state.childNodes[sid]?.memberSession) return '执行记录 · 只读';
+    if (state.childSessionLoadFailed[sid]) return '无法确认会话类型，请重新加载记录后再发送消息。';
+    if (state.childSessionEmpty[sid]) return '会话记录不可用，暂时无法发送消息。';
+    return '正在确认会话类型…';
+  });
+  return <p role="status" className="p-3 text-center text-xs text-[var(--duties-secondary)]">{reason}</p>;
+};
 
 // [AutoC 2026-08-22] Plugin panels resolve through the runtime manifest instead of
 // a compiled switch arm. Why: panels come from backend PLUGIN_META at runtime and
@@ -134,23 +147,17 @@ export const viewRegistry: Record<ViewMode, AppViewDefinition> = {
       );
     },
     mainTop: (ctx) => {
-      if (!ctx.sessionId || (!ctx.activeConversationId && !ctx.viewingChildSessionId)) return null;
+      if (!ctx.activeConversationId && !ctx.viewingChildSessionId) return null;
       return (
-        <PluginSlotHost
-          key={ctx.sessionId}
-          className="pointer-events-none flex max-h-[40dvh] min-w-0 flex-col items-center overflow-y-auto bg-transparent"
-          data={{ sessionId: ctx.sessionId, isChildSession: Boolean(ctx.viewingChildSessionId) }}
-          slot="chat_top"
-        />
+        <div className="max-h-[25dvh] shrink-0 overflow-y-auto">
+          <ChildGroupSlot sessionId={ctx.sessionId} isChildSession={Boolean(ctx.viewingChildSessionId)} />
+        </div>
       );
     },
     main: (ctx) => {
       // [2026-06-11] When viewing a child session from the dashboard while on the
       // welcome page, render the message stream instead of the welcome screen.
-      if (ctx.viewingChildSessionId) {
-        return <MessageList key={`child:${ctx.viewingChildSessionId}`} messages={ctx.messages} toolsById={ctx.toolsById} />;
-      }
-      if (!ctx.activeConversationId) {
+      if (!ctx.activeConversationId && !ctx.viewingChildSessionId) {
         const chatInput = (
           <ChatInput
             disabled={ctx.isGenerating}
@@ -159,10 +166,19 @@ export const viewRegistry: Record<ViewMode, AppViewDefinition> = {
         );
         return <WelcomePage composer={chatInput} />;
       }
+      const key = ctx.viewingChildSessionId ? `child:${ctx.viewingChildSessionId}` : ctx.activeConversationId;
       return (
         <>
-          <MessageList key={ctx.activeConversationId} messages={ctx.messages} toolsById={ctx.toolsById} />
-          <ChildNodePanel conversationId={ctx.activeConversationId} />
+          <MessageList key={key} messages={ctx.messages} toolsById={ctx.toolsById} />
+          {/* Only Table progress reserves space. The floating controls stack below
+              chat_top so an expanding Todo never overlaps the worker list. */}
+          <div className="pointer-events-none absolute inset-0 z-10 flex flex-col">
+            {ctx.sessionId && <PluginSlotHost key={ctx.sessionId} className="shrink-0"
+              data={{ sessionId: ctx.sessionId, isChildSession: Boolean(ctx.viewingChildSessionId) }} slot="chat_top" />}
+            {ctx.activeConversationId && !ctx.viewingChildSessionId && (
+              <ChildNodePanel key={`workers:${ctx.activeConversationId}`} conversationId={ctx.activeConversationId} />
+            )}
+          </div>
         </>
       );
     },
@@ -173,6 +189,7 @@ export const viewRegistry: Record<ViewMode, AppViewDefinition> = {
       // welcome-page footer composer; temporary sessions use the normal bottom input.
       // Purpose: temporary session entry supports both inspection and direct replies.
       if (!ctx.activeConversationId && !ctx.viewingChildSessionId) return null;
+      if (ctx.readOnlyChild) return <ChildReadOnlyStatus />;
       return (
         <ChatInput
           disabled={ctx.isGenerating}

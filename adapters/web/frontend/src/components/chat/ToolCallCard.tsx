@@ -253,7 +253,7 @@ const TOOL_META_MAP: Record<string, ToolMeta> = {
   manage_schedule: { icon: 'schedule', label: '定时管理', descTemplate: '' },
   manage_tool: { icon: 'build', label: '工具管理', descTemplate: '' },
   manage_mcp_client: { icon: 'extension', label: 'MCP管理', descTemplate: '' },
-  manage_workers: { icon: 'groups', label: '子代理管理', descTemplate: '' },
+  manage_workers: { icon: 'groups', label: '子节点管理', descTemplate: '' },
   dispatch_to: { icon: 'call_split', label: '委派节点', descTemplate: '' },
   spawn_worker: { icon: 'person_add', label: '派发Worker', descTemplate: '' },
   search_web: { icon: 'travel_explore', label: '联网搜索', descTemplate: '' },

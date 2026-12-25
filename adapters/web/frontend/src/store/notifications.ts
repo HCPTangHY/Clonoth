@@ -6,8 +6,8 @@ import { desktopHost, desktopWindowId, remoteOrigin } from '../api/connection';
 import { android, androidCall, androidSend } from '../api/android';
 import type { SupervisorEvent } from '../types/chat';
 import {
-  getActiveConversation, isEntryBranchSessionId, loadTitleCache, normalizeConversationKey,
-  titleFromSession, type ChatStoreState, type StoreGetter, type StoreSetter,
+  conversationFromSession, getActiveConversation, isEntryBranchSessionId, mergeSessionTitle, normalizeConversationKey,
+  sortConversationsByRecency, type ChatStoreState, type StoreGetter, type StoreSetter,
 } from './chatTypes';
 import { captureStoreGeneration, isCurrentStoreGeneration, loadSessionHistoryIntoStore } from './historyLoader';
 import { useViewStore } from './viewStore';
@@ -134,39 +134,78 @@ export async function acknowledge(sid: string, seq: number, set: StoreSetter): P
   mergeRead(set, sid, row, generation);
 }
 
-// Run after the server has subscribed the socket. This covers both a disconnect
-// and the startup gap between the first list request and WS authentication.
-export async function reconcileNotifications(set: StoreSetter, get: StoreGetter): Promise<void> {
+// A socket recovery takes priority over a pending sidebar poll. Never apply an older snapshot last.
+let pendingList: ReturnType<typeof listAllSessions> | undefined;
+
+export async function reconcileNotifications(set: StoreSetter, get: StoreGetter, mode: 'recovery' | 'sidebar' = 'recovery'): Promise<void> {
+  if (mode === 'sidebar' && pendingList) return;
   const generation = captureStoreGeneration();
   const before = get();
-  const rows = await listAllSessions('web');
-  if (!isCurrentStoreGeneration(generation)) return;
-  const titles = loadTitleCache();
+  const request = pendingList = listAllSessions('web');
+  const rows = await request.catch(() => null);
+  if (pendingList !== request) return;
+  pendingList = undefined;
+  if (!rows || !isCurrentStoreGeneration(generation)) return;
+  const present = new Set(rows.map(row => row.session_id));
+  if (present.size !== rows.length) return; // Offset pages shifted during the scan.
+  const original = new Map(before.conversations.map(c => [c.id, c]));
+  // Keep unsent drafts and the open conversation until the user leaves it. Reuse local
+  // removal for stale entries, without sending a DELETE or selecting another conversation.
+  const current = get();
+  for (const conv of current.conversations) {
+    if (conv.sessionId && !present.has(conv.sessionId) && conv.id !== current.activeConversationId
+        && original.get(conv.id) === conv) {
+      closeNotice(conv.sessionId);
+      current.deleteConversation(conv.id, 'remote');
+    }
+  }
   set((state) => {
     const notifications = { ...state.notifications };
     const generatingBySession = { ...state.generatingBySession };
     const conversations = [...state.conversations];
     const conversationIdsBySession = { ...state.conversationIdsBySession };
-    const known = new Set(conversations.map((c) => c.id));
-    const original = new Set(before.conversations.map((c) => c.id));
+    const known = new Map(conversations.map((c, index) => [c.id, index]));
+    let reordered = false;
+    let changed = false;
     for (const row of rows) {
       const sid = row.session_id;
-      if (!row.notification || row.parent_session_id || isEntryBranchSessionId(sid)) continue;
+      if (row.parent_session_id || row.member_session || isEntryBranchSessionId(sid)) continue;
       const id = normalizeConversationKey(row.conversation_key) || sid;
-      if (!known.has(id)) {
+      const index = known.get(id);
+      if (index !== undefined) {
+        const current = conversations[index];
+        if (current.sessionId !== sid) continue;
+        const prior = original.get(id);
+        if (prior?.sessionId !== sid) continue;
+        // Preserve newer socket activity and workspace changes received during the request.
+        const workspaceName = prior.workspaceName === current.workspaceName ? row.workspace_name || undefined : current.workspaceName;
+        const updatedAt = Date.parse(row.updated_at) > Date.parse(current.updatedAt) ? row.updated_at : current.updatedAt;
+        const titled = mergeSessionTitle(current, row);
+        if (titled !== current || updatedAt !== current.updatedAt || workspaceName !== current.workspaceName) {
+          conversations[index] = { ...titled, updatedAt, workspaceName };
+          reordered ||= updatedAt !== current.updatedAt;
+          changed = true;
+        }
+        // Poll only metadata. Recovery owns missed notifications and history reloads.
+        if (mode === 'sidebar') continue;
+      } else {
         if (original.has(id)) continue; // Deleted while the request was in flight.
-        conversations.push({ id, sessionId: sid, title: titles[id] || titleFromSession(row.conversation_key, sid),
-          updatedAt: row.updated_at, workspaceName: row.workspace_name });
+        conversations.push(conversationFromSession(row));
         conversationIdsBySession[sid] = id;
-        known.add(id);
+        known.set(id, conversations.length - 1);
+        changed = reordered = true;
       }
+      if (!row.notification) continue;
       if (before.notifications[sid] === state.notifications[sid]) notifications[sid] = row.notification;
       if (before.generatingBySession[sid] === state.generatingBySession[sid]
         && before.activeTaskBySession[sid] === state.activeTaskBySession[sid]) generatingBySession[sid] = !!row.running;
       if (!unreadKind(notifications[sid])) closeNotice(sid);
     }
-    return { notifications, generatingBySession, conversations, conversationIdsBySession };
+    if (mode === 'sidebar' && !changed) return state;
+    return { notifications, generatingBySession, conversationIdsBySession,
+      conversations: reordered ? sortConversationsByRecency(conversations) : conversations };
   });
+  if (mode === 'sidebar') return;
   const state = get();
   const active = getActiveConversation(state);
   const sid = active?.sessionId;

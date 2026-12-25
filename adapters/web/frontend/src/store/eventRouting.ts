@@ -35,7 +35,6 @@ import {
   normalizeConversationKey,
   selectOrderedMessagesFromState,
   upsertConversationMeta,
-  getInitialTitleFromClientPrefs,
   sortConversationsByRecency,
   normalizeContextUsage,
   _compactedSessionIds,
@@ -307,6 +306,9 @@ export function updateChildNodesByEvent(
     ...state.childNodes,
     [sessionId]: {
       sessionId,
+      memberSession: payload.member_session === true || getNestedRecord(payload, 'input')._member_entry === true
+        ? true : previous?.memberSession,
+      contextKey: getStringValue(payload.context_key) || previous?.contextKey,
       nodeId: getChildNodeId(payload, previous),
       parentConversationId: conversationId,
       status,
@@ -614,23 +616,17 @@ export function syncConversationsAfterEvent(
   const conversationId = getLastEventConversationId(nextChatState, event, fallbackConversationId);
   if (conversationId.startsWith('child:')) return [...conversations];
   const payload = getEventPayload(event);
-  const isInbound = event.type === 'inbound_message';
   const existing = conversations.find((conversation) => conversation.id === conversationId);
 
   if (!existing && conversationId !== fallbackConversationId) {
     return [...conversations];
   }
 
-  const inboundText = typeof payload.text === 'string' ? payload.text : '';
-  const title = isInbound && inboundText && (!existing || existing.title === '新对话' || existing.title === 'New conversation')
-    ? getInitialTitleFromClientPrefs(inboundText, existing?.title)
-    : undefined;
   const sessionIdForSidebar = getSidebarSessionIdForEvent(existing, event, payload);
 
   return upsertConversationMeta(conversations, {
     id: conversationId,
     sessionId: sessionIdForSidebar,
-    title,
     updatedAt: event.ts || new Date().toISOString(),
   });
 }

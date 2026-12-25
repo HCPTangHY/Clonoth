@@ -93,6 +93,9 @@ export const CHAT_EVENT_TYPE_VALUES = [
   'llm_retry',
   'llm_fallback',
   'reactive_compact',
+  'compact_done',
+  'compact_skipped',
+  'compact_failed',
   'node_switch',
   'preempt_injected',
   'system_notice',
@@ -180,7 +183,7 @@ export function reduceChatEvent(state: ChatState, event: SupervisorEvent): ChatS
   // Exception: system.compactor task lifecycle events produce user-visible notices.
   const eventNodeId = getString((event.payload || {}).node_id);
   const isCompactorLifecycle = eventNodeId === COMPACTOR_NODE_ID
-    && (event.type === 'task_created' || event.type === 'task_completed');
+    && (event.type === 'task_created' || event.type === 'task_completed' || event.type.startsWith('compact_'));
   if (eventNodeId.startsWith(SYSTEM_NODE_PREFIX) && !isCompactorLifecycle) {
     return nextState;
   }
@@ -238,6 +241,21 @@ export function reduceChatEvent(state: ChatState, event: SupervisorEvent): ChatS
     case 'llm_fallback':
       nextState = applyLlmFallback(nextState, event);
       break;
+    case 'compact_done':
+    case 'compact_skipped':
+    case 'compact_failed': {
+      const payload = getPayload(event);
+      const success = event.type === 'compact_done' && payload.success === true;
+      const skipped = event.type === 'compact_skipped' || payload.skipped === true;
+      nextState = appendNoticeToAssistant(nextState, event, {
+        level: success || skipped ? 'info' : 'warning',
+        title: '上下文压缩',
+        text: success ? '对话上下文已压缩。切换会话后将加载压缩后的历史记录。'
+          : skipped ? '本次未执行上下文压缩。' : '上下文压缩失败。',
+        eventType: success ? 'context_compacted' : skipped ? 'compact_skipped' : 'compact_failed',
+      });
+      break;
+    }
     case 'reactive_compact':
       nextState = applyReactiveCompact(nextState, event);
       break;
@@ -783,32 +801,9 @@ function applyTaskOrNodeStarted(state: ChatState, event: SupervisorEvent): ChatS
 function applyTaskCompleted(state: ChatState, event: SupervisorEvent): ChatState {
   const nextState = recordTaskAndNodeInfo(state, event);
 
-  // Why: system.compactor completing means the session history JSONL has been rewritten.
-  // How: replace the "正在压缩" notice with a completion notice. The actual history refresh
-  // happens when the user re-enters the conversation (selectConversation → loadSessionHistory).
-  // Purpose: the user knows compression finished without disrupting the active stream.
+  // A model finishing does not confirm that the history write succeeded.
   const payload = getPayload(event);
-  if (getString(payload.node_id) === COMPACTOR_NODE_ID) {
-    const compactResult = getRecord(payload.result);
-    const compactAction = compactResult ? getString(compactResult.action) : '';
-    const compactStatus = getString(payload.status);
-    const compactFailed = compactStatus === 'failed' || compactAction === 'fail';
-    // 提取具体错误信息
-    const compactError = getString(payload.error)
-      || (compactResult ? getString(compactResult.error) : '')
-      || '';
-    const compactText = compactFailed
-      ? compactError
-        ? `上下文压缩失败: ${compactError}`
-        : '上下文压缩失败，将在下次对话时重试。'
-      : '对话上下文已压缩。切换会话后将加载压缩后的历史记录。';
-    return appendNoticeToAssistant(nextState, event, {
-      level: compactFailed ? 'warning' : 'info',
-      title: '上下文压缩',
-      text: compactText,
-      eventType: compactFailed ? 'compact_failed' : 'context_compacted',
-    });
-  }
+  if (getString(payload.node_id) === COMPACTOR_NODE_ID) return nextState;
 
   const turnKey = getTurnKey(nextState, event);
   const message = getAssistantMessageByTurn(nextState, turnKey);
@@ -1113,13 +1108,8 @@ function applyPreemptInjected(state: ChatState, event: SupervisorEvent): ChatSta
 function applyNodeSwitch(state: ChatState, event: SupervisorEvent): ChatState {
   const payload = getPayload(event);
   const target = getString(payload.target_node_id);
-  const defaultNode = getString(payload.default_node_id);
-  // [2026-06-01] Why: node-switch notices are rendered directly in chat. How:
-  // preserve target/default identifiers and translate the surrounding message.
-  // Purpose: operational notices are localized without altering event payloads.
-  const text = target
-    ? `已切换到节点 ${target}。`
-    : `已清除节点切换${defaultNode ? `；默认节点为 ${defaultNode}。` : '。'}`;
+  // Older logs could omit a target when clearing a switch.
+  const text = target ? `已切换到节点 ${target}。` : '已清除节点切换。';
 
   return appendNoticeToAssistant(state, event, {
     level: 'info',

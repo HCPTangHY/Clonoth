@@ -7,6 +7,8 @@
 // creating store dependency cycles.
 
 import { connectGlobalWS, disconnectGlobalWS, getSessionChildren } from '../api';
+import type { SessionTitleFields } from '../api/supervisorClient';
+import { refreshActiveNode, useSettingsStore } from './settingsStore';
 import { useSessionApprovalStore } from './sessionApprovalStore';
 import { dispatchPluginEvent } from './pluginRuntime';
 import { reduceChatEvent } from './eventReducer';
@@ -34,10 +36,11 @@ import {
   getChildConversationId,
   getStringValue,
   mergeChildNodesFromSessionChildren,
+  mergeSessionTitle,
   selectOrderedMessagesFromState,
   sortConversationsByRecency,
 } from './chatTypes';
-import type { ChatStoreState, StoreGetter, StoreSetter } from './chatTypes';
+import type { ChatStoreState, ConversationMeta, StoreGetter, StoreSetter } from './chatTypes';
 import {
   loadContextUsageIntoStore,
   prefetchSessionPendingApprovals,
@@ -48,6 +51,37 @@ import { captureStoreGeneration, isCurrentStoreGeneration, loadSessionHistoryInt
 import { MAX_EVENT_LOG } from './eventReducerShared';
 
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+// The first title event can arrive before /inbound tells us which session owns the draft.
+// Keep only unmatched updates, never create or activate a conversation from an event.
+const earlyTitles = new Map<string, ConversationMeta>();
+
+export function receiveSessionTitle(set: StoreSetter, sid: string, row: SessionTitleFields, allowEarly = false) {
+  if (!sid || typeof row.title !== 'string') return;
+  set(state => {
+    const index = state.conversations.findIndex(c => c.sessionId === sid);
+    if (index < 0) {
+      if (allowEarly) {
+        const before = earlyTitles.get(sid) || { id: '', sessionId: sid, title: '', updatedAt: '' };
+        earlyTitles.set(sid, mergeSessionTitle(before, row));
+        if (earlyTitles.size > 64) earlyTitles.delete(earlyTitles.keys().next().value!);
+      }
+      return state;
+    }
+    const current = state.conversations[index];
+    const next = mergeSessionTitle(current, row);
+    if (next === current) return state;
+    const conversations = [...state.conversations];
+    conversations[index] = next;
+    return { conversations };
+  });
+}
+
+export function takeEarlyTitle(sid: string): SessionTitleFields {
+  const early = earlyTitles.get(sid);
+  earlyTitles.delete(sid);
+  return early ? { title: early.title, title_revision: early.titleRevision } : {};
+}
 
 // Keep every event in wire order while publishing at most one snapshot per
 // frame. The timer also works when a hidden tab pauses animation frames.
@@ -167,6 +201,7 @@ export function resetEventPumpState(): void {
   clearReconnectTimer();
   stopChildrenPolling();
   closeDesktopNotifications();
+  earlyTitles.clear();
   useSessionApprovalStore.getState().reset();
 }
 
@@ -208,6 +243,40 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
       }
       dispatchPluginEvent(event.type, event.payload);
       if (!isCurrentStoreGeneration(generation)) return;
+
+      if (event.type === 'session_title_changed') {
+        receiveSessionTitle(set, event.session_id, event.payload, true);
+        return;
+      }
+      if (event.type === 'history_replaced') {
+        const state = get();
+        const id = state.conversationIdsBySession[event.session_id];
+        if (!id) return;
+        _compactedSessionIds.add(event.session_id);
+        if (state.activeConversationId === id && !state.viewingChildSessionId) {
+          void loadSessionHistoryIntoStore(id, event.session_id, set, get);
+          void loadContextUsageIntoStore(event.session_id, set, get);
+        }
+        return;
+      }
+      if (event.type === 'node_switch') {
+        const state = get();
+        if ((state.viewingChildSessionId || getActiveConversation(state)?.sessionId) === event.session_id) {
+          void refreshActiveNode(event.session_id).catch(() => {});
+        }
+      }
+      if (event.type === 'workspace_updated') {
+        // Workspace changes are metadata, not new turns; never reroute or reorder the chat.
+        if (typeof event.payload.name !== 'string') return;
+        const workspaceName = event.payload.name.trim();
+        const state = get();
+        if (!state.viewingChildSessionId && getActiveConversation(state)?.sessionId === event.session_id) {
+          useSettingsStore.getState().setSessionWorkspaceName(workspaceName);
+        }
+        set(current => ({ conversations: current.conversations.map(conv => conv.sessionId === event.session_id
+          ? { ...conv, workspaceName: workspaceName || undefined } : conv) }));
+        return;
+      }
 
       let shouldReconcileTerminalTask = false;
       let shouldRefreshContextUsage = false;
@@ -266,12 +335,9 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
           };
         }
 
-        if (event.type === 'task_completed') {
-          const completedNodeId = getStringValue((event.payload as Record<string, unknown>)?.node_id);
-          if (completedNodeId === 'system.compactor') {
-            _compactedSessionIds.add(event.session_id);
-            shouldRefreshContextUsage = true;
-          }
+        if (event.type === 'compact_done' && payload.success === true) {
+          _compactedSessionIds.add(event.session_id);
+          shouldRefreshContextUsage = true;
         }
 
         const reducedState = reduceChatEvent(routedState, reducerEvent) as ChatStoreState;

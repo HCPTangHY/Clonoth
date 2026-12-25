@@ -93,7 +93,7 @@ function parseHistoryToolResult(message: StructuredMessage): HistoryToolResult {
     : mergeHistoryAttachments(
         normalizeHistoryAttachments(message),
         normalizeHistoryAttachmentList(message.tool_attachments, true),
-        ...(message.attachments || message.tool_attachments ? [] : [
+        ...(message.imported === true || message.attachments || message.tool_attachments ? [] : [
           extractHistoryAttachmentsFromValue(structured),
           extractHistoryAttachmentsFromValue(rawContent),
         ]),
@@ -282,6 +282,8 @@ function normalizeHistoryAttachments(message: StructuredMessage): Attachment[] {
     for (const item of message.attachments) add(normalizeHistoryAttachmentItem(item, excludeInternalRead));
     if (message.role === 'assistant') return attachments;
   }
+  // Imported content and tool arguments are display-only, even if the list is absent.
+  if (message.imported === true) return attachments;
 
   if (message.role === 'user' && !isToolBridge && Array.isArray(message.content)) {
     for (const part of message.content) {
@@ -892,6 +894,7 @@ export function hydrateStructuredHistory(
       createdAt,
       updatedAt: createdAt,
       source: {
+        storedId: sourceMessage.id,
         inboundSeq: sourceMessage.source_inbound_seq ?? undefined,
         nodeId: sourceMessage.source_node_id || undefined,
         taskId: sourceMessage.source_task_id || undefined,
@@ -1146,6 +1149,7 @@ export function hydrateStructuredHistory(
         createdAt,
         updatedAt: createdAt,
         source: {
+          storedId: message.id,
           nodeId: message.child_node_id || message.dispatch_node_id || message.source_node_id || undefined,
           childNodeId: message.child_node_id || message.dispatch_node_id || undefined,
           taskId: message.child_task_id || message.dispatch_task_id || message.source_task_id || undefined,

@@ -302,7 +302,7 @@ export function summarizeEvent(event: SupervisorEvent): string | undefined {
     return getString(payload.summary) || getString(payload.tool_name) || undefined;
   }
   if (event.type === 'node_switch') {
-    return getString(payload.target_node_id) || 'default';
+    return getString(payload.target_node_id) || undefined;
   }
   if (event.type === 'approval_requested') {
     return getString(payload.operation) || undefined;

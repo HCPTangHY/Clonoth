@@ -6,10 +6,12 @@ import { memo, useEffect, useRef, useState } from 'react';
 // messages follow the same UI contract before the app is rewired to v2.
 import type { MessageRole, MessageStatus, TextBlock, ToolExecution, WsMessage } from '../../types/message';
 import { useChatStore } from '../../store/chatStore';
+import { isReadOnlyChild } from '../../store/chatTypes';
 import { AttachmentList } from './AttachmentList';
 import { RenderBlockView } from './RenderBlockView';
 import { mergeThinkingBlocksForDisplay } from './displayBlocks';
 import { BLOCK_STACK_CLASS, type MessageRenderContext } from './renderingConstants';
+import { useMessageActions } from '../plugins/SessionActions';
 import { PluginSlotHost } from '../plugins/PluginSlotHost';
 import { Icon } from '../common';
 
@@ -158,14 +160,16 @@ export const MessageCard = memo(function MessageCard({ message, toolsById, prevR
   // slot payload tells the plugin whether this card is retryable and supplies
   // the plain text it needs as the edit draft. Purpose: MessageCard no longer
   // owns retry/edit UI; it only publishes facts about the message.
-  const retryable = message.role === 'user' && message.status === 'completed';
+  const readOnly = useChatStore(isReadOnlyChild);
+  const retryable = !readOnly && message.role === 'user' && message.status === 'completed';
   const plainText = message.blocks
     .filter((b) => b.kind === 'text')
     .map((b) => (b as TextBlock).text)
     .join('\n');
 
+  const actions = useMessageActions(retryable ? message : undefined, plainText);
   return (
-    <article className={`group/card overflow-hidden ${borderClass} ${paddingClass} ${roleStyle.row}`} data-message-id={message.id}>
+    <article onContextMenu={actions.onContextMenu} className={`group/card overflow-hidden ${borderClass} ${paddingClass} ${roleStyle.row}`} data-message-id={message.id}>
       <div className="mx-auto max-w-3xl min-w-0">
         {!continuedFromPrev && (
           <header className="mb-1.5 flex flex-wrap items-center gap-2">
@@ -193,7 +197,7 @@ export const MessageCard = memo(function MessageCard({ message, toolsById, prevR
               <div className="msg-footer-row ml-auto">
                 <MessageCopyButton text={plainText} />
                 <MessageMetaInfo source={message.source} />
-                <PluginSlotHost
+                {!readOnly && <PluginSlotHost
                   data={{
                     messageId: message.id,
                     role: message.role,
@@ -203,7 +207,8 @@ export const MessageCard = memo(function MessageCard({ message, toolsById, prevR
                     isLastUserMessage: !!isLastUserMessage,
                   }}
                   slot="message_footer"
-                />
+                />}
+                {actions.button}
               </div>
             )}
           </header>

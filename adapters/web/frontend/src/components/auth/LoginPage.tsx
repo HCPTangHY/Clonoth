@@ -41,7 +41,7 @@ export const LoginPage = () => {
       getAppConfig().catch(() => null),
     ]);
     if (useSettingsStore.getState().adminToken !== token) return;
-    if (nodes) setAvailableNodes(nodes, config?.default_entry_node_id);
+    if (nodes) setAvailableNodes(nodes);
     if (config) {
       setGlobalConfig(config.openai?.model || '', config.openai?.base_url || '', config.provider_models || {});
     }

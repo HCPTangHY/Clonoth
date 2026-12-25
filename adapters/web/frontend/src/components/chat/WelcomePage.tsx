@@ -12,10 +12,10 @@ interface WelcomePageProps {
 }
 
 export const WelcomePage = ({ composer }: WelcomePageProps) => {
-  const { pendingEntryNodeId, entryNodeId, defaultNodeId, globalModel, availableNodes, pendingProviderOverride } = useSettingsStore();
+  const { pendingEntryNodeId, entryNodeId, globalModel, availableNodes, pendingProviderOverride } = useSettingsStore();
   const [configFocus, setConfigFocus] = useState<'node' | 'model' | null>(null);
 
-  const displayNodeId = pendingEntryNodeId || entryNodeId || defaultNodeId;
+  const displayNodeId = pendingEntryNodeId || entryNodeId;
   const activeNode = availableNodes.find((n) => n.id === displayNodeId);
   const pendingModel = pendingProviderOverride && typeof pendingProviderOverride === 'object' && 'model' in pendingProviderOverride
     ? String(pendingProviderOverride.model || '')
@@ -35,12 +35,12 @@ export const WelcomePage = ({ composer }: WelcomePageProps) => {
           Clonoth
         </h1>
         <p className="mb-6 font-mono text-xs text-[var(--duties-tertiary)]">
-          开始新的对话
+          {displayNodeId ? '开始新的对话' : '请先选择新对话的入口节点'}
         </p>
 
         {/* Node / Model selector — same style as Header badges */}
         <div className="mb-6 flex items-center gap-1.5 font-mono text-[0.65rem] text-[var(--duties-tertiary)]">
-          <span
+          <button type="button"
             className="cursor-pointer transition-colors hover:text-[var(--duties-text)]"
             onClick={() => setConfigFocus('node')}
             title="切换节点"
@@ -49,7 +49,7 @@ export const WelcomePage = ({ composer }: WelcomePageProps) => {
               <Icon name="hub" size={13} />
               <span>{activeNode?.name || displayNodeId || '选择节点'}</span>
             </span>
-          </span>
+          </button>
           <span className="text-[var(--duties-border)]">/</span>
           <span
             className="cursor-pointer transition-colors hover:text-[var(--duties-text)]"

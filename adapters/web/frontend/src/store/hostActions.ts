@@ -11,10 +11,13 @@
 // edits.
 import {
   clearSessionProviderOverride,
+  getSessionChildren,
   getSessionProviderOverride,
   updateSessionProviderOverride,
 } from '../api/supervisorClient';
 import { useChatStore } from './chatStore';
+import { getActiveConversation } from './chatTypes';
+import { captureStoreGeneration, isCurrentStoreGeneration } from './historyLoader';
 import { dispatchPluginEvent } from './pluginRuntime';
 import { useViewStore } from './viewStore';
 import { useSettingsStore } from './settingsStore';
@@ -57,6 +60,31 @@ export function listHostActions(): string[] {
 // ── built-in chat actions ───────────────────────────────────────────────────
 // Registered at module load; the registry is module-level so registration
 // order is irrelevant to consumers.
+
+registerHostAction('viewChildSession', async (target) => {
+  const currentSession = () => {
+    const state = useChatStore.getState();
+    return state.viewingChildSessionId || getActiveConversation(state)?.sessionId;
+  };
+  const parent = currentSession();
+  if (!parent || typeof target !== 'string' || !target.trim() || target === parent) {
+    throw new Error('成员会话无效。');
+  }
+  const generation = captureStoreGeneration();
+  const children = await getSessionChildren(parent, target);
+  if (!isCurrentStoreGeneration(generation) || parent !== currentSession()
+      || !children.some(row => row.session_id === target && row.member_session === true
+        && row.route_parent_session_id === parent)) {
+    throw new Error('无法确认成员属于当前会话。');
+  }
+  useViewStore.getState().clearPanelOverlays();
+  if (window.matchMedia('(max-width: 767px)').matches) useSettingsStore.getState().setRightPanelOpen(false);
+  useChatStore.getState().viewChildSession(target, undefined, undefined, true);
+  return true;
+});
+
+// Workspace creation and import are independent of any unsent chat draft.
+registerHostAction('getNewConversationNode', () => useSettingsStore.getState().entryNodeId);
 
 registerHostAction('send', async (text) => {
   const trimmed = String(text ?? '').trim();

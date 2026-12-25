@@ -7,7 +7,7 @@
 // only startup session loading and the Zustand useChatStore action surface.
 import { create } from 'zustand';
 import { useClientPrefsStore } from './clientPrefsStore';
-import { useSettingsStore } from './settingsStore';
+import { refreshActiveNode, useSettingsStore } from './settingsStore';
 import { clearComposerDrafts } from './composerModes';
 import { clearPluginStates } from './pluginRuntime';
 import { compileApprovalPreset } from './sessionApprovalRules';
@@ -24,8 +24,8 @@ import {
   getOrCreateWebSession,
   updateSessionApprovalRules,
   updateSessionProviderOverride,
+  updateSessionTitle,
   getStoredAdminToken,
-  switchNode,
 } from '../api/supervisorClient';
 import type { Attachment } from '../types/message';
 import { createInitialChatState } from './eventReducer';
@@ -47,22 +47,22 @@ export type {
 } from './chatTypes';
 import type { ChatStoreState, StoreSetter, StoreGetter } from './chatTypes';
 import {
+  conversationFromSession,
   createConversationId,
   createConversationMeta,
   createStoreBase,
   getActiveConversation,
   getChildConversationId,
   getConversationIdFromHash,
-  getInitialTitleFromClientPrefs,
   getStringValue,
   isEntryBranchSessionId,
+  isReadOnlyChild,
   isRecord,
   loadLastActiveConversationId,
-  loadTitleCache,
+  mergeSessionTitle,
   normalizeContextUsage,
   normalizeConversationKey,
   saveLastActiveConversationId,
-  saveTitleCache,
   selectOrderedMessagesFromState,
   setHashForConversation,
   sortConversationsByRecency,
@@ -76,7 +76,7 @@ import {
   selectHasActiveChildNodesFromState,
 } from './eventRouting';
 import { removeConversationMessages } from './historyHydration';
-import { resetEventPumpState, startEventPump, stopEventPump } from './eventPump';
+import { receiveSessionTitle, resetEventPumpState, startEventPump, stopEventPump, takeEarlyTitle } from './eventPump';
 import {
   loadContextUsageIntoStore,
   prefetchSessionPendingApprovals,
@@ -95,11 +95,13 @@ import {
 
 // ── Module-level State ─────────────────────────────────────────────────────
 
-// Omitting the id lets Supervisor resolve its current default. A previously
-// viewed session's active node is never a preference for a new conversation.
-function newConversationEntry(): string | undefined {
+// Only a new draft may consume its one-off selection. Existing sessions can
+// receive an optional initialization hint but never need a client preference.
+function newConversationEntry(explicit?: string): string {
   const { pendingEntryNodeId, entryNodeId } = useSettingsStore.getState();
-  return pendingEntryNodeId || entryNodeId || undefined;
+  const node = explicit?.trim() || pendingEntryNodeId || entryNodeId;
+  if (!node) throw new Error('请先选择新对话的入口节点。');
+  return node;
 }
 
 let startupLoaded = false;
@@ -118,12 +120,7 @@ export async function ensureComposerSession(conversationId: string, isCurrent: (
     const defaults = useClientPrefsStore.getState();
     const rules = compileApprovalPreset(defaults.approvalLevel, defaults.autoApproveTools);
     pending = (async () => {
-      const result = await getOrCreateWebSession(`web:${conversationId}`);
-      if (!isCurrent()) throw new Error('会话已切换，目标未提交。');
-      if (nodeId) {
-        const switched = await switchNode(result.session_id, nodeId);
-        if (!switched.ok) throw new Error(switched.error || '无法设置入口节点');
-      }
+      const result = await getOrCreateWebSession(`web:${conversationId}`, nodeId);
       if (!isCurrent()) throw new Error('会话已切换，目标未提交。');
       if (override) {
         const saved = await updateSessionProviderOverride(result.session_id, getStoredAdminToken(), override);
@@ -133,6 +130,7 @@ export async function ensureComposerSession(conversationId: string, isCurrent: (
       if (!isCurrent()) throw new Error('会话已切换，目标未提交。');
       await updateSessionApprovalRules(result.session_id, rules);
       if (!isCurrent()) throw new Error('会话已切换，目标未提交。');
+      receiveSessionTitle(useChatStore.setState, result.session_id, result, true);
       return result.session_id;
     })();
     composerSessions.set(conversationId, pending);
@@ -141,18 +139,16 @@ export async function ensureComposerSession(conversationId: string, isCurrent: (
   catch (error) { composerSessions.delete(conversationId); throw error; }
 }
 
-export function bindComposerSession(conversationId: string, sessionId: string, text: string, activate: boolean): void {
+export function bindComposerSession(conversationId: string, sessionId: string, activate: boolean): void {
   const state = useChatStore.getState();
-  const existing = state.conversations.find(item => item.id === conversationId);
   useChatStore.setState(current => ({
     conversations: upsertConversationMeta(current.conversations, {
-      ...(existing || createConversationMeta(conversationId)), sessionId,
-      title: existing?.title && existing.title !== '新对话' ? existing.title : getInitialTitleFromClientPrefs(text, '新对话'),
-      updatedAt: new Date().toISOString(),
+      id: conversationId, sessionId, updatedAt: new Date().toISOString(),
     }),
     conversationIdsBySession: { ...current.conversationIdsBySession, [sessionId]: conversationId },
     ...(activate ? { activeConversationId: conversationId, ...(conversationId === state.activeConversationId ? {} : resetHistoryPagination()) } : {}),
   }));
+  receiveSessionTitle(useChatStore.setState, sessionId, takeEarlyTitle(sessionId));
   if (activate) {
     useSettingsStore.getState().setPendingEntryNodeId('');
     setHashForConversation(conversationId);
@@ -201,6 +197,35 @@ async function uploadMessageAttachments(
   );
 }
 
+// Merge a newly created server session without replacing drafts or restarting the event pump.
+export function openWebSession(row: unknown) {
+  if (!isRecord(row) || row.channel !== 'web' || row.parent_session_id || row.member_session
+      || typeof row.session_id !== 'string' || !row.session_id || isEntryBranchSessionId(row.session_id)
+      || typeof row.conversation_key !== 'string' || !row.conversation_key.startsWith('web:')) {
+    throw new Error('无效的 Web 会话。');
+  }
+  const { session_id: sessionId, conversation_key: key } = row;
+  const id = normalizeConversationKey(key);
+  const current = useChatStore.getState();
+  const existing = current.conversations.find(c => c.id === id);
+  if (!id || (existing && existing.sessionId !== sessionId)
+      || (current.conversationIdsBySession[sessionId] && current.conversationIdsBySession[sessionId] !== id)) {
+    throw new Error('会话标识冲突，请刷新列表。');
+  }
+  if (!existing) {
+    useChatStore.setState(state => ({
+      conversations: sortConversationsByRecency(upsertConversationMeta(state.conversations, {
+        id, sessionId, title: titleFromSession(key, sessionId), updatedAt: new Date().toISOString(),
+        workspaceName: typeof row.workspace_name === 'string' ? row.workspace_name : undefined,
+      })),
+      conversationIdsBySession: { ...state.conversationIdsBySession, [sessionId]: id },
+    }));
+  }
+  receiveSessionTitle(useChatStore.setState, sessionId, row);
+  receiveSessionTitle(useChatStore.setState, sessionId, takeEarlyTitle(sessionId));
+  useChatStore.getState().selectConversation(id);
+}
+
 async function loadStartupSessions(set: StoreSetter, get: StoreGetter) {
   if (startupLoaded) return;
   startupLoaded = true;
@@ -233,37 +258,20 @@ async function loadStartupSessions(set: StoreSetter, get: StoreGetter) {
   if (!isCurrentStoreGeneration(storeGeneration)) return;
   const userSessions = (serverSessions || []).filter((session) =>
     !isEntryBranchSessionId(session.session_id)
-    && !session.parent_session_id
+    && !session.parent_session_id && !session.member_session
   );
   if (userSessions.length === 0) {
     startEventPump(set, get);
     return;
   }
 
-  const titleCache = loadTitleCache();
   const seenConversationIds = new Set<string>();
   const conversations = userSessions.flatMap((session) => {
     const conversationId = normalizeConversationKey(session.conversation_key) || session.session_id;
     if (seenConversationIds.has(conversationId)) return [];
     seenConversationIds.add(conversationId);
-    return [{
-      id: conversationId,
-      sessionId: session.session_id,
-      title: titleCache[conversationId] || titleFromSession(session.conversation_key, session.session_id),
-      workspaceName: session.workspace_name || undefined,
-      updatedAt: session.updated_at || session.created_at || new Date().toISOString(),
-    }];
+    return [mergeSessionTitle(conversationFromSession(session), takeEarlyTitle(session.session_id))];
   });
-
-  const restoredCache = loadTitleCache();
-  let cacheUpdated = false;
-  for (const conv of conversations) {
-    if (conv.title && conv.title !== '新对话' && conv.title !== 'New conversation' && restoredCache[conv.id] !== conv.title) {
-      restoredCache[conv.id] = conv.title;
-      cacheUpdated = true;
-    }
-  }
-  if (cacheUpdated) saveTitleCache(restoredCache);
 
   const sortedConversations = sortConversationsByRecency(conversations);
   set((state) => ({
@@ -382,13 +390,14 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     return selectHasActiveChildNodesFromState(get(), conversationId);
   },
 
-  viewChildSession: (sessionId, taskId, conversationKey) => {
+  viewChildSession: (sessionId, taskId, conversationKey, memberSession) => {
     const trimmed = sessionId.trim();
     if (!trimmed) return;
     const trimmedTaskId = taskId?.trim() || null;
     const trimmedConversationKey = conversationKey?.trim() || null;
     set((state) => ({
       viewingChildSessionId: trimmed,
+      viewingMemberSession: memberSession ?? state.childNodes[trimmed]?.memberSession,
       viewingChildConversationKey: trimmedConversationKey,
       viewingChildTaskId: trimmedTaskId,
       childSessionMessages: {
@@ -468,10 +477,10 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     return meta.id;
   },
 
-  deleteConversation: (id) => {
+  deleteConversation: (id, source) => {
     const wasActive = get().activeConversationId === id;
     const conversation = get().conversations.find((item) => item.id === id);
-    if (conversation?.sessionId) {
+    if (source !== 'remote' && conversation?.sessionId) {
       void deleteSession(conversation.sessionId).catch(() => undefined);
     }
 
@@ -528,17 +537,14 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     if (wasActive && nextId) get().selectConversation(nextId);
   },
 
-  renameConversation: (id, newTitle) => {
-    const trimmed = newTitle.trim();
-    if (!trimmed) return;
-    set((state) => ({
-      conversations: state.conversations.map((c) =>
-        c.id === id ? { ...c, title: trimmed, updatedAt: new Date().toISOString() } : c,
-      ),
-    }));
-    const cache = loadTitleCache();
-    cache[id] = trimmed;
-    saveTitleCache(cache);
+  renameConversation: async (id, newTitle) => {
+    const title = newTitle.trim();
+    if (!title || [...title].length > 120) throw new Error('标题应为 1 至 120 个字符。');
+    const sid = get().conversations.find(c => c.id === id)?.sessionId;
+    if (!sid) throw new Error('请先发送消息，创建会话后再编辑标题。');
+    const generation = captureStoreGeneration();
+    const saved = await updateSessionTitle(sid, title);
+    if (isCurrentStoreGeneration(generation)) receiveSessionTitle(set, sid, saved);
   },
 
   sendMessage: async (text, attachments, entryNodeId, providerOverride, onUploaded) => {
@@ -547,12 +553,14 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
 
     // Reserve a destination without navigating away from the welcome draft.
     const state = get();
+    if (isReadOnlyChild(state)) throw new Error('当前会话只读，不能直接发送消息。');
     const generation = captureStoreGeneration();
     const temporary = state.viewingChildSessionId;
     const conversationId = temporary ? getChildConversationId(temporary) : state.activeConversationId || createConversationId();
     const conversationKey = temporary ? state.viewingChildConversationKey || temporary : `web:${conversationId}`;
     const first = !temporary && !getActiveConversation(state)?.sessionId;
-    const entry = entryNodeId ?? (first ? newConversationEntry() : undefined);
+    const entry = first ? newConversationEntry(entryNodeId)
+      : entryNodeId?.trim() || (!temporary && useSettingsStore.getState().entryNodeId) || undefined;
     const defaults = useClientPrefsStore.getState();
     const rules = first ? compileApprovalPreset(defaults.approvalLevel, defaults.autoApproveTools) : undefined;
     const uploaded = await uploadMessageAttachments(attachments, conversationKey);
@@ -579,11 +587,8 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
         blocks: [{ id: `${id}|block:text:optimistic`, kind: 'text', text: trimmed, delivery: 'final',
           streaming: false, createdAt: now, updatedAt: now, eventIds: [] }],
       }) : current;
-      const title = current.conversations.find(item => item.id === conversationId)?.title;
       const conversations = temporary ? current.conversations : upsertConversationMeta(current.conversations, {
         id: conversationId, sessionId, updatedAt: now,
-        title: trimmed && (!title || title === '新对话' || title === 'New conversation')
-          ? getInitialTitleFromClientPrefs(trimmed, title) : title,
       });
       const activeConversationId = activate ? conversationId : current.activeConversationId;
       const generatingBySession = {
@@ -602,12 +607,20 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
         isGenerating: isConversationGenerating(conversations, activeConversationId, generatingBySession, false, current.viewingChildSessionId),
       };
     });
+    if (!temporary) {
+      receiveSessionTitle(set, sessionId, result);
+      receiveSessionTitle(set, sessionId, takeEarlyTitle(sessionId));
+    }
     if (activate) {
       setHashForConversation(conversationId);
       saveLastActiveConversationId(conversationId);
     }
     if (!temporary && visible) {
       if (first) useSettingsStore.getState().setPendingEntryNodeId('');
+      else if (entry && !useSettingsStore.getState().activeNodeId) {
+        // A legacy unbound session can acquire its first binding without changing sessionId.
+        void refreshActiveNode(sessionId).catch(() => {});
+      }
       if (providerOverride) useSettingsStore.getState().setSessionProviderOverride(providerOverride);
       void useSessionApprovalStore.getState().load(sessionId);
     }
@@ -616,6 +629,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
 
   retryMessage: async (messageId: string, newText?: string) => {
     const state = get();
+    if (isReadOnlyChild(state)) return;
     const message = state.messagesById[messageId];
     if (!message || message.role !== 'user') return;
     const inboundSeq = message.source.inboundSeq;
@@ -683,6 +697,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
 
   cancelCurrentTask: async () => {
     const current = get();
+    if (isReadOnlyChild(current)) return;
     const activeConversation = getActiveConversation(current);
     const sessionId = current.viewingChildSessionId || activeConversation?.sessionId || '';
     if (!sessionId) return;
@@ -708,6 +723,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
 
   preemptCurrentTask: async (message, attachments, onUploaded) => {
     const state = get();
+    if (isReadOnlyChild(state)) throw new Error('当前会话只读，不能追加消息。');
     const generation = captureStoreGeneration();
     const sessionId = state.viewingChildSessionId || getActiveConversation(state)?.sessionId;
     const taskId = sessionId && state.activeTaskBySession[sessionId];

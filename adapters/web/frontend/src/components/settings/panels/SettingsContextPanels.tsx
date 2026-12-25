@@ -580,7 +580,7 @@ export const AutomationSettingsRightPanel = () => {
 export const AdvancedSettingsRightPanel = () => {
   const file = useSettingsSelectionStore(state => state.advancedFile);
   const descriptions: Record<typeof file, string> = {
-    runtime: 'Runtime Config 控制引擎运行参数、入口节点、工具模式、记忆整理和进程管理等运行时行为。',
+    runtime: 'Runtime Config 控制引擎运行参数、工具模式、记忆整理和进程管理等运行时行为。',
     policy: 'Policy 控制工具调用、文件访问、命令执行等安全策略。错误配置可能导致审批行为改变。',
   };
   return (

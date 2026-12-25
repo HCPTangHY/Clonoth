@@ -2,7 +2,7 @@
 // [AutoC 2026-06-16] Extracted from chatStore.ts. Pure types, factory functions,
 // and conversation metadata helpers. No WebSocket, no reducer, no side effects.
 
-import type { ChildSessionInfo, SessionNotification } from '../api/supervisorClient';
+import type { ChildSessionInfo, SessionListItem, SessionNotification, SessionTitleFields } from '../api/supervisorClient';
 import type { Attachment, ChatState, WsMessage } from '../types/message';
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -11,6 +11,7 @@ export interface ConversationMeta {
   id: string;
   sessionId: string;
   title: string;
+  titleRevision?: string;
   workspaceName?: string;
   updatedAt: string;
 }
@@ -38,6 +39,8 @@ export interface ChildNodeState {
   sessionId: string;
   nodeId: string;
   parentConversationId: string;
+  memberSession?: boolean;
+  contextKey?: string;
   status: ChildNodeStatus;
   taskId?: string;
   startedAt?: string;
@@ -70,6 +73,8 @@ export interface ChatStoreState extends ChatState {
   activeTaskBySession: Readonly<Record<string, string>>;
   childNodes: Readonly<Record<string, ChildNodeState>>;
   viewingChildSessionId: string | null;
+  // Undefined while a direct history link has not resolved its session type.
+  viewingMemberSession?: boolean;
   // [AutoC 2026-06-18] Optional conversation key for a temporary session view.
   // Why: the System tab can open any session without adding it to the sidebar, and
   // sending into that existing session still needs the original backend key. How:
@@ -102,14 +107,14 @@ export interface ChatStoreState extends ChatState {
   selectChildNodes: (conversationId: string) => ChildNodeState[];
   selectHasActiveChildNodes: (conversationId: string) => boolean;
   createConversation: () => string;
-  deleteConversation: (id: string) => void;
-  renameConversation: (id: string, newTitle: string) => void;
+  deleteConversation: (id: string, source?: 'remote') => void;
+  renameConversation: (id: string, newTitle: string) => Promise<void>;
   sendMessage: (text: string, attachments?: Attachment[], entryNodeId?: string, providerOverride?: Record<string, unknown> | null, onUploaded?: () => void) => Promise<void>;
   retryMessage: (messageId: string, newText?: string) => Promise<void>;
   cancelCurrentTask: () => Promise<void>;
   preemptCurrentTask: (message: string, attachments?: Attachment[], onUploaded?: () => void) => Promise<void>;
   resetState: () => void;
-  viewChildSession: (sessionId: string, taskId?: string, conversationKey?: string) => void;
+  viewChildSession: (sessionId: string, taskId?: string, conversationKey?: string, memberSession?: boolean) => void;
   exitChildSession: () => void;
   loadStartup: () => void;
   updateContextUsage: (data: unknown) => void;
@@ -151,6 +156,7 @@ export type HistoryThinkingSegment = {
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
+// History only: older switch_node calls could carry a terminal assistant reply.
 export const CONTROL_TOOL_NAMES = new Set(['finish', 'reply', 'intermediate_reply', 'switch_node', 'ask']);
 export const INTERNAL_USER_MESSAGE_TYPES = new Set(['tool_result', 'tool_result_attachment', 'system', 'summary', 'compact_request']);
 export const TERMINAL_TASK_EVENTS = new Set(['task_completed', 'task_cancelled', 'task_failed']);
@@ -166,28 +172,10 @@ export const CHILD_NODE_STATUS_BY_EVENT: Readonly<Record<string, ChildNodeStatus
 };
 
 import { desktopWindowId, scopedKey } from '../api/connection';
-export const LS_KEY_TITLES = scopedKey('clonoth_conversation_titles');
 const lastActiveKey = scopedKey('clonoth_last_active_conversation_id');
 export const LS_KEY_LAST_ACTIVE_CONVERSATION = desktopWindowId ? `${lastActiveKey}:window:${desktopWindowId}` : lastActiveKey;
 
 // ── LocalStorage Utilities ─────────────────────────────────────────────────
-
-export function loadTitleCache(): Record<string, string> {
-  try {
-    const raw = localStorage.getItem(LS_KEY_TITLES);
-    return raw ? JSON.parse(raw) : {};
-  } catch {
-    return {};
-  }
-}
-
-export function saveTitleCache(titles: Record<string, string>) {
-  try {
-    const entries = Object.entries(titles);
-    const trimmed = entries.length > 100 ? Object.fromEntries(entries.slice(-100)) : titles;
-    localStorage.setItem(LS_KEY_TITLES, JSON.stringify(trimmed));
-  } catch {}
-}
 
 export function loadLastActiveConversationId(): string {
   try {
@@ -228,7 +216,7 @@ export function createConversationMeta(id = createConversationId(), sessionId = 
   return { id, sessionId, title: '新对话', updatedAt: timestamp };
 }
 
-export function createStoreBase(): Pick<ChatStoreState, 'conversations' | 'activeConversationId' | 'isGenerating' | 'connectionStatus' | 'notifications' | 'deliveredSeq' | 'generatingBySession' | 'activeTaskBySession' | 'childNodes' | 'viewingChildSessionId' | 'viewingChildConversationKey' | 'viewingChildTaskId' | 'childSessionMessages' | 'childSessionEmpty' | 'childSessionLoadFailed' | 'taskActivities' | 'contextUsage' | 'contextUsageBySession' | 'historyFullyLoaded' | 'historyLoadedCount' | 'historyTotal' | 'isLoadingMoreHistory' | 'historyError'> {
+export function createStoreBase(): Pick<ChatStoreState, 'conversations' | 'activeConversationId' | 'isGenerating' | 'connectionStatus' | 'notifications' | 'deliveredSeq' | 'generatingBySession' | 'activeTaskBySession' | 'childNodes' | 'viewingChildSessionId' | 'viewingMemberSession' | 'viewingChildConversationKey' | 'viewingChildTaskId' | 'childSessionMessages' | 'childSessionEmpty' | 'childSessionLoadFailed' | 'taskActivities' | 'contextUsage' | 'contextUsageBySession' | 'historyFullyLoaded' | 'historyLoadedCount' | 'historyTotal' | 'isLoadingMoreHistory' | 'historyError'> {
   return {
     conversations: [],
     activeConversationId: null,
@@ -240,6 +228,7 @@ export function createStoreBase(): Pick<ChatStoreState, 'conversations' | 'activ
     activeTaskBySession: {},
     childNodes: {},
     viewingChildSessionId: null,
+    viewingMemberSession: undefined,
     viewingChildConversationKey: null,
     viewingChildTaskId: null,
     childSessionMessages: {},
@@ -280,14 +269,30 @@ export function titleFromSession(conversationKey: string, sessionId: string): st
   return '新对话';
 }
 
-export function truncateTitle(text: string, limit = 30): string {
-  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+export function displaySessionTitle(row: SessionTitleFields, fallback: string): string {
+  const title = typeof row.title === 'string' ? row.title.trim() : '';
+  // A first message can consist solely of attachments. Only legacy untitled sessions need the key fallback.
+  return title || (row.title_source === 'new' || row.title_source === 'manual' || row.title_source === 'first_message'
+    ? '新对话' : fallback);
 }
 
-export function getInitialTitleFromClientPrefs(text: string, currentTitle: string | undefined): string | undefined {
-  if (currentTitle && currentTitle !== '新对话') return undefined;
-  const cleaned = text.replace(/\n+/g, ' ').trim();
-  return cleaned ? truncateTitle(cleaned) : undefined;
+// Server revisions are decimal strings. A delayed list or PUT must never undo a newer WS event.
+export function mergeSessionTitle(current: ConversationMeta, row: SessionTitleFields): ConversationMeta {
+  if (typeof row.title !== 'string' && !row.title_source) return current;
+  const revision = typeof row.title_revision === 'string' && /^\d+$/.test(row.title_revision) ? row.title_revision : undefined;
+  if (current.titleRevision && (!revision || BigInt(revision) <= BigInt(current.titleRevision))) return current;
+  const title = displaySessionTitle(row, current.title || titleFromSession(current.id, current.sessionId));
+  return title === current.title && revision === current.titleRevision ? current : { ...current, title, titleRevision: revision };
+}
+
+export function conversationFromSession(row: SessionListItem): ConversationMeta {
+  return mergeSessionTitle({
+    id: normalizeConversationKey(row.conversation_key) || row.session_id,
+    sessionId: row.session_id,
+    title: titleFromSession(row.conversation_key, row.session_id),
+    workspaceName: row.workspace_name || undefined,
+    updatedAt: row.updated_at || row.created_at || new Date().toISOString(),
+  }, row);
 }
 
 // ── Conversation CRUD Helpers ──────────────────────────────────────────────
@@ -319,11 +324,17 @@ export function upsertConversationMeta(
     ...conversations,
     {
       id: patch.id,
+      workspaceName: patch.workspaceName,
       sessionId: patch.sessionId ?? '',
       title: patch.title && patch.title.trim() ? patch.title : '新对话',
       updatedAt: patch.updatedAt ?? new Date().toISOString(),
     },
   ];
+}
+
+export function isReadOnlyChild(state: ChatStoreState): boolean {
+  const sid = state.viewingChildSessionId;
+  return Boolean(sid && (state.viewingMemberSession !== false || state.childNodes[sid]?.memberSession));
 }
 
 export function getActiveConversation(state: ChatStoreState): ConversationMeta | undefined {
@@ -423,6 +434,8 @@ export function mergeChildNodesFromSessionChildren(
     const terminal = CHILD_NODE_TERMINAL_STATUSES.has(status);
     result[key] = {
       sessionId: child.session_id,
+      memberSession: child.member_session ?? existing_node?.memberSession,
+      contextKey: child.context_key ?? existing_node?.contextKey,
       nodeId: child.node_id || existing_node?.nodeId || child.session_id,
       parentConversationId,
       status,

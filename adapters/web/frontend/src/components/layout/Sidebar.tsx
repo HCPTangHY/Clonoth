@@ -3,7 +3,10 @@
 // Conversation objects. Why: chatStore keeps message bodies normalized outside the
 // sidebar list. How: render title, session preview, and updated time without reading a
 // messages array. Purpose: let App switch stores without changing sidebar behavior.
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
+import { SidebarGroups } from './SidebarGroups';
+import { useChildGroups, type ChildGroup } from '../plugins/ChildGroups';
+import { useSessionActions } from '../plugins/SessionActions';
 
 import { useChatStore, type ChildNodeState, type ConversationMeta } from '../../store/chatStore';
 import { shouldHideChildNode } from '../../store/chatTypes';
@@ -64,7 +67,7 @@ function groupChildNodesByConversation(
   return grouped;
 }
 
-function ConversationSummary({ conv }: { conv: ConversationMeta }) {
+function ConversationSummary({ conv, grouped }: { conv: ConversationMeta; grouped: boolean }) {
   const { sessionId, title, workspaceName, updatedAt } = conv;
   const kind = useChatStore((s) => unreadKind(s.notifications[sessionId]));
   const running = useChatStore((s) => !!s.generatingBySession[sessionId]);
@@ -78,7 +81,7 @@ function ConversationSummary({ conv }: { conv: ConversationMeta }) {
       <span className={`block pr-4 font-mono text-xs [overflow-wrap:anywhere] ${unread ? 'font-bold' : 'font-normal'}`}>
         {title}
       </span>
-      <span
+      {!grouped && <span
         className={`mt-1.5 flex items-center gap-1 truncate text-[0.7rem] text-[var(--duties-tertiary)] ${
           unread ? '[mask-image:linear-gradient(to_left,transparent_0.75rem,black_1.5rem)]' : ''
         }`}
@@ -87,8 +90,8 @@ function ConversationSummary({ conv }: { conv: ConversationMeta }) {
         {workspaceName
           ? <><Icon name="folder" size={10} className="shrink-0" /><span className="truncate">{workspaceName}</span></>
           : sessionId ? `会话 ${sessionId.slice(0, 8)}` : '暂无会话'}
-      </span>
-      <span className="mt-2 flex h-4 items-center gap-1 text-[11px] leading-4 text-[var(--duties-tertiary)]" title={kind ? `${noticeLabel(kind)} · ${time}` : time}>
+      </span>}
+      <span className={`${grouped ? 'mt-1' : 'mt-2'} flex h-4 items-center gap-1 text-[11px] leading-4 text-[var(--duties-tertiary)]`} title={kind ? `${noticeLabel(kind)} · ${time}` : time}>
         {status ? (
           <span className={failed ? 'text-red-700 group-hover:text-red-950' : 'text-amber-800 group-hover:text-amber-950'}>
             {kind === 'ask' ? '等待回复' : kind === 'fail' ? '执行失败' : status}
@@ -112,13 +115,72 @@ function ConversationSummary({ conv }: { conv: ConversationMeta }) {
   );
 }
 
+function ChildGroupRow({ group, groups, selectParent }: {
+  group: ChildGroup; groups: ChildGroup[]; selectParent: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const nested = !!group.parentMemberId;
+  const counter = group.counter && (
+    <span className="ml-auto shrink-0 pl-1 font-mono text-[11px] font-normal text-[var(--duties-secondary)] @max-[144px]:hidden">
+      {group.counter}
+    </span>
+  );
+  const toggleLabel = `${expanded ? '收起' : '展开'}${group.label}的成员（${group.members.length}）`;
+  return (
+    <div className={nested ? 'ml-8 text-xs' : 'pb-1 text-xs'}>
+      <div className="@container flex items-start">
+        <button type="button" aria-expanded={expanded} aria-label={toggleLabel} title={toggleLabel}
+          className="flex h-6 w-6 shrink-0 items-center justify-center text-[var(--duties-secondary)] hover:bg-[var(--duties-muted)]"
+          onClick={() => setExpanded(!expanded)}>
+          <Icon name={expanded ? 'expand_more' : 'chevron_right'} size={16} />
+        </button>
+        <button type="button" className="min-w-0 flex-1 py-1 pr-3 text-left hover:bg-[var(--duties-muted)]"
+          title={group.label} aria-label={[group.label, group.detail, group.counter].filter(Boolean).join('，')}
+          onClick={() => { selectParent(); group.open(); }}>
+          <span className="flex items-center font-semibold">
+            <Icon name="groups" size={16} className="shrink-0" />
+            <span className="truncate pl-1">{group.label}</span>
+            {nested && counter}
+          </span>
+          {!nested && <span className="flex justify-between pl-5 text-[11px] leading-4 text-[var(--duties-secondary)]">
+            <span className="truncate">{group.detail}</span>
+            {counter}
+          </span>}
+        </button>
+      </div>
+      {expanded && group.members.map((member, index) => (
+        <div key={member.sessionId} className={index === group.members.length - 1 ? '' : 'relative before:absolute before:bottom-0 before:left-8 before:top-6 before:border-l before:border-[var(--duties-border)]'}>
+          <button type="button" title={`${member.label} · ${member.detail}`}
+            aria-label={`${member.label}，${member.detail}，查看执行记录`}
+            className="flex h-6 w-full items-center pl-8 pr-3 text-left hover:bg-[var(--duties-muted)]"
+            onClick={() => {
+              selectParent();
+              useViewStore.getState().clearPanelOverlays();
+              useChatStore.getState().viewChildSession(member.sessionId, undefined, undefined, true);
+            }}>
+            <span aria-hidden="true" className={`w-2 shrink-0 self-start border-l border-[var(--duties-border)] before:block before:h-3 before:border-b before:border-inherit ${index === group.members.length - 1 ? 'h-3' : 'h-full'}`} />
+            {member.status && <StatusDot status={member.status} className="ml-1 shrink-0" />}
+            <span className="truncate pl-1.5">{member.label}</span>
+            {!member.status && <span className="ml-auto truncate pl-1 text-[var(--duties-secondary)]">{member.detail}</span>}
+          </button>
+          {groups.filter(child => child.parentMemberId === member.sessionId).map(child => (
+            <ChildGroupRow key={child.id} group={child} groups={groups} selectParent={selectParent} />
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export const Sidebar = ({
   conversations, activeConversationId,
   onCreateConversation, onSelectConversation, onDeleteConversation,
   childNodesByConversation: providedChildNodesByConversation,
 }: SidebarProps) => {
+  const actions = useSessionActions('session_item_actions');
   const isConnected = useSettingsStore(state => state.isConnected);
   const openSettings = useViewStore(state => state.openSettings);
+  const { bySession, claimed } = useChildGroups();
   const childNodeMap = useChatStore(state => state.childNodes);
   const viewChildSession = useChatStore(state => state.viewChildSession);
   const groupedChildNodes = useMemo(
@@ -140,6 +202,7 @@ export const Sidebar = ({
         <Button className="mt-3 w-full" onClick={() => { onCreateConversation(); closeSidebar(); }} variant="primary">
           新对话
         </Button>
+        {actions.host}
       </div>
 
       {/* Conversation list */}
@@ -147,9 +210,18 @@ export const Sidebar = ({
         {conversations.length === 0 && (
           <p className="p-3 text-center text-xs text-[var(--duties-tertiary)]">暂无对话</p>
         )}
-        {conversations.map((conv) => {
+        <SidebarGroups conversations={conversations}>{(conv, grouped, extra) => {
           const isActive = conv.id === activeConversationId;
-          const childNodes = groupedChildNodes[conv.id] || [];
+          const childNodes = (groupedChildNodes[conv.id] || []).filter(child => !claimed.has(child.sessionId));
+          const groups = bySession.get(conv.sessionId)?.filter(group => group.active) ?? [];
+          const selectParent = () => {
+            if (!isActive || useChatStore.getState().viewingChildSessionId) onSelectConversation(conv.id);
+            closeSidebar();
+          };
+          const remove = () => onDeleteConversation(conv.id);
+          const more = (actions.available || extra) && conv.sessionId ? (event: React.MouseEvent) => actions.open(event, {
+            sessionId: conv.sessionId, title: conv.title, channel: 'web',
+          }, remove, extra) : undefined;
           return (
             <div
               className={`group relative border-b border-[var(--duties-border)] transition-colors hover:bg-[var(--duties-accent)] ${
@@ -158,11 +230,12 @@ export const Sidebar = ({
               key={conv.id}
             >
               <button
-                className="relative block w-full p-3 text-left focus:outline-none"
+                className={`relative block w-full text-left focus:outline-none ${grouped ? 'py-2 pl-6 pr-3' : 'p-3'}`}
+                onContextMenu={more}
                 onClick={() => { onSelectConversation(conv.id); closeSidebar(); }}
                 type="button"
               >
-                <ConversationSummary conv={conv} />
+                <ConversationSummary conv={conv} grouped={grouped} />
               </button>
               {/* Reserved slot: plugins may append badges under each conversation row. */}
               <PluginSlotHost
@@ -170,18 +243,18 @@ export const Sidebar = ({
                 data={{ conversationId: conv.id, sessionId: conv.sessionId, title: conv.title }}
                 slot="session_item_suffix"
               />
-              {/* Delete button — visible on hover (desktop) or always visible (mobile).
-                  [2026-06-01] Why: remove the literal close glyph used for deletion.
-                  How: render the Material Symbols delete icon through Icon. Purpose:
-                  destructive conversation controls are visually clear and consistent. */}
               <button
-                className="absolute right-2 top-2 text-xs text-[var(--duties-tertiary)] hover:text-red-500 md:hidden md:group-hover:block"
-                onClick={(e) => { e.stopPropagation(); onDeleteConversation(conv.id); }}
-                title="删除对话"
+                className="absolute right-0 top-0 p-2 text-[var(--duties-tertiary)] hover:text-[var(--duties-text)] md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100"
+                onClick={more || remove}
+                title={more ? '更多操作' : '删除对话'}
+                aria-label={more ? '更多操作' : '删除对话'}
                 type="button"
               >
-                <Icon name="delete" size={15} />
+                <Icon name={more ? 'more_horiz' : 'delete'} size={16} />
               </button>
+              {groups.filter(group => !group.parentMemberId).map(group => (
+                <ChildGroupRow key={group.id} group={group} groups={groups} selectParent={selectParent} />
+              ))}
               {childNodes.length > 0 && childNodes.map((child) => (
                 <div
                   className="ml-3 border-l border-[var(--duties-border)] pl-6"
@@ -223,7 +296,7 @@ export const Sidebar = ({
               ))}
             </div>
           );
-        })}
+        }}</SidebarGroups>
       </nav>
 
       {/* Bottom — connection status + settings */}

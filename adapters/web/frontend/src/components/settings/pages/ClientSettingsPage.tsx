@@ -1,11 +1,10 @@
 // Browser display/new-session defaults and explicit server-owned session rules.
 import { useEffect, useMemo, useState } from 'react';
 
-import { getAllToolNames, getConfig, getNodes } from '../../../api/supervisorClient';
+import { getAllToolNames, getNodes } from '../../../api/supervisorClient';
 import {
   type ApprovalLevel,
   shouldAutoApproveTool,
-  type TitleGenerationMode,
   useClientPrefsStore,
 } from '../../../store/clientPrefsStore';
 import { useSettingsStore } from '../../../store/settingsStore';
@@ -47,7 +46,6 @@ const KNOWN_TOOL_RULES: KnownToolInfo[] = [
   { toolName: 'execute_command', label: 'execute_command', description: '执行 Shell 命令。智能模式默认自动放行，可以在这里关闭。' },
   { toolName: 'manage_memory', label: 'manage_memory', description: '管理长期记忆（查看/保存/删除）。智能模式默认自动放行，可以在这里关闭。' },
   { toolName: 'request_restart', label: 'request_restart', description: '请求重启服务。智能模式固定需要手动审批；只有全部放行模式会自动允许。' },
-  { toolName: 'switch_node', label: 'switch_node', description: '切换当前会话节点。智能模式默认自动放行，可以在这里关闭。' },
   { toolName: 'compact_context', label: 'compact_context', description: '压缩当前对话上下文。智能模式默认自动放行。' },
   { toolName: 'clear_context', label: 'clear_context', description: '清空指定频道上下文。智能模式默认自动放行，可以在这里关闭。' },
   { toolName: 'get_context_window', label: 'get_context_window', description: '读取当前上下文窗口使用量。智能模式默认自动放行。' },
@@ -60,7 +58,7 @@ const KNOWN_TOOL_RULES: KnownToolInfo[] = [
   { toolName: 'manage_mcp_client', label: 'manage_mcp_client', description: '列出 MCP 配置；创建、更新和删除仍按配置文件的写入策略审批。' },
   { toolName: 'manage_workers', label: 'manage_workers', description: '管理运行中的子任务（列表、注入指令、抢占、取消）。智能模式默认自动放行。' },
   { toolName: 'dispatch_to', label: 'dispatch_to', description: '委派任务给专属子节点。智能模式默认自动放行。' },
-  { toolName: 'spawn_worker', label: 'spawn_worker', description: '派发匿名临时 Worker 子代理。智能模式默认自动放行。' },
+  { toolName: 'spawn_worker', label: 'spawn_worker', description: '派发匿名临时子节点。智能模式默认自动放行。' },
   { toolName: 'search_web', label: 'search_web', description: '统一网页搜索、X 推文检索与网页正文抓取。智能模式默认自动放行。' },
   { toolName: 'generate_image', label: 'generate_image', description: '使用 GPT Image 或 Gemini 生成图片。智能模式默认自动放行。' },
   { toolName: 'generate_nai_image', label: 'generate_nai_image', description: '使用 NovelAI 生成图片。智能模式默认自动放行。' },
@@ -81,8 +79,8 @@ const TOOL_CATEGORY_DEFS: ToolCategoryDef[] = [
   { id: 'files', title: '📄 文件操作', description: '读取、搜索、列目录和修改文件。', toolNames: ['read_file', 'write_file', 'apply_diff', 'list_dir', 'grep'] },
   { id: 'commands', title: '💻 命令执行', description: '本地命令执行。', toolNames: ['execute_command'] },
   { id: 'memory', title: '🔖 记忆管理', description: '保存、查看和删除长期记忆。', toolNames: ['manage_memory', 'save_memory', 'list_memories', 'delete_memory'] },
-  { id: 'system', title: '⚙️ 系统管理', description: '上下文、节点切换、工具、技能、定时任务和服务管理。', toolNames: ['request_restart', 'switch_node', 'compact_context', 'clear_context', 'get_context_window', 'clonoth_debug', 'manage_skill', 'manage_schedule', 'manage_tool', 'manage_mcp_client', 'read_todos', 'update_todos'] },
-  { id: 'delegation', title: '🤖 节点委派', description: '创建节点、委派任务和管理运行中的子代理。', toolNames: ['dispatch_to', 'spawn_worker', 'manage_workers', 'create_agent'] },
+  { id: 'system', title: '⚙️ 系统管理', description: '上下文、工具、技能、定时任务和服务管理。', toolNames: ['request_restart', 'compact_context', 'clear_context', 'get_context_window', 'clonoth_debug', 'manage_skill', 'manage_schedule', 'manage_tool', 'manage_mcp_client', 'read_todos', 'update_todos'] },
+  { id: 'delegation', title: '🤖 节点委派', description: '创建节点、委派任务和管理运行中的子节点。', toolNames: ['dispatch_to', 'spawn_worker', 'manage_workers', 'create_agent'] },
   { id: 'external', title: '🧩 外部工具', description: 'MCP、媒体读取、搜索、生图、Discord 和其他外部服务工具。', toolNames: ['search_web', 'read_media', 'generate_image', 'generate_nai_image', 'discord_manage', 'remote_exec', 'llm_complete'] },
   { id: 'other', title: '🔧 其他', description: '无法归入上述分类的工具。', toolNames: [] },
 ];
@@ -94,12 +92,6 @@ const APPROVAL_LEVEL_OPTIONS: Array<{ value: ApprovalLevel; label: string; descr
   { value: 'manual', label: '手动审批', description: 'policy 要求审核的操作保留手动确认。' },
   { value: 'smart', label: '智能放行', description: '默认自动放行；重启、工作区外路径及单独关闭的工具保留审批。' },
   { value: 'yolo', label: '全部放行', description: '包括重启与工作区外路径在内全部自动放行；服务端 deny 规则仍会拒绝。' },
-];
-
-const TITLE_OPTIONS: Array<{ value: TitleGenerationMode; label: string; description: string }> = [
-  { value: 'auto', label: '由模型生成', description: '在支持此模式时，请助手为对话生成标题。' },
-  { value: 'manual', label: '手动输入', description: '保持标题不变，直到用户手动编辑。' },
-  { value: 'first-message', label: '首条消息', description: '使用首条消息文本，最多保留 50 个字符。' },
 ];
 
 function toolListFromApi(names: string[]): string[] {
@@ -187,12 +179,10 @@ export const ClientSettingsPage = () => {
   const {
     approvalLevel: defaultApprovalLevel,
     autoApproveTools: defaultAutoApproveTools,
-    titleGeneration,
     thinkingDefaultCollapsed,
     toolResultsDefaultCollapsed,
     setApprovalLevel: setDefaultApprovalLevel,
     setAutoApproveTool: setDefaultAutoApproveTool,
-    setTitleGeneration,
     setThinkingDefaultCollapsed,
     setToolResultsDefaultCollapsed,
   } = useClientPrefsStore();
@@ -203,7 +193,7 @@ export const ClientSettingsPage = () => {
   const autoApproveTools = editingSession ? sessionApproval.tools : defaultAutoApproveTools;
   const setApprovalLevel = editingSession ? sessionApproval.setLevel : setDefaultApprovalLevel;
   const setAutoApproveTool = editingSession ? sessionApproval.setTool : setDefaultAutoApproveTool;
-  const { adminToken, entryNodeId, defaultNodeId, availableNodes: entryNodes, setAvailableNodes, setEntryNodeId } = useSettingsStore();
+  const { adminToken, entryNodeId, availableNodes: entryNodes, setAvailableNodes, setEntryNodeId } = useSettingsStore();
   const [allToolNames, setAllToolNames] = useState<string[]>([]);
   const [expandedApprovalCategories, setExpandedApprovalCategories] = useState<Record<string, boolean>>({});
 
@@ -225,12 +215,9 @@ export const ClientSettingsPage = () => {
       .catch(() => {
         if (!cancelled) setAllToolNames([]);
       });
-    Promise.all([
-      getNodes(adminToken),
-      getConfig().catch(() => null),
-    ])
-      .then(([nodes, config]) => {
-        if (!cancelled) setAvailableNodes(nodes, config?.default_entry_node_id);
+    getNodes(adminToken)
+      .then(nodes => {
+        if (!cancelled) setAvailableNodes(nodes);
       })
       .catch(() => {});
     return () => {
@@ -282,7 +269,7 @@ export const ClientSettingsPage = () => {
         <section className="border border-[var(--duties-border)] bg-[var(--duties-panel)] p-4">
           <h2 className="font-mono text-sm font-semibold">入口节点</h2>
           <p className="mt-1 text-xs leading-5 text-[var(--duties-secondary)]">
-            此设置只影响新对话。选择「跟随服务端默认入口」后，服务端配置的变更会对新对话生效。
+            此选择保存在本客户端，只用于连接此服务器时的新对话，不改变已有会话。
           </p>
           <select
             aria-label="入口节点"
@@ -290,12 +277,12 @@ export const ClientSettingsPage = () => {
             onChange={(e) => setEntryNodeId(e.target.value)}
             value={entryNodeId}
           >
-            <option value="">跟随服务端默认入口</option>
+            <option value="" disabled>{entryNodes.length ? '请选择入口节点' : '暂无可用节点'}</option>
             {entryNodes.map((n) => (
               <option key={n.id} value={n.id}>{n.name || n.id}{n.description ? ` — ${n.description}` : ''}</option>
             ))}
           </select>
-          <p className="mt-2 font-mono text-[0.6rem] text-[var(--duties-tertiary)]">当前值：{entryNodeId || defaultNodeId || '跟随服务端'}</p>
+          <p className="mt-2 font-mono text-[0.6rem] text-[var(--duties-tertiary)]">当前值：{entryNodeId || '未选择'}</p>
         </section>
 
         <section className="border border-[var(--duties-border)] bg-[var(--duties-panel)] p-4">
@@ -409,27 +396,6 @@ export const ClientSettingsPage = () => {
           )}
         </section>
 
-
-        <section className="border border-[var(--duties-border)] bg-[var(--duties-panel)] p-4">
-          <h2 className="font-mono text-sm font-semibold">对话标题</h2>
-          <label className="mt-3 block text-xs font-semibold text-[var(--duties-secondary)]" htmlFor="client-title-generation">
-            生成方式
-          </label>
-          <select
-            aria-label="对话标题生成方式"
-            className="mt-1 w-full border border-[var(--duties-border)] bg-[var(--duties-bg)] px-3 py-2 font-mono text-xs text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
-            id="client-title-generation"
-            onChange={(event) => setTitleGeneration(event.target.value as TitleGenerationMode)}
-            value={titleGeneration}
-          >
-            {TITLE_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>{option.label}</option>
-            ))}
-          </select>
-          <p className="mt-2 text-xs leading-5 text-[var(--duties-secondary)]">
-            {TITLE_OPTIONS.find((option) => option.value === titleGeneration)?.description}
-          </p>
-        </section>
 
         <section className="border border-[var(--duties-border)] bg-[var(--duties-panel)] p-4">
           <h2 className="font-mono text-sm font-semibold">消息显示</h2>

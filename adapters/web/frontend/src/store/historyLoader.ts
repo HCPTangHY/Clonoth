@@ -8,7 +8,6 @@
 import {
   getSessionChildren,
   getSessionHistoryPage,
-  getSessionHistoryStrict,
   type StructuredMessage,
 } from '../api/supervisorClient';
 import { hydrateStructuredHistory } from './historyHydration';
@@ -200,9 +199,12 @@ export async function loadChildSessionHistoryIntoStore(
   const loadToken = beginChildSessionLoad(sessionId);
 
   let history: StructuredMessage[];
+  let memberSession: boolean;
   try {
-    // [2026-10-02] 严格读取：404/网络/后端失败必须冒泡，才能区分“无记录”与“失败”。
-    history = await getSessionHistoryStrict(sessionId, 200, taskId);
+    // Direct links from the activity monitor need not have a /children row.
+    const page = await getSessionHistoryPage(sessionId, 200, 0, taskId);
+    history = page.messages;
+    memberSession = page.member_session === true;
   } catch (error) {
     if (!isCurrentStoreGeneration(storeGenerationAtEntry)) return;
     if (!isLatestChildSessionLoad(sessionId, loadToken)) return;
@@ -237,6 +239,9 @@ export async function loadChildSessionHistoryIntoStore(
       const hydrated = hydrateStructuredHistory(state, sessionId, conversationId, history, false);
       return {
         ...hydrated,
+        ...(state.viewingChildSessionId === sessionId ? {
+          viewingMemberSession: state.viewingMemberSession || memberSession,
+        } : {}),
         childSessionMessages: {
           ...state.childSessionMessages,
           [sessionId]: selectOrderedMessagesFromState(hydrated, conversationId),

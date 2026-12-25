@@ -24,7 +24,7 @@ FILES = ('LICENSE', 'main.py', 'clonoth_runtime.py', 'config.example.yaml', 'pol
          'plugins/__init__.py', 'plugins/ide', 'plugins/plugin_manager', 'plugins/message_retry',
          'plugins/computer_use', *SDK_FILES,
          'plugins/reroll_button', 'tools/__init__.py', 'tools/clonoth_debug.py', 'tools/read_image.py',
-         'tools/clear_context.py', 'tools/discord_manage.py')
+         'tools/clear_context.py', 'tools/discord_manage.py', 'tools/switch_node.py.disabled')
 
 
 # Before the first commit, allow only named release files from this plugin.

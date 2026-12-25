@@ -123,7 +123,7 @@ async function saveToDisk(handle: FileSystemFileHandle, path: string, token: str
 
 // Keep one 48 KiB chunk in flight. Image operations also work on ordinary
 // HTTPS servers, without exposing their credentials or a remote URL to Android.
-async function sendAndroidChunks(blob: Blob, name: string, mode: 'copy' | 'save' | '', signal: AbortSignal,
+async function sendAndroidChunks(blob: Blob, name: string, mode: 'copy' | 'save' | 'session' | '', signal: AbortSignal,
                                  report?: Progress) {
   const transfer = crypto.randomUUID();
   const fields: Record<string, string> = mode ? { transfer, mode } : { transfer };
@@ -155,12 +155,52 @@ export async function sendAndroidImage(blob: Blob, name: string, mode: 'copy' | 
 async function saveInstanceFile(path: string, name: string, token: string, signal: AbortSignal, report: Progress) {
   report(0, 0);
   const response = await fetchFile(path, token, signal);
-  const blob = await response.blob();
+  return saveBlob(await response.blob(), name, token, signal, '', report);
+}
+
+export async function savePluginDownload(name: string, fetchFile: (ticket: boolean) => Promise<Response>,
+                                         signal: AbortSignal, ticketPath?: string) {
+  const { adminToken, isAuthenticated } = useSettingsStore.getState();
+  if (!isAuthenticated || !adminToken) throw new Error('请重新登录');
+  const host = window as DesktopWindow;
+  // Open the desktop picker while the initiating click still has user activation.
+  const handle = desktop && host.showSaveFilePicker
+    ? await host.showSaveFilePicker({ suggestedName: name, startIn: 'downloads' }) : null;
+  signal.throwIfAborted();
+  if (ticketPath && !desktop && !android && !isInstance(remoteOrigin)) {
+    if (!/^\/plugins\/[a-zA-Z0-9_-]+\/download$/.test(ticketPath)) throw new Error('下载地址无效。');
+    const { ticket } = await (await fetchFile(true)).json();
+    signal.throwIfAborted();
+    const current = useSettingsStore.getState();
+    if (!current.isAuthenticated || current.adminToken !== adminToken) return;
+    return submitDownload(ticketPath, ticket);
+  }
+  const response = await fetchFile(false);
+  if (!handle) {
+    const limit = 24 * 1024 * 1024;
+    const tooLarge = '文件超过 Android 的 24 MiB 保存上限，请改用浏览器。';
+    if (android && Number(response.headers.get('Content-Length')) > limit) {
+      await response.body?.cancel();
+      throw new Error(tooLarge);
+    }
+    const blob = await response.blob();
+    if (android && blob.size > limit) throw new Error(tooLarge);
+    const mode = android && !isInstance(remoteOrigin) ? 'session' : '';
+    return saveBlob(blob, name, adminToken, signal, mode);
+  }
+  const body = response.body;
+  if (!body) throw new Error('未收到文件内容。');
+  const save = async () => body.pipeTo(await handle.createWritable(), { signal });
+  if (navigator.locks) await navigator.locks.request('clonoth-download', { mode: 'shared', signal }, save);
+  else await save();
+}
+
+async function saveBlob(blob: Blob, name: string, token: string, signal: AbortSignal, mode: '' | 'session', report?: Progress) {
   signal.throwIfAborted();
   const current = useSettingsStore.getState();
   if (!current.isAuthenticated || current.adminToken !== token) throw new Error('请重新登录');
   if (android) {
-    await sendAndroidChunks(blob, name, '', signal, report);
+    await sendAndroidChunks(blob, name, mode, signal, report);
     return 'saved' as const;
   }
   const link = document.createElement('a');
@@ -224,6 +264,11 @@ export async function downloadAttachment(path: string, name: string, signal: Abo
     return 'saved';
   }
 
+  submitDownload('/attachments/download', ticket);
+}
+
+function submitDownload(path: string, ticket: string) {
+  if (typeof ticket !== 'string' || !/^[a-zA-Z0-9_-]{43}$/.test(ticket)) throw new Error('下载凭证无效');
   // A separate target keeps both the chat and the desktop WebView on their
   // original page. A failed response cannot run scripts in that frame.
   const frame = document.createElement('iframe');
@@ -232,7 +277,7 @@ export async function downloadAttachment(path: string, name: string, signal: Abo
   frame.sandbox.add('allow-downloads');
   const form = document.createElement('form');
   form.method = 'post';
-  form.action = `${apiBase}/attachments/download`;
+  form.action = apiBase + path;
   form.target = frame.name;
   const input = document.createElement('input');
   input.type = 'hidden';

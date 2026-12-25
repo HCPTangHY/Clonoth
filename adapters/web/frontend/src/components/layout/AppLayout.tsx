@@ -65,8 +65,9 @@ export const AppLayout = ({ sidebar, attentionCount = 0, header, mainTop, compos
       const view = useViewStore.getState();
       const chat = useChatStore.getState();
       const narrow = window.innerWidth < 768;
-      if (document.querySelector('[role="dialog"]')) {
-        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      if (document.querySelector('[role="dialog"], [data-dismiss-on-back]')) {
+        // Dispatch below window so capture handlers can dismiss only the top layer.
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       } else if (narrow && sidebarOpen) setSidebarOpen(false);
       else if (narrow && rightPanelOpen && hasRightPanel) setRightPanelOpen(false);
       else if (view.viewMode === 'settings') view.closeSettings();
@@ -250,15 +251,9 @@ export const AppLayout = ({ sidebar, attentionCount = 0, header, mainTop, compos
             )}
           </div>
         </div>
+        {mainTop}
         <section className="relative min-h-0 flex-1 overflow-hidden">
           {children}
-          {/* View-owned overlay controls float below the header without shrinking the
-              message viewport. Only each plugin's visible pixels accept input. */}
-          {mainTop && (
-            <div className="pointer-events-none absolute inset-x-0 top-0 z-10">
-              {mainTop}
-            </div>
-          )}
         </section>
         {composer && (
           <div className="flex-shrink-0 border-t border-[var(--duties-border)] bg-[var(--duties-bg)]">{composer}</div>

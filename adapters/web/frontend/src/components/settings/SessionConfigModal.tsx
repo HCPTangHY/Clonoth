@@ -23,10 +23,10 @@ export const SessionConfigModal = ({ sessionId, focus, child, onClose }: Session
   if (existing && !child) sections.push('workers');
   return (
     <Modal onClose={onClose} open={true} title="会话配置">
-      <div role="group" aria-label="配置分类" className="sticky top-0 z-10 flex border-b border-[var(--duties-border)] bg-[var(--duties-panel)] px-3">
+      <div role="group" aria-label="配置分类" className="sticky top-0 z-10 flex overflow-x-auto border-b border-[var(--duties-border)] bg-[var(--duties-panel)]">
         {sections.map(id => (
           <button key={id} type="button" aria-pressed={section === id}
-            className={`h-11 flex-1 border-b-2 text-sm transition-colors duration-150 hover:text-[var(--duties-text)] focus-visible:ring-2 active:scale-[0.98] ${section === id
+            className={`h-8 shrink-0 border-b-2 px-3 text-xs transition-colors duration-150 hover:text-[var(--duties-text)] focus-visible:ring-2 ${section === id
               ? 'border-[var(--duties-accent)] font-semibold text-[var(--duties-text)]'
               : 'border-transparent text-[var(--duties-tertiary)]'}`}
             onClick={() => {
