@@ -58,7 +58,9 @@ class DreamMemoryRouter(Handler):
         if node is None:
             return None
         node_id = str(getattr(node, "id", "") or "").strip()
-        if node_id not in _SYSTEM_NODES:
+        task_context = getattr(ctx.rctx, 'task_context', None) or {}
+        maintenance = task_context.get('_dream_run') is True and task_context.get('_dream_batch') is True
+        if not maintenance and node_id not in _SYSTEM_NODES:
             return None
 
         # Only intercept manage_memory
@@ -78,7 +80,12 @@ class DreamMemoryRouter(Handler):
         rctx = ctx.rctx
         if rctx is None:
             return None
-        task_context = getattr(rctx, "task_context", None) or {}
+        if maintenance:
+            # ToolContext is a per-call snapshot. Progress belongs to the owning
+            # run, not to the handler (shared by concurrent tasks) or snapshot.
+            tool_ctx._dream_batch = rctx
+            tool_ctx._caller_node_id = node_id
+            return None
 
         # --- Route resolution ---
         target_ns = ""
@@ -88,9 +95,21 @@ class DreamMemoryRouter(Handler):
 
         # Mode 1: Dream route table ('book/id' for exact entries, 'book' fallback)
         memory_route: dict[str, Any] = task_context.get("_memory_route") or {}
+        book = str(tool_args.get("book") or "default").strip() or "default"
+        mid = str(tool_args.get("id") or "").strip()
+        batch = task_context.get('_dream_run') is True
+        exact_target = False
+        if batch:
+            # Absence from a partial route table is not evidence that an ID is
+            # new. Never send reads/deletes to a book fallback, or allow an
+            # insert through that fallback to overwrite an existing record.
+            exact = bool(mid and f'{book}/{mid}' in memory_route)
+            if not exact and eff_action != 'upsert':
+                return HookResult(block=True, reason='Entry outside Dream batch',
+                                  error_message='Use the exact book/id from this Dream batch.')
+            tool_ctx._dream_insert_only = not exact
+            tool_ctx._dream_exact_target = exact
         if memory_route:
-            book = str(tool_args.get("book") or "default").strip()
-            mid = str(tool_args.get("id") or "").strip()
             target = None
             if mid and f"{book}/{mid}" in memory_route and memory_route[f"{book}/{mid}"] is None:
                 return HookResult(block=True, reason="Memory identity occurs in multiple scopes",
@@ -133,7 +152,7 @@ class DreamMemoryRouter(Handler):
                 if _direct_ws:
                     target_ws = _direct_ws
 
-        if not target_ns:
+        if not target_ns and not (batch and exact_target):
             return None
 
         # Route storage independently of caller identity and active workspace.

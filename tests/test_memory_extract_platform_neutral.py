@@ -62,15 +62,21 @@ def test_existing_text_limits_remain_unchanged():
     ], max_chars=9) == "User: new"
 
 
-def test_dream_fallback_uses_same_platform_neutral_transcript(tmp_path):
-    result = DreamHandler()._session_transcript(
-        workspace_root=tmp_path,
-        ctx={"session_messages": lambda session_id, limit: [
-            {"role": "user", "content": WRAPPED_TEXT},
-        ]},
-        session_id="missing-local-session",
-    )
-    assert result == f"User: {WRAPPED_TEXT}"
+def test_dream_does_not_read_sessions_or_invoke_an_extractor(tmp_path):
+    from datetime import datetime, timezone
+    from unittest.mock import Mock
+
+    (tmp_path / 'config').mkdir()
+    (tmp_path / 'config/runtime.yaml').write_text('memory:\n  dream:\n    enabled: true\n    cron: "* * * * *"\n')
+    histories = tmp_path / 'data/conversations'
+    histories.mkdir(parents=True)
+    (histories / 'active.jsonl').write_text('{"role":"user","content":"private"}\n')
+    create = Mock()
+    messages = Mock(side_effect=AssertionError('Dream must not request conversations'))
+    DreamHandler().on_tick(dict(schedule_type='dream', workspace_root=tmp_path,
+                               now=datetime.now(timezone.utc), create_task=create, session_messages=messages))
+    create.assert_not_called()
+    messages.assert_not_called()
 
 
 def test_extractor_prompt_has_no_platform_or_community_assumption():

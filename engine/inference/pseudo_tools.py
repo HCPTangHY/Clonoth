@@ -1108,6 +1108,26 @@ def build_node_tool_specs(
         if cons_name in allowed and is_tool_action_allowed(node, leg_name, {}):
             allowed.add(leg_name)
     openai_tools = _to_openai_tools(tool_specs) if tool_specs else []
+    # The runner binds the current RunContext before schema composition. Check
+    # task flags rather than the configurable node id, before JSON/native formatting.
+    from ..restart_recovery import current_context
+    tc = getattr(current_context.get(), 'task_context', None) or {}
+    if tc.get('_dream_run') is True and tc.get('_dream_batch') is True:
+        for spec in openai_tools:
+            fn = spec['function']
+            if fn['name'] != 'manage_memory':
+                continue
+            fn['description'] = ('Review one scheduled memory by exact book and id. Read consecutive pages '
+                                 'with list before upsert/delete. Never select a different workspace.')
+            props = fn['parameters']['properties']
+            props.update({
+                'id': {'type': 'string', 'description': 'Exact entry id from the maintenance index.'},
+                'book': {'type': 'string', 'description': 'Exact book name. Required for every action.'},
+                'offset': {'type': 'integer', 'minimum': 0,
+                           'description': '[list] Character position. Follow next_offset; 0 restarts reading.'},
+                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 3000,
+                          'description': '[list] Maximum characters per page, default 3000.'},
+            })
 
     _ct_raw = getattr(node, "control_tools", "all")
     if isinstance(_ct_raw, str):

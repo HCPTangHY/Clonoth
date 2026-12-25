@@ -1258,21 +1258,22 @@ def _task_action_from_dict(data: dict[str, Any], *, node_id: str) -> TaskAction:
 
 
 def _build_task_context(input_data: dict[str, Any]) -> dict[str, Any]:
-    """Build task_context from input_data, bridging supervisor flags.
-
-    [2026-05-09] Supervisor sets '_system_task' in input_data top-level,
-    but engine checks 'is_system_task' inside task_context. This function
-    bridges that gap so system nodes (turn_summarizer, compactor, etc.)
-    correctly suppress switch_node injection.
-    """
+    """Expose supervisor task flags and memory routing to runtime hooks."""
     ctx = dict(input_data["task_context"]) if isinstance(input_data.get("task_context"), dict) else {}
     if input_data.get("_system_task"):
         ctx["is_system_task"] = True
+        if "use_context" in input_data:
+            ctx["use_context"] = input_data["use_context"]
+    if not input_data.get("_system_task") or input_data.get("use_context") is not False:
+        ctx.pop("_dream_run", None)
     # [AutoC 2026-08-28] Forward _memory_route from input_data to task_context
     # so the dream_router hook can read it from rctx.task_context at runtime.
     _mr = input_data.get("_memory_route")
     if isinstance(_mr, dict) and _mr:
         ctx["_memory_route"] = _mr
+    # A shared memory_book is a storage namespace, not a node identity.
+    if input_data.get("_memory_source_node"):
+        ctx["_memory_source_node"] = input_data["_memory_source_node"]
     # [AutoC 2026-08-28] Forward _memory_route_ns for memory_extractor tasks.
     _mrns = input_data.get("_memory_route_ns")
     if isinstance(_mrns, str) and _mrns:
@@ -1382,11 +1383,18 @@ async def _run_node_task(
     # ai_step 中的 _shadow_write 通过 getattr(ls.rctx, 'conversation_store', None) 访问。
     # RunContext 是非 frozen dataclass，允许动态添加属性。
     # 数据目录: data/conversations/{session_id}.jsonl
-    _conv_store = ConversationStore(ws_root / "data" / "conversations")
+    # A scheduled Dream is a one-shot maintenance run. TaskRecord and .dream-lock
+    # keep the execution stats and report; its working set is not chat history.
+    dream_run = rctx.task_context.get("_dream_run") is True
+    _conv_store = None if dream_run else ConversationStore(ws_root / "data" / "conversations")
     rctx.conversation_store = _conv_store  # type: ignore[attr-defined]
 
     history = []
     resume_data_raw = input_data.get("resume_data") if isinstance(input_data.get("resume_data"), dict) else None
+    if dream_run and resume_data_raw:
+        # Never replay memory edits after an interruption without a checkpoint.
+        return {"action": "cancelled", "node_id": node_id,
+                "error": "Interrupted Dream cannot resume; wait for the next scheduled run."}
     if isinstance(resume_data_raw, dict) and resume_data_raw.get('type') == 'restart_interrupted':
         initial_sid = str(input_data.get('child_session_id') or '') or session_id
         has_initial_input = any(m.source_task_id == task_id and m.role == 'user'
@@ -1426,7 +1434,9 @@ async def _run_node_task(
         _runtime_cfg_main.get("engine", {}).get("child_session", {}).get("main_session_enabled", True)
     )
 
-    if child_session_id:
+    if dream_run:
+        context_ref = ""
+    elif child_session_id:
         # ---- Child Session 模式（新路径）----
         rctx.child_session_id = child_session_id
 
