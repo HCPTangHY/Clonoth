@@ -1,6 +1,6 @@
 """MCP 工具桥：内置目录插件。
 
-三个进程面按可用 face 分流（参照 retry_api / plugin_manager 的双进程形态）：
+三个进程面按可用 face 分流（参照 session_actions / plugin_manager 的双进程形态）：
 
 - engine 进程（tools face 可用）：PLUGIN_META 声明统一的配置管理工具；
   构造时启动后台桥任务——先做一次全量发现，之后每 10 秒比对

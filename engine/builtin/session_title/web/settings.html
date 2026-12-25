@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>会话标题</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--duties-bg, #fafafa); color: var(--duties-text, #27272a); font: 14px/1.6 system-ui, sans-serif; }
+    main { max-width: 680px; margin: auto; padding: 24px; }
+    h1 { margin: 0; font-size: 24px; line-height: 1.25; letter-spacing: -.02em; }
+    p, small { display: block; margin: 4px 0 0; color: var(--duties-secondary, #52525b); font-size: 14px; }
+    fieldset { min-width: 0; margin: 24px 0; padding: 0; border: 0; }
+    legend, label { font-weight: 600; }
+    label, .actions { display: flex; align-items: center; gap: 12px; }
+    label, input, button { border-radius: 8px; transition: background .15s, transform .15s; }
+    label { margin-top: 8px; padding: 12px; cursor: pointer; }
+    label:has(:checked), label:hover, button:hover { background: color-mix(in srgb, currentColor 7%, transparent); }
+    small { font-weight: 400; }
+    input, button { font: inherit; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); background: transparent; color: inherit; }
+    input[type=radio] { width: 16px; height: 16px; flex: none; margin: 0; accent-color: var(--duties-accent, #4f46e5); }
+    input[type=number] { margin-left: auto; width: 88px; padding: 8px; font-size: 16px; }
+    button { cursor: pointer; padding: 8px 16px; }
+    button[type=submit] { background: var(--duties-text, #27272a); color: var(--duties-bg, #fafafa); }
+    button:hover { opacity: .86; }
+    button:active { transform: scale(.98); }
+    :disabled { opacity: .55; cursor: default; }
+    :focus-visible { outline: 2px solid var(--duties-accent, #4f46e5); outline-offset: 4px; }
+    #status { margin-top: 12px; min-height: 24px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>会话标题</h1>
+    <p>此设置对连接到本实例的所有 Web 客户端生效，包括桌面端和移动端。已有会话的标题不会改变。</p>
+    <form>
+      <fieldset disabled>
+        <legend>新会话的命名方式</legend>
+        <label><input type="radio" name="mode" value="first-message" required><span>首条消息<small>截取第一条用户消息，不调用模型。</small></span></label>
+        <label><input type="radio" name="mode" value="model"><span>模型生成<small>先显示首条消息，首轮回复完成后再调用一次模型。生成失败时保留原题。</small></span></label>
+        <label><input type="radio" name="mode" value="manual"><span>手动命名<small>显示“新对话”，直到你修改标题。</small></span></label>
+        <label>生成标题的最大字数<input type="number" name="max_length" min="1" max="120" step="1" required>字</label>
+        <p>可以在节点设置中为 <code>system.session_title</code> 指定模型。手动重新生成时也使用该模型。</p>
+      </fieldset>
+      <div class="actions">
+        <button type="submit" disabled>保存</button>
+        <button type="button" disabled>重新读取</button>
+      </div>
+      <p id="status" role="status">正在读取设置…</p>
+    </form>
+  </main>
+  <script type="module">
+    const form = document.querySelector('form');
+    const fields = form.querySelector('fieldset');
+    const [save, reload] = form.querySelectorAll('button');
+    const status = document.getElementById('status');
+    let bridge;
+    async function sync(write) {
+      const options = write ? {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: form.elements.mode.value, max_length: Number(form.elements.max_length.value) }),
+      } : {};
+      fields.disabled = save.disabled = reload.disabled = true;
+      status.textContent = write ? '正在保存…' : '正在读取设置…';
+      try {
+        const data = await bridge.request('/plugins/session_title/settings', options);
+        form.elements.mode.value = data.mode;
+        form.elements.max_length.value = data.max_length;
+        fields.disabled = save.disabled = false;
+        status.textContent = write ? '设置已保存。' : '';
+      } catch (error) {
+        status.textContent = `${error.message} 请重新读取设置。`;
+      } finally { reload.disabled = false; }
+    }
+    form.addEventListener('submit', event => { event.preventDefault(); if (!save.disabled) sync(true); });
+    reload.addEventListener('click', () => sync(false));
+    function mount() {
+      if (bridge || !window.__CLONOTH_PANEL__) return;
+      bridge = window.__CLONOTH_PANEL__;
+      sync(false);
+    }
+    window.addEventListener('clonoth:panel-context', mount);
+    mount();
+  </script>
+</body>
+</html>

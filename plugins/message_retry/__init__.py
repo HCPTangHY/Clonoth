@@ -218,5 +218,5 @@ PLUGIN_META = {
 
 
 def register(ctx) -> None:
-    """纯前端贡献插件：无后端注册动作。重试后端由 retry_api 内置插件提供。"""
+    """纯前端贡献插件：无后端注册动作。重试后端由 session_actions 内置插件提供。"""
     return None
