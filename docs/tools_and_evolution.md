@@ -141,13 +141,14 @@ node --experimental-vm-modules tests/test_todo_frontend.cjs
 | `finish` | 提交最终回复 |
 | `ask` | 向上游提问 |
 | `intermediate_reply` | 发送中间进度消息 |
-| `switch_node` | 切换到其他节点 |
 | `compact_context` | 触发上下文压缩 |
 | `manage_workers` | `list` 查看、`message` 追加指令、`preempt` 软中断、`cancel` 硬取消当前会话的下游任务 |
 
 `preempt` 不带消息时请求任务停止，带 `message` 时按追加指令继续处理，与生产接口一致。`cancel` 可以指定任务或节点；省略目标时取消当前会话的活跃下游任务，但不取消调用任务本身。指定了不存在或不明确的目标时返回错误，不扩大取消范围。
 
 ### 自定义工具
+
+如需让助手按用户明确要求切换会话节点，将 `tools/switch_node.py.disabled` 复制为 `tools/switch_node.py`，重新加载工具，并在所需节点的 `tool_access` 中允许它。`switch_node` 默认关闭，不属于 `control_tools`。目标不能为空，切换从下一条消息生效。无需启用该工具也能通过客户端切换节点。
 
 位于 `tools/*.py`，以独立子进程运行。协议：stdin 读 JSON 参数，stdout 写 JSON 结果。通过 AST 解析 `SPEC` 字典注册，不 import 脚本代码。结构化 JSON 在文本截断前解析，避免较大的结果被截成无效 JSON。
 

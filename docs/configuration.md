@@ -109,22 +109,28 @@ tools:
 
 - `enabled`：是否启用。
 - `node_id`：记忆提取节点。
-- `min_messages`：会话消息数少于该值时跳过。
+- `min_messages`：本次待提取任务中有效的用户和助手消息总数。未达到该值时，空闲定时器也不会安排提取。
 - `min_increment`：未提取的入口任务数达到该值时，立即安排后台提取。
+- `idle_fallback_delay_sec`：未达到任务数阈值时，等待空闲后再次检查提取条件。
 
 `memory.dream` 控制定期记忆整理：
 
 - `enabled`：是否启用。
 - `cron`：UTC cron 表达式。
 - `node_id`：记忆整理节点。
-- `min_sessions`：至少有多少不同 session 活动后触发。
-- `conversation_key`：dream 使用的会话标识。
+- `conversation_key`：Dream 使用的会话标识。
 
-### 默认入口节点
+Dream 不再扫描会话或调用提取节点，旧配置 `min_sessions` 不再生效。每次触发只处理同一命名空间、同一工作区内的一批自动记忆，最多 16 条；无候选时不调用模型。输入只含候选索引、短预览及相关命中时间。重复候选按关键词相似度分组，命中时间缺失不视为过期。手工记忆和常驻记忆不参加整理。
 
-`config/runtime.yaml` 中的 `routing.entry_node_id` 指定新会话的默认入口。留空时沿用旧配置 `shell.entry_node_id`，两者均为空时使用 `bootstrap.shell_orchestrator`。
+Dream 通过 `manage_memory(action="list", book=..., id=..., offset=..., limit=...)` 按字符分页读取，每页最多 3000 字符。仅在本次任务从头读完整条且原文版本未变时，才可修改或删除原条目。续读权限与修改权限分开。
 
-Web 和桌面端默认跟随服务端。用户可以在客户端设置中为新对话指定其他可用入口。该选择只保存在当前客户端，已建立的会话继续使用原来的节点。
+完成后由调度器原子更新 `data/memory/.dream-lock`，记录作用域、条目版本指纹、续读位置和报告。只有读到结尾且在报告中确认的条目才标为已审查。内容、重复组或维护条件变化后重新检查。失败或取消不推进进度，已成功的写入不会回滚。任务不使用聊天历史，不触发历史压缩，重启后不重放写操作。
+
+### 会话入口节点
+
+Web 和桌面端在客户端保存新对话的入口偏好。服务端不再读取 `routing.entry_node_id` 或 `shell.entry_node_id`，只在 `data/sessions.json` 中保存各会话绑定的节点。修改客户端偏好不会改变已有会话。定时任务如果发往未绑定的会话，也需要指定 `entry_node_id`。
+
+入口必须是可用的 AI 节点。内部节点可声明 `switchable: false`；`system.*` 和 `_worker` 不作为用户入口。是否允许切换到一个节点，与它可以调用哪些工具无关。
 
 ### supervisor
 
@@ -269,7 +275,7 @@ tool_access:
 
 新统一的 `manage_memory`、`manage_skill`、`manage_mcp_client` 未指定动作时只执行 `list`。既有 `manage_tool`、`manage_schedule` 保留原有参数推断方式，权限检查按它们实际会执行的动作进行。
 
-控制类伪工具（`finish`、`ask`、`intermediate_reply`、`compact_context`、`manage_workers`、`switch_node`）由 `control_tools` 字段单独控制：
+控制类伪工具（`finish`、`ask`、`intermediate_reply`、`compact_context`、`manage_workers`）由 `control_tools` 字段单独控制：
 
 ```yaml
 control_tools: all            # 默认，全部注入（旧行为）
@@ -277,7 +283,7 @@ control_tools: none           # 全部不注入
 control_tools: [finish, intermediate_reply]  # 只注入列出的
 ```
 
-注意：`finish` 仅在 `output_mode: tool_only` 下注入；`switch_node` 对系统任务不注入。声明一个只有命令执行能力的最小节点：
+注意：`finish` 仅在 `output_mode: tool_only` 下注入。声明一个只有命令执行能力的最小节点：
 
 ```yaml
 tool_access:

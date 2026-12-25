@@ -212,11 +212,11 @@ supervisor 进程（sync fire）：`on_inbound_message`、`on_schedule_tick`、`
 | `ContextSnapshotSaver` | `context_snapshot_saver` | `on_task_end`、`on_task_error` | 0 | 保存循环上下文快照，并把 `context_ref` 和 `snapshot_saved` 写入 `ctx.extra`。 |
 | `SpillPolicy` | `spill_policy` | `after_tool_call` | 0 | 工具结果截断与 artifact 溢出策略，经 `result_override` 通道改写结果呈现。 |
 | `AsyncScheduler` | `async_scheduler` | `execute_tool` | 100 | 异步工具分派与 execute_command 自适应升级，经 `execution` 通道接管执行。 |
-| `RetryApiPlugin` | `retry_api` | 无（路由） | 100 | `POST /v1/sessions/{id}/retry` 端点（supervisor 进程，routes face，`wants_context`）。 |
+| `SessionActionsPlugin` | `session_actions` | 无（路由与 Web 插槽） | 100 | 保留 `POST /v1/sessions/{id}/retry`，新增 `POST /v1/sessions/{id}/history/{fork\|truncate}` 和 `POST /v1/sessions/{id}/new-in-workspace`。 |
 | `McpPlugin` | `mcp` | 无（目录插件） | 50 | MCP 工具桥：engine 进程声明三个配置 CRUD 元工具并后台发现注册 `mcp_*` 工具（写入 reload 快照，mtime 监视配置变更）；supervisor 进程挂 `admin/config` 下三个 mcp-clients 端点与设置面板静态资源（`web` 声明 settings 槽位 tab，icon 可声明）。 |
 | `AgentManage` | `agent_manage` | 无 | 100 | 提供 create_agent 工具。 |
 
-无 hook 点的插件（knowledge_inject、retry_api、agent_manage）通过 `wants_context: true` 声明接收 EngineContext，在构造时注册 face 内容。
+无 hook 点的插件（knowledge_inject、session_actions、agent_manage）通过 `wants_context: true` 声明接收 EngineContext，在构造时注册 face 内容。
 
 ## 外部插件协议
 
@@ -505,8 +505,70 @@ PLUGIN_META = {
 - 声明 dict 与节点 YAML 同构（kind/type/name/prompt/tool_access/...），解析复用 `load_node` 同一条路径。
 - 同 id 声明压过内核默认与用户文件；两个不同插件声明同 id 拒绝（与 routes face 冲突策略一致），同插件重声明（重载）替换。
 - 声明损坏（解析失败）时回退文件来源并告警，不会静默摧毁同名节点。
-- 消费端：`load_node`（dispatch/task_router）、runner 的 switch_node 发现与节点信息缓存（按注册表版本号失效）、supervisor `/v1/admin/config/nodes` 清单（source 标记 `plugin`，附带声明者插件名）。
+- 消费端：`load_node`（dispatch/task_router）、supervisor `/v1/admin/config/nodes` 清单（source 标记 `plugin`，附带声明者插件名）。
 - `PLUGIN_META.processes` 照常生效：节点只在插件实际加载的进程里可见。
+
+### 会话操作注册
+
+通过 `PLUGIN_META.web.slots` 声明脚本。宿主在以下三个位置提供 `registerAction`，每个位置只挂载一份脚本，不为每一行重复加载：
+
+| `slot` | 位置 | `run` 收到的 `target` |
+|---|---|---|
+| `message_actions` | Web 主会话的提问或最终回复的右键菜单及「⋯」 | `{ sessionId, channel, title, conversationTitle, anchor }` |
+| `session_item_actions` | 聊天侧栏已保存会话的右键菜单或「更多操作」 | `{ sessionId, channel, title }` |
+| `session_browser_actions` | 设置 → 系统 → 会话数，右上方工具栏 | 无 |
+| `session_browser_item_actions` | 会话浏览中各渠道会话的右键菜单或「更多操作」 | `{ sessionId, channel, title }` |
+
+各位置使用独立的 `slot_id`，可以引用同一份脚本。脚本的默认导出在挂载时调用 `registerAction` 一次。示例：
+
+```js
+export default function mount({ registerAction, api }) {
+  registerAction({
+    label: '刷新索引',
+    description: '根据已保存的消息更新本会话的索引。',
+    confirmLabel: '确认刷新',
+    async run({ target, signal }) {
+      await api.request(`/plugins/my_index/${encodeURIComponent(target.sessionId)}`, { method: 'POST', signal });
+      return { message: '索引已更新。', refresh: true };
+    },
+  });
+}
+```
+
+- 可选 `fileExtension`（例如 `.json`）启用单文件选择，`options` 为 `{字段名: 复选框标题}`，初始均勾选。确认后 `run` 收到 `{ target, file, values, signal, download }`。上传可将 `file` 直接作为 `api.request` 的 `body`，不要自行读取登录凭据。
+- `download(path, filename, mime, ticketPath?)` 从当前实例 `/v1` 下的相对接口下载，校验响应类型。桌面端应在 `run` 中直接调用，以便打开另存为窗口。Android 直连只接受原生端已支持的文件格式，不允许插件写入指定路径。
+- 可选的 `ticketPath` 必须是 `/plugins/<插件名>/download`。普通 Web 直连时，宿主改为向 `path` 发送已认证的 POST，取得 JSON `{ticket}` 后通过表单向 `ticketPath` 提交一次性凭证，由浏览器接收文件。插件必须自行限制凭证的有效期、用途和使用次数，下载响应须携带 `Content-Disposition: attachment`。桌面、安卓和实例中继仍使用原来的 GET。
+- 返回 `message` 显示结果，`refresh: true` 刷新会话浏览列表，或返回 `openSession: { session_id, conversation_key, channel: 'web' }` 增量加入并打开 Web 主会话。失败时抛出错误，宿主保留表单以便重试。
+- 插件加载后，宿主自动注册可用的客户端操作，不再读取旧版脚本开关。远程客户端仍按 `pin_host_assets.py` 的审核清单校验脚本。卸载插件或离开当前位置会撤销注册并中止尚未完成的客户端请求；已经由服务器完成的操作不会回滚。
+
+- 可选 `preview(target, signal)` 返回 `{ text, version }`。宿主显示预览，成功后才允许确认，并把结果作为 `preview` 传给 `run`。设置 `danger: true` 可突出显示删除操作。消息操作返回 `refresh: true` 刷新当前会话历史。
+- `session_actions` 的消息操作提交 `anchor`（`role` 和 `message_id`，实时消息可改用 `source_inbound_seq` 或 `llm_request_id`）。首次请求只预览，再次请求附加 `version` 才执行。服务端核对会话状态、文件版本和工具调用边界。分叉复用 `session_transfer` 的消息过滤和附件复制代码，不要求同时启用其路由。截断成功后发送 `history_replaced` 通知其他客户端刷新。
+
+### 侧栏分组插槽
+
+`sidebar_grouping` 在挂载时调用 `data.registerGrouping(el, { label, groupBy, create, createLabel })`，在 `destroy` 中调用返回的注销函数。`groupBy(row)` 返回组名，空值表示不分组。可选的 `create(name, source, signal)` 返回要打开的 Web 会话。提供 `createLabel` 后，未显示组标题的已绑定会话可通过菜单执行同一操作。宿主按插件优先级选择第一项可用策略。相同组名出现至少两次时才显示组标题。组内会话与侧栏各项均按最近活动时间排列，组的位置取决于最近活动的成员。没有可用的分组策略时保留原始列表。`session_actions` 使用 `workspaceName` 分组；新建只提交来源会话 ID 与工作区名，由服务端核对并复制当前绑定，不接受客户端指定的目录。
+
+### 子会话分组与只读导航
+
+`child_session_groups` 在聊天区顶部挂载。脚本从 `data.sessionId`、`data.isChildSession` 判断当前视图，可在 `el` 里画进度摘要，通过 `data.publishGroups(el, rows)` 一次发布该插槽的完整分组，保留返回的注销函数并在 `destroy` 时调用。每次发布替换前一次结果，旧注销函数不影响新结果。`rows` 的结构如下：
+
+```ts
+Array<{
+  sessionId: string; // 父会话
+  groups: Array<{
+    id: string; label: string; detail: string; active: boolean;
+    counter?: string; // 侧栏第二行右侧的短计数，detail 只写左侧摘要
+    parentMemberId?: string; // 嵌套组填写同一会话内上级成员的 sessionId，根组省略
+    open: () => void;
+    // 提供 status 时显示状态点，detail 用于悬停提示和读屏；否则直接显示 detail。
+    members: Array<{ sessionId: string; label: string; detail: string; status?: string }>;
+  }>;
+}>
+```
+
+仅 `active` 组在侧栏显示。点击箭头展开成员，点击组名调用 `open`，点击成员打开只读执行记录。已登记的成员按会话 ID 从普通子节点列表和进度行中去重，不按节点名匹配。`header_actions` 的 `data.childGroupIds` 包含本会话已登记的组 ID，包括历史组。插件释放分组后自动恢复普通展示。
+
+面板 `window.__CLONOTH_PANEL__.call('viewChildSession', sessionId)` 和插槽 `api.call('viewChildSession', sessionId)` 只能打开当前会话的成员后代。宿主通过 `/sessions/{id}/children?member_id=…` 校验成员归属并在返回时复核当前会话，再关闭面板并切换到只读记录。普通临时会话不因此禁用输入。此接口不授予面板访问宿主其他 HTTP 路由的权限。
 
 ### routes face（supervisor 进程）
 
@@ -521,7 +583,7 @@ if routes is not None:
 - 与 core 端点路径冲突时拒绝挂载（core 优先）。
 - 卸载插件时挂载自动摘除（DisposalLedger 归档）。
 - 插件通过 `static_router(dir)` 提供 `/web/` 静态资源，保持默认鉴权。宿主使用当前登录凭据读取 HTML、脚本和样式。旧版 `/v1/admin/auth/panel-session` 仅为兼容原有同源客户端保留。新版面板不申请或续期 Cookie。
-- 路由插件（如 retry_api、plugin_manager）在 PLUGIN_META 声明 `"wants_context": true`，构造时注册路由；engine 进程无 routes face，构造器取不到即跳过。
+- 路由插件（如 session_actions、plugin_manager）在 PLUGIN_META 声明 `"wants_context": true`，构造时注册路由；engine 进程无 routes face，构造器取不到即跳过。
 
 ### 前端贡献（PLUGIN_META.web）
 
