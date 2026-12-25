@@ -145,7 +145,7 @@ class ClonothClient:
             message_id: 平台消息 ID（可选）
             attachments: 附件列表（可选），每项为 {"path": ..., "name": ...} 格式
             use_context: 是否使用对话上下文，默认 True
-            entry_node_id: 入口节点 ID（可选，覆盖默认路由）
+            entry_node_id: 普通会话未绑定时的初始节点 ID；已有绑定时忽略
 
         Returns:
             InboundResult 包含 session_id 和 inbound_seq
@@ -282,6 +282,14 @@ class ClonothClient:
     # ================================================================
     #  Approval — 审批决策
     # ================================================================
+
+    async def pending_approvals(self) -> list[dict[str, Any]] | None:
+        """Current pending requests for reconnect reconciliation, not historical decisions."""
+        if not self._resolve_admin_token():
+            return None
+        resp = await self._http().get(f"{self._base_url}/v1/admin/state")
+        resp.raise_for_status()
+        return resp.json()["pending_approvals"]
 
     async def approve(
         self,

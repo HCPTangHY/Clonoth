@@ -322,9 +322,8 @@ class RuntimeResponseInfoTests(unittest.IsolatedAsyncioTestCase):
             with patch("supervisor.state.auto_discover_and_register", return_value={}), \
                  patch("engine.hooks.loader.load_external_plugins", return_value=0):
                 state = SupervisorState(workspace_root=root, eventlog=EventLog(root / "data" / "events.jsonl", run_id="b1"), policy=SimpleNamespace())
-            state._default_entry_node = lambda: "main"
             state._maybe_trigger_turn_summary_locked = lambda task: None
-            sid = state.get_or_create_session(channel="web", conversation_key="web:hist")
+            sid = state.get_or_create_session(channel="web", conversation_key="web:hist", entry_node_id="main")
             store = ConversationStore(root / "data" / "conversations")
             store.append(sid, Message(
                 id="a-empty-meta", role="assistant", content="ok", meta={},

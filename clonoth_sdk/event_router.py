@@ -71,8 +71,7 @@ def strip_protocol_markers(text: str) -> str:
 class EventRouter:
     """WebSocket 事件消费主循环 + 协议状态管理 + 适配器分发。
 
-    [2026-06-03] WS-only mode. HTTP poll fallback has been removed.
-    /v1/events is now purely a log/audit endpoint.
+    WebSocket carries live events. HTTP repairs gaps after a subscription is established.
 
     通过全局 WebSocket /v1/ws 消费实时事件，处理协议状态（trigger 匹配、
     session 映射、watermark 推进、审批去重），然后通过 AdapterCallbacks
@@ -137,12 +136,9 @@ class EventRouter:
         self._planned_restart_id = ""
         self._planned_restart_phase = ""
 
-        # [AutoC 2026-06-09] Why: output chain tasks should be displayed as
-        # part of the main progress card, not as separate child entries.
-        # How: build a task_id → caller_task_id mapping from task_started
-        # events, then use it in _handle_node_event to decide merging.
-        # Purpose: native task-tree grouping without engine-side changes.
-        self._task_callers: dict[str, str] = {}
+        # Snapshot identity: "" is a root, a caller ID is a synchronous child,
+        # None is a detached child/system task (not an output-chain link).
+        self._task_callers: dict[str, str | None] = {}
 
         # Layer 1 hook: 原始事件拦截器
         # 返回 None → SDK 继续默认处理；返回 'handled' → SDK 跳过此事件
@@ -187,8 +183,9 @@ class EventRouter:
                 if not self._running:
                     break
                 if (
-                    self._ws_connected_at is not None
-                    and (time.monotonic() - self._ws_connected_at) >= self._WS_STABLE_RESET_SEC
+                    getattr(getattr(e, 'rcvd', None), 'code', None) == 1012
+                    or (self._ws_connected_at is not None
+                        and time.monotonic() - self._ws_connected_at >= self._WS_STABLE_RESET_SEC)
                 ):
                     retry_delay = self._WS_RETRY_DELAY
                 logger.warning(
@@ -224,6 +221,7 @@ class EventRouter:
                 return
             latest_seq = int(latest[-1].seq) if latest else 0
             if min_trigger_seq is not None and min_trigger_seq > 0:
+                # Keep the original trigger even when it was the first event (seq 1).
                 self._after_seq = max(self._after_seq, min(latest_seq, min_trigger_seq - 1))
                 self._seq_initialized = True
                 if latest_seq > self._after_seq:
@@ -237,21 +235,47 @@ class EventRouter:
 
     async def _catch_up_missed_events(self) -> None:
         """Fetch and dispatch events missed while the WebSocket was disconnected."""
-        if self._client is None or not self._seq_initialized or self._after_seq <= 0:
+        if self._client is None or not self._seq_initialized:
             return
-        try:
-            missed = await self._client.poll_events(after_seq=self._after_seq)
-        except Exception as exc:
-            logger.warning("WS reconnect catch-up poll failed (after_seq=%d): %s", self._after_seq, exc)
-            return
+        # Do not consume newer WS frames if the gap could not be read. Let run()
+        # reopen the stream from the same cursor, rather than skipping it forever.
+        missed = await self._client.poll_events(after_seq=self._after_seq)
+        pending = None
+        snapshot = getattr(self._client, 'pending_approvals', None)
+        if snapshot and getattr(self._config, 'conversation_key_prefix', ''):
+            try:
+                rows = await snapshot()
+                if rows is not None:
+                    pending = {p['approval_id']: p for p in rows if p.get('status') == 'pending'}
+            except Exception as exc:
+                logger.warning('WS pending approval reconciliation unavailable: %s', exc)
+        decided = {ev.payload.get('approval_id') for ev in missed if ev.type == 'approval_decided'}
         for ev in missed:
             if not self._running:
-                break
+                return
             if ev.seq > 0 and ev.seq <= self._after_seq:
                 continue
-            if ev.seq > 0:
-                self._after_seq = ev.seq
+            if ev.type == 'approval_requested':
+                aid = ev.payload.get('approval_id')
+                if aid in decided or (pending is not None and pending.pop(aid, None) is None):
+                    self._after_seq = max(self._after_seq, ev.seq)
+                    continue
             await self._dispatch(ev)
+            self._after_seq = max(self._after_seq, ev.seq)
+
+        # EventLog retains only a bounded tail. Recover pending approvals missing
+        # from it using the same adapter ownership, deduplication and policy checks.
+        for aid, request in (pending or {}).items():
+            if not self._running:
+                return
+            if aid in decided or self._approval.is_handled(aid):
+                continue
+            sid = request['session_id']
+            if not self._adapter_owns_conversation_key(self._state.get_conversation_key(sid) or ''):
+                continue
+            await self._dispatch(Event.from_dict({
+                'type': 'approval_requested', 'session_id': sid, 'component': 'supervisor', 'payload': request,
+            }))
 
     def _open_ws_stream(self):
         """Invoke client.ws_connect, passing on_connected when supported."""
@@ -279,15 +303,19 @@ class EventRouter:
                     break
                 if not synced_fallback:
                     synced_fallback = True
-                    self._ws_connected_at = time.monotonic()
-                    self._seq_initialized = True
+                    if self._seq_initialized:
+                        await self._catch_up_missed_events()
+                    else:
+                        # Old clients cannot signal when the subscription is ready.
+                        # Never discard their first live frame by syncing to a later tail.
+                        self._seq_initialized = True
                 if raw_event.get("type") == "ping":
                     continue
                 event = Event.from_dict(raw_event)
                 if event.seq > 0 and event.seq <= self._after_seq:
                     continue
-                self._after_seq = max(self._after_seq, event.seq)
                 await self._dispatch(event)
+                self._after_seq = max(self._after_seq, event.seq)
             if self._running:
                 raise ConnectionError("WebSocket stream ended")
         finally:
@@ -419,6 +447,34 @@ class EventRouter:
     #  task_created — 回填 task_id 到 trigger
     # ------------------------------------------------------------------
 
+    def _remember_task(self, payload: dict) -> None:
+        task_id = payload.get("task_id")
+        if not task_id:
+            return
+        task_input, context = self._payload_task_input_and_context(payload)
+        caller = payload.get("caller_task_id") or ""
+        if (task_input.get("_dispatch_origin") or task_input.get("_async_dispatch")
+                or task_input.get("_system_task") or context.get("is_system_task")
+                or str(context.get("conversation_key") or "").startswith("agent:")):
+            caller = None
+        self._task_callers[task_id] = caller
+
+    def _is_entry_task(self, payload: dict) -> bool:
+        # Discord/OneBot request an initial node, but the session can switch later.
+        node = payload.get("node_id") or ""
+        if node.startswith("system.") or payload.get("is_system_task") or payload.get("caller_task_id"):
+            return False
+        task_id = payload.get("task_id")
+        if task_id and task_id in self._task_callers and self._task_callers[task_id] != "":
+            return False
+        trigger = self._state.get_trigger(int(payload.get("source_inbound_seq") or 0))
+        if task_id and trigger and trigger.task_id:
+            return task_id == trigger.task_id
+        if task_id in self._task_callers:
+            return True
+        # Legacy streams or reconnects without a snapshot or trigger task ID.
+        return bool(node and node == self._entry_node_id)
+
     async def _handle_task_created(self, event: Event) -> None:
         """处理 task_created 事件：将 task_id 回填到 trigger。
 
@@ -429,9 +485,8 @@ class EventRouter:
         p = event.payload
         src_seq = int(p.get("source_inbound_seq") or 0)
         task_id = p.get("task_id", "")
-        caller = p.get("caller_task_id") or ""
-        # 仅根任务（无 caller）且有 src_seq 时回填
-        if src_seq and task_id and not caller:
+        self._remember_task(p)
+        if src_seq and task_id and self._is_entry_task(p):
             trigger = self._state.get_trigger(src_seq)
             if trigger:
                 trigger.task_id = task_id
@@ -613,7 +668,7 @@ class EventRouter:
     ) -> tuple[int, TriggerInfo] | None:
         """Track an owned entry task without borrowing another inbound's UI."""
         src_seq = int(payload.get("source_inbound_seq") or 0)
-        if src_seq <= 0 or payload.get("node_id") != self._entry_node_id:
+        if src_seq <= 0:
             return None
         existing = self._state.resolve_trigger(src_seq, event.session_id)
         if existing:
@@ -822,7 +877,7 @@ class EventRouter:
         if (
             src_seq
             and src_seq in self._state.triggers
-            and node_id == self._entry_node_id
+            and self._is_entry_task(p)
         ):
             trigger = self._state.get_trigger(src_seq)
             trigger.refresh()
@@ -886,12 +941,11 @@ class EventRouter:
         """
         p = event.payload
         src_seq = int(p.get("source_inbound_seq") or 0)
-        node_id = p.get("node_id", "")
 
         if (
             src_seq
             and src_seq in self._state.triggers
-            and node_id == self._entry_node_id
+            and self._is_entry_task(p)
         ):
             trigger = self._state.get_trigger(src_seq)
             trigger.refresh()
@@ -908,11 +962,7 @@ class EventRouter:
 
     async def _handle_task_started(self, event: Event) -> None:
         """从 task_started snapshot 提取 caller_task_id，构建 task 树映射。"""
-        p = event.payload
-        task_id = str(p.get("task_id") or "").strip()
-        caller_id = str(p.get("caller_task_id") or "").strip()
-        if task_id and caller_id:
-            self._task_callers[task_id] = caller_id
+        self._remember_task(event.payload)
 
     # ------------------------------------------------------------------
     #  node_started / node_completed — 节点生命周期
@@ -939,14 +989,15 @@ class EventRouter:
         # Why: entry branches share the parent session, and session fallback can attach a node event
         # to another active inbound. How: resolve_trigger now ignores session_id while preserving the
         # call signature. Purpose: keep progress records scoped to the exact triggering message.
+        is_entry = self._is_entry_task(p)
         result = None
         if not is_system:
             result = self._state.resolve_trigger(src_seq, event.session_id)
-            if not result and event.type == "node_started":
+            if is_entry and not result and event.type == "node_started":
                 result = self._ensure_background_trigger(event, p)
 
         # 入口节点 → 主任务进度
-        if result and node_id == self._entry_node_id:
+        if result and is_entry:
             trigger_seq, trigger = result
             trigger.refresh()
             main_state = self._state.get_or_create_main_state(trigger_seq)
@@ -956,7 +1007,7 @@ class EventRouter:
             except Exception:
                 pass
         # 非入口节点 → 子任务日志
-        elif node_id and node_id != self._entry_node_id:
+        elif node_id and not is_entry:
             # [AutoC 2026-06-09] Why: output chain tasks (quality check etc.)
             # are synchronous children of the main task. How: check _task_callers
             # mapping built from task_started events; if caller exists and trigger
@@ -1029,18 +1080,12 @@ class EventRouter:
             return
         src_seq = int(p.get("source_inbound_seq") or 0)
         hp_msg = (p.get("message") or "").strip()
-        is_system = (node_id or "").startswith("system.")
-
         # 主节点进度
-        if not is_system and node_id == self._entry_node_id:
-            self._ensure_background_trigger(event, p)
-        if (
-            not is_system
-            and src_seq
-            and src_seq in self._state.triggers
-            and node_id == self._entry_node_id
-        ):
-            trigger = self._state.get_trigger(src_seq)
+        if self._is_entry_task(p):
+            result = self._ensure_background_trigger(event, p)
+            if not result:
+                return
+            _, trigger = result
             trigger.refresh()
             main_state = self._state.get_or_create_main_state(src_seq)
             if hp_msg:
@@ -1052,7 +1097,7 @@ class EventRouter:
             return
 
         # 子节点进度
-        if not node_id or node_id == self._entry_node_id or not hp_msg:
+        if not node_id or not hp_msg:
             return
 
         # [Fork/Merge 2026-05-12] Use only source_inbound_seq for trigger attachment.
@@ -1166,16 +1211,12 @@ class EventRouter:
         # 全局去重必须发生在归属确认之后。
         if self._approval.is_handled(appr_id):
             return
-        self._approval.mark_handled(appr_id)
-
         if result:
             trigger_seq, trigger = result
             trigger.refresh()
             main_state = self._state.get_or_create_main_state(trigger_seq)
             if appr_id in main_state.handled_approvals:
                 return
-            main_state.handled_approvals.add(appr_id)
-
         details = p.get("details") or {}
         operation = details.get("tool_name") or p.get("operation", "")
 
@@ -1204,12 +1245,10 @@ class EventRouter:
         )
 
         if can_auto:
-            ok = await auto_approve(self._client, appr_id)
-            status = (
-                f"✅ 自动放行: {operation}"
-                if ok
-                else f"❌ 自动放行失败: {operation}"
-            )
+            if not await auto_approve(self._client, appr_id):
+                logger.warning('Approval delivery failed; leaving %s eligible for reconciliation', appr_id)
+                return
+            status = f"✅ 自动放行: {operation}"
         else:
             try:
                 await self._cb.show_approval_ui(
@@ -1219,12 +1258,15 @@ class EventRouter:
                 )
             except Exception as e:
                 logger.error("show_approval_ui failed: %s", e)
+                return
             status = f"⏳ 等待审批: {operation}"
 
-        # 将审批状态追加到主任务进度记录
-        if result and status:
+        # The router serializes deliveries. Failure must not poison either dedup cache.
+        self._approval.mark_handled(appr_id)
+        if result:
             main_state = self._state.get_main_state(result[0])
             if main_state:
+                main_state.handled_approvals.add(appr_id)
                 main_state.progress_records.append(status)
 
     # ------------------------------------------------------------------
@@ -1246,7 +1288,9 @@ class EventRouter:
         # Why: cancelling one branch must not consume another trigger on the same parent session.
         # How: resolve_trigger performs exact source lookup only. Purpose: lifecycle cleanup follows
         # the task that actually ended.
-        if node_id == self._entry_node_id and event.type == "task_cancelled":
+        is_entry = self._is_entry_task(p)
+        self._task_callers.pop(p.get("task_id"), None)
+        if is_entry and event.type == "task_cancelled":
             result = self._state.resolve_trigger(src_seq, event.session_id)
             if result:
                 trigger_seq, trigger = result
@@ -1263,12 +1307,8 @@ class EventRouter:
                     pass
             return
 
-        # 清理 task 树映射
-        task_id = str(p.get("task_id") or "").strip()
-        self._task_callers.pop(task_id, None)
-
         # 非入口节点 → 移除子任务状态并通知最终更新
-        if not node_id or node_id == self._entry_node_id:
+        if not node_id or is_entry:
             return
         task_key = p.get("task_id") or f"{node_id}:{event.session_id}"
         child_state = self._state.remove_child_state(task_key)

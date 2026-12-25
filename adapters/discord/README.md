@@ -39,7 +39,7 @@ pip install discord.py aiohttp pyyaml python-dotenv
 | `CLONOTH_WORKSPACE` | 否 | 项目根目录 | 工作区路径，用于附件存储和 admin token 读取 |
 | `DISCORD_LOG_CHANNEL` | 否 | `0` | 日志频道 ID（0 表示不发送日志） |
 | `DISCORD_BRIDGE_PORT` | 否 | `8768` | Bridge Server 监听端口 |
-| `DISCORD_ENTRY_NODE` | 否 | `main` | 入口节点 ID |
+| `DISCORD_ENTRY_NODE` | 否 | `main` | 每次普通消息提交都携带，仅在会话尚未绑定时决定初始节点 |
 | `DISCORD_NODE_NAMES` | 否 | `{}` | 节点显示名映射，JSON 格式 |
 | `DISCORD_HISTORY_LEN` | 否 | `15` | 每个频道保留的历史消息条数 |
 | `DISCORD_KEY_ROLES` | 否 | 空 | 上下文筛选：仅这些身份组名会写进模型可见的上下文身份标注（逗号分隔）。不是访问控制，不限制任何命令或权限。未设置时读 runtime config 的 `supervisor.process_manager.discord_key_roles` |
@@ -104,6 +104,10 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
+## 可选工具：切换会话入口
+
+默认关闭。需要时将 `tools/switch_node.py.disabled` 改名为 `tools/switch_node.py`，重载外置工具并按需给入口节点授权。该工具只接受用户明确指定的非空 `target` 节点 ID，只切换当前主会话的后续消息，不终止正在运行的任务。没有“恢复默认”参数。
+
 ## 可选命令：IDE Goal
 
 发送 `!goal 目标正文`（无需 @Bot），Bot 会发送 **IDE 扩展 · 创建 Goal** 确认卡。
@@ -122,14 +126,13 @@ WantedBy=multi-user.target
 通过 SDK 的已鉴权 HTTP 客户端访问 Supervisor，不直接导入 IDE Python 模块，不改 SDK/Core。
 正文结果仍走现有 SDK 后台任务/频道发送路径，不新增结果投递流程。确认成功后，原 Embed 转为 **IDE 扩展 · Goal** 状态卡，移除确认按钮；显示整体状态、自动续轮数、暂停/受阻原因，以及当前轮的计时、工具与简短进度。只有 IDE 返回 completed 才显示目标完成，本轮正文发送完毕不代表验收通过。
 
-状态卡由 `extensions/ide_goal_status.py` 管理，只读轮询 Goal 状态（活动时 3 秒、暂停/受阻时 10 秒），使用公开 `goal_id` 与 `execution.source_inbound_seq/task_id` 精确选取本轮进度。进度取自通用 `DiscordCallbacks.subscribe_progress()` 的同步通知，或准确 task_id 的只读 child-progress/终态查询（有界保留最近 32 个已结束任务），复用原格式化逻辑的副本，不重复建立工具状态机。非默认入口的根任务结束不等于 output 链完成，卡片会明确显示仍在等待输出，不提前标为本轮结束。HTTP 确认前只缓存进度，不宣称创建成功；失败便解除监听。
+状态卡由 `extensions/ide_goal_status.py` 管理，只读轮询 Goal 状态（活动时 3 秒、暂停/受阻时 10 秒），使用公开 `goal_id` 与 `execution.source_inbound_seq/task_id` 精确选取本轮进度。进度取自通用 `DiscordCallbacks.subscribe_progress()` 的同步通知，或准确 task_id 的只读 child-progress/终态查询（有界保留最近 32 个已结束任务），复用原格式化逻辑的副本，不重复建立工具状态机。根任务结束不等于 output 链完成，卡片会明确显示仍在等待输出，不提前标为本轮结束。HTTP 确认前只缓存进度，不宣称创建成功；失败便解除监听。
 
 普通消息的原回复、附件、计时、取消按钮、工具/正文摘要与日志路径保持不变，Goal 卡不写入普通 trigger 的 status_msg 或 cancel_view。Goal 与普通消息同频道运行时仍按各自 source_inbound_seq 隔离。状态卡共享频道编辑限流，临时 Discord 编辑错误最多连续重试三次；每 60 秒检查卡片是否仍存在，即使暂停内容不变也能回收已删除卡。完成/清除/替换、插件不可用、多次读取或编辑失败时停止跟随，不补发新卡。暂停卡可继续显示后续明确恢复，但卡片绑定是进程内状态，Bot 重启后不自动恢复旧卡。
 
 确认前只做读取和无任务的 `get_or_create`，因此取消后可留下空会话，但不产生 Goal 或模型任务。
-新会话没有绑定/没有其他事件时，确认后按 `DISCORD_ENTRY_NODE` 初始化；取消后再次创建仍可初始化。
-已有节点绑定保持不变。`active_node` 和最多两条会话事件用于识别未使用会话，切换前再读一次，
-但现存 `switch_node` API 没有 CAS，**不保证跨 HTTP 的节点绑定原子性**；本扩展不为此新增 Core 接口。
+确认时仅对未绑定会话通过 `get_or_create` 原子首绑卡片上显示的 `DISCORD_ENTRY_NODE`，取消后再次创建仍可初始化。
+已绑定会话沿用自身节点；若并发操作绑定了不同节点，则拒绝本次创建，不调用 `switch_node` 覆盖。
 
 离线验证：
 
@@ -157,9 +160,15 @@ Bot 启动后会在 `127.0.0.1:{DISCORD_BRIDGE_PORT}` 开启一个 HTTP 服务�
   → 构建上下文（历史、成员、附件）
   → SDK submit_inbound → Supervisor
   → Supervisor 处理并产生事件
-  → EventRouter 轮询事件
+  → EventRouter 接收 WebSocket 事件，重连时通过 HTTP 补读断线期间的事件
   → callbacks 发送 Discord 回复
 ```
+
+### 断线恢复
+
+Supervisor 通知服务重启（WebSocket 1012）时，Bot 从 2 秒重试间隔重新开始。连接恢复后先补读事件，再处理新的实时消息。补读失败不会推进游标。配置管理令牌时，Bot 还会核对当前待审批列表，补发事件缓存已淘汰、但仍能确认属于当前适配器的审批。已决定的请求不再补发，审批权限不变。
+
+更新 SDK 后还需要重启 Discord Bot 进程，仅重启 Supervisor 或 Engine 不会更新已经导入的代码。Bot 进程重新启动后不会回放所有历史事件，也不会接管无法确认归属的审批。
 
 ### 附件处理
 

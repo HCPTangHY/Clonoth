@@ -36,7 +36,7 @@ Clonoth 的外部 Bot 只需做三件事：
 - `skills`
 - `delegate_targets`
 
-入口节点默认来自 `config/runtime.yaml` 的 `shell.entry_node_id`。也可以在单次 inbound 请求里临时指定 `entry_node_id`。
+客户端指定新会话的入口节点。Discord 等适配器可以在每次提交时都发送 `entry_node_id`，不需要先查询会话是否存在。服务端只在会话尚未绑定时使用这个值。
 
 节点执行结束后，只会返回统一动作之一：`dispatch`、`finish`、`ask`、`fail`、`cancelled`。
 
@@ -115,7 +115,7 @@ User
    - 真正发送给模型前，会转换为 base64 data URL。
 7. **注入工具定义**
    - 注入节点允许的真实工具。
-   - 注入伪工具：`finish`、`ask`、`intermediate_reply`、`switch_node`、`compact_context`、`manage_workers`，以及每个 `delegate_targets` 目标对应的 `dispatch_to_{target}` 工具。
+   - 注入伪工具：`finish`、`ask`、`intermediate_reply`、`compact_context`、`manage_workers`，以及每个 `delegate_targets` 目标对应的 `dispatch_to_{target}` 工具。
 8. **可选的压缩与重试**
    - 消息过长时，会先做上下文压缩。
    - LLM 返回 429 或 5xx 等临时错误时，会自动重试。
@@ -149,7 +149,7 @@ Adapter 不需要自己实现这些内部步骤。你只需要持续消费事件
     }
   ],
   "use_context": true,
-
+  "entry_node_id": "bootstrap.coder"
 }
 ```
 
@@ -157,7 +157,7 @@ Adapter 不需要自己实现这些内部步骤。你只需要持续消费事件
 
 - `attachments` 为可选字段。当用户发送图片时，Adapter 需要先将图片保存到 `data/attachments/` 目录下，再将路径填入 `attachments` 数组。
 - `use_context` 为可选字段，默认 `true`。一般保持默认即可。如果你需要彻底隔离上下文，最稳妥的做法仍然是使用新的 `conversation_key`。
-- `entry_node_id` 为可选字段，用于覆盖默认入口节点。不传时，使用 `config/runtime.yaml` 中的 `shell.entry_node_id`。
+- 新会话和未绑定的旧会话必须指定 `entry_node_id`。已绑定会话可以省略。绑定的节点失效时，服务端返回 422，客户端应提示用户重新选择，不会自动改用请求中的其他节点。
 
 即使 `text` 为空，只要 `attachments` 非空，消息也会被接受。
 
@@ -328,13 +328,9 @@ POST /v1/approvals/{approval_id}
 
 ### 7.5 切换入口节点
 
-如果一个渠道里需要多种入口能力，可以在单次 inbound 请求里传不同的 `entry_node_id`。
+通过 `GET /v1/sessions/{session_id}/active_node` 查询当前绑定的 `node_id`，空字符串表示尚未绑定。也可以在 `POST /v1/sessions/get_or_create` 时传入 `entry_node_id`，只为未绑定的会话设置入口。
 
-例如：
-
-具体的入口节点名称由部署时配置决定。
-
-如果不传，系统使用默认入口节点。
+切换已有会话时，使用管理凭据调用 `POST /v1/sessions/{session_id}/switch_node`，请求体例如 `{"target_node_id":"bootstrap.coder"}`。目标必须是可用的入口节点，不接受空值。切换影响后续消息，不改变正在运行的任务。切回原节点也要明确指定其 ID。
 
 ### 7.6 不要在 Adapter 侧做的事
 

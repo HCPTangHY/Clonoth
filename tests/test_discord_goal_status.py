@@ -348,7 +348,7 @@ class GoalCardTests(unittest.IsolatedAsyncioTestCase):
         origin = NS(id=100, author=NS(id=1), channel=self.channel)
         pre = record(status="empty", revision=2, execution=None)
         view = ide_goal.GoalConfirmView(self.rt, origin, "Run the checker", pre, "discord_guild",
-                                       new_session=False, node={"node_id": "main"})
+                                       node="main")
         view.card = self.message
         interaction = NS(user=NS(id=1), response=NS(defer=AsyncMock(), send_message=AsyncMock()),
                          edit_original_response=AsyncMock())
@@ -367,7 +367,7 @@ class GoalCardTests(unittest.IsolatedAsyncioTestCase):
                 return record()
             return pre if path == ide_goal.GOAL_PATH else {"node_id": "main"}
         with patch.object(ide_goal, "_available", AsyncMock()), \
-             patch.object(ide_goal, "_session", AsyncMock(return_value="session")), \
+             patch.object(ide_goal, "_session", AsyncMock(return_value=("session", "main"))), \
              patch.object(ide_goal, "_request", side_effect=request), \
              patch.object(status_module, "prepare", side_effect=prepare):
             await view.confirm.callback(interaction)
@@ -379,14 +379,14 @@ class GoalCardTests(unittest.IsolatedAsyncioTestCase):
         built[0].close()
         for failure in (httpx.ReadTimeout("lost"), asyncio.CancelledError()):
             view = ide_goal.GoalConfirmView(self.rt, origin, "Run the checker", pre, "discord_guild",
-                                           new_session=False, node={"node_id": "main"})
+                                           node="main")
             view.card = self.message
             async def failed_request(rt, method, path, **kwargs):
                 if method == "POST":
                     raise failure
                 return pre if path == ide_goal.GOAL_PATH else {"node_id": "main"}
             with patch.object(ide_goal, "_available", AsyncMock()), \
-                 patch.object(ide_goal, "_session", AsyncMock(return_value="session")), \
+                 patch.object(ide_goal, "_session", AsyncMock(return_value=("session", "main"))), \
                  patch.object(ide_goal, "_request", side_effect=failed_request):
                 if isinstance(failure, asyncio.CancelledError):
                     with self.assertRaises(asyncio.CancelledError):

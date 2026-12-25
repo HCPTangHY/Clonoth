@@ -65,14 +65,15 @@ async def _available(rt):
         raise GoalError("IDE Goal 扩展未安装或未启用，!goal 当前不可用。")
 
 
-async def _session(rt, channel_type, conversation_key):
+async def _session(rt, channel_type, conversation_key, *, entry_node_id=None):
     result = await _request(rt, "POST", "/v1/sessions/get_or_create", json={
         "channel": channel_type, "conversation_key": conversation_key,
+        **({"entry_node_id": entry_node_id} if entry_node_id else {}),
     })
     sid = result.get("session_id")
     if not isinstance(sid, str) or not sid or result.get("conversation_key") != conversation_key:
         raise GoalError("无法确认当前频道会话，未提交 Goal。")
-    return sid
+    return sid, result.get("entry_node_id") or ""
 
 
 def _check_goal(data, sid):
@@ -85,15 +86,8 @@ def _check_goal(data, sid):
         raise GoalError("当前频道已有未完成 Goal，不能覆盖。请通过 Web 处理现有目标。")
 
 
-async def _pristine(rt, sid, node):
-    # Do not confuse an existing explicit binding to the default with a new session.
-    events = await _request(rt, "GET", f"/v1/sessions/{sid}/events", params={"limit": 2})
-    return (not node.get("is_override") and node.get("node_id") == node.get("default_node_id")
-            and len(events) == 1 and events[0].get("type") == "session_created")
-
-
 class GoalConfirmView(discord.ui.View):
-    def __init__(self, rt, message, goal, data, channel_type, *, new_session, node):
+    def __init__(self, rt, message, goal, data, channel_type, *, node):
         # View's native idle timeout can be extended by interactions. This deadline cannot.
         super().__init__(timeout=None)
         self.rt = rt
@@ -102,8 +96,8 @@ class GoalConfirmView(discord.ui.View):
         self.channel_id = message.channel.id
         self.conversation_key = f"discord:{self.channel_id}"
         self.channel_type = channel_type
-        self.new_session = new_session
-        self.node = node
+        self.new_session = not node
+        self.node = node or rt.entry_node_id.strip()
         self.sid = data["session_id"]
         self.body = {"action": "create", "goal": goal, "expected_session_id": self.sid,
                      "expected_revision": data["revision"],
@@ -158,23 +152,21 @@ class GoalConfirmView(discord.ui.View):
         result = None
         try:
             await _available(self.rt)
-            sid = await _session(self.rt, self.channel_type, self.conversation_key)
+            sid, current = await _session(self.rt, self.channel_type, self.conversation_key)
             if sid != self.sid:
                 raise GoalError("频道会话已重置或替换，本次确认已失效，请重新发起。")
             latest = await _request(self.rt, "GET", GOAL_PATH, params={"session_id": self.sid})
             _check_goal(latest, self.sid)
             if latest["revision"] != self.body["expected_revision"]:
                 raise GoalError("目标已变化，本次确认已失效，请核对后重新发起。")
-            active = await _request(self.rt, "GET", f"/v1/sessions/{self.sid}/active_node")
-            if active.get("node_id") != self.node.get("node_id"):
-                raise GoalError("会话入口节点已变化，请核对后重新发起。")
-            if self.new_session and self.rt.entry_node_id != active.get("node_id"):
-                if not await _pristine(self.rt, self.sid, active):
-                    raise GoalError("新会话已被其他操作使用或绑定，请核对入口后重新发起。")
-                switched = await _request(self.rt, "POST", f"/v1/sessions/{self.sid}/switch_node",
-                                          json={"target_node_id": self.rt.entry_node_id})
-                if switched.get("ok") is not True or switched.get("node_id") != self.rt.entry_node_id:
-                    raise GoalError("Discord 入口节点初始化失败，未提交创建请求。")
+            if self.new_session and not current:
+                # Bind only on confirmation. Concurrent senders win without being overwritten.
+                sid, current = await _session(self.rt, self.channel_type, self.conversation_key,
+                                              entry_node_id=self.node)
+                if sid != self.sid:
+                    raise GoalError("频道会话已重置或替换，本次确认已失效，请重新发起。")
+            if not current or current != self.node:
+                raise GoalError("会话入口节点已变化或未绑定，请核对后重新发起。")
             # Register ownership before POST: the normal SDK background route sends subsequent replies.
             self.rt.session_state.register_session(self.conversation_key, self.sid)
             if self.channel_type == "discord_dm":
@@ -239,25 +231,22 @@ async def handle(rt, message, goal):
     conversation_key = f"discord:{message.channel.id}"
     try:
         await _available(rt)
-        sid = await _session(rt, channel_type, conversation_key)
+        sid, node = await _session(rt, channel_type, conversation_key)
         data = await _request(rt, "GET", GOAL_PATH, params={"session_id": sid})
         _check_goal(data, sid)
-        node = await _request(rt, "GET", f"/v1/sessions/{sid}/active_node")
-        new_session = await _pristine(rt, sid, node)
+        if not node and not rt.entry_node_id.strip():
+            raise GoalError("未配置 Discord 入口节点，无法创建 Goal。")
     except (GoalError, httpx.HTTPError) as error:
         await _notice(rt, message, _failure(error))
         return
-    view = GoalConfirmView(rt, message, goal, data, channel_type, new_session=new_session, node=node)
+    view = GoalConfirmView(rt, message, goal, data, channel_type, node=node)
     shown = discord.utils.escape_markdown(goal)
     files = []
     if len(shown) > 3500:
         shown = shown[:3300] + "\n\n（预览已截断，请核对随卡附上的完整目标 goal.txt。）"
         files.append(discord.File(io.BytesIO(goal.encode("utf-8")), filename="goal.txt"))
     embed = discord.Embed(title="IDE 扩展 · 创建 Goal", description=shown, colour=0xFEAF2C)
-    node_label = node.get("node_id", "未知")
-    if new_session:
-        node_label = rt.entry_node_id
-    embed.add_field(name="范围", value=f"当前频道 <#{message.channel.id}> · 入口 `{node_label}`", inline=False)
+    embed.add_field(name="范围", value=f"当前频道 <#{message.channel.id}> · 入口 `{view.node}`", inline=False)
     operation = "确认后创建并立即开始执行。工具审批规则保持不变。"
     if data["status"] == "completed":
         operation += "\n将替换上一个已完成目标，重置执行预算及 Goal 专属评审/证据记录；聊天历史和 Todo 保留。"

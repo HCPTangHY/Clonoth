@@ -739,26 +739,19 @@ class DiscordCallbacks:
             ch = await self._get_log_channel()
 
         if not ch:
-            logger.warning("show_approval_ui: no channel found for session=%s", session_id)
-            return
+            raise RuntimeError(f"No approval channel found for session={session_id}")
 
         pth = details.get("path", "?")
         rsn = details.get("reason", "")
         desc = f"\U0001f512 **需要审批**\n操作: `{operation}`\n路径: `{pth}`"
         if rsn:
             desc += f"\n原因: {rsn}"
-        try:
-            # [2026-05-14 refactor note] The ApprovalView class lives in
-            # agent.py, so callbacks receive a factory through runtime to avoid
-            # importing agent.py and creating a circular dependency.
-            view = self.rt.approval_view_factory(approval_id) if self.rt.approval_view_factory else None
-            msg = await ch.send(desc, view=view)
-            register_transient_msg(self.rt, msg)
-            # [AutoC 2026-05-31] 保存消息引用给 ApprovalView.on_timeout 编辑用
-            if view and hasattr(view, '_msg'):
-                view._msg = msg
-        except Exception as e:
-            logger.error("show_approval_ui send failed: %s", e)
+        view = self.rt.approval_view_factory(approval_id) if self.rt.approval_view_factory else None
+        # Propagate send failures so the router can retry still-pending approvals.
+        msg = await ch.send(desc, view=view)
+        register_transient_msg(self.rt, msg)
+        if view and hasattr(view, '_msg'):
+            view._msg = msg
 
     async def refresh_typing(
         self,

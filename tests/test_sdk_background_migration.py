@@ -15,7 +15,7 @@ class Callbacks:
         for name in ("update_progress", "create_child_progress", "update_child_progress",
                      "send_reply", "send_to_channel", "send_intermediate_reply",
                      "send_response_notice", "edit_status_message", "delete_status_message",
-                     "on_context_reset", "finalize_child_progress", "finalize_main_progress"):
+                     "on_context_reset", "finalize_child_progress", "finalize_main_progress", "on_assistant_text"):
             setattr(self, name, AsyncMock())
 
 
@@ -83,6 +83,37 @@ class BackgroundRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.cb.send_intermediate_reply.assert_awaited_once()
         self.cb.send_to_channel.assert_not_called()
         self.cb.finalize_main_progress.assert_not_called()
+
+    async def test_switched_root_and_old_entry_child_have_distinct_lifecycles(self):
+        trigger = TriggerInfo(10, "test:room", "session", False)
+        self.state.register_trigger(trigger)
+        for kind in ("task_created", "task_started", "node_started"):
+            await self.event(kind, node_id="coder")
+        await self.event("handoff_progress", node_id="coder", message="Working")
+        await self.event("assistant_text", node_id="coder", text="Intro")
+        await self.event("intermediate_reply", node_id="coder", text="Progress")
+        self.cb.on_assistant_text.assert_awaited_once_with(trigger, "Intro")
+        self.cb.send_intermediate_reply.assert_awaited_once_with(trigger, "Progress", [])
+        self.assertEqual(self.state.get_main_state(10).progress_records[-1], "Working")
+        await self.event("task_started", task_id="child", caller_task_id="root")
+        await self.event("task_cancelled", task_id="child")
+        self.assertIs(self.state.get_trigger(10), trigger)
+        await self.event("task_cancelled", node_id="coder")
+        self.cb.edit_status_message.assert_awaited_once()
+        self.assertFalse(self.state.triggers)
+        self.assertFalse(self.router._task_callers)
+
+    async def test_background_switched_root_and_detached_children(self):
+        for inp in ({"_dispatch_origin": {"origin_task_id": "parent"}}, {"_system_task": True}):
+            await self.event("task_started", input=inp)
+            await self.event("node_started")
+            self.assertFalse(self.state.triggers)
+            await self.event("task_completed")
+        await self.event("task_started", node_id="coder")
+        await self.event("node_started", node_id="coder")
+        self.assertTrue(self.state.get_trigger(10).platform_data["background"])
+        await self.event("task_cancelled", node_id="coder")
+        self.cb.finalize_main_progress.assert_awaited_once()
 
     async def test_foreign_missing_sequence_and_nonentry_do_not_create_background(self):
         self.state.register_session("other:room", "foreign")

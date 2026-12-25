@@ -434,11 +434,8 @@ class AdapterCallbacks(Protocol):
                   外部操作（操作目标在工作区外部）。
         对应 bot_adapter.py L993-1006 _process_approval_event 中的外部操作分支。
 
-        SDK 已完成：
-          - 全局级去重（ApprovalTracker.mark_handled）
-          - per-trigger 级去重（MainTaskState.handled_approvals）
-          - 刷新 trigger.created_at
-          - 向 progress_records 追加审批等待记录
+        SDK 已确认会话归属、检查重复请求并刷新 trigger。请在发送失败时抛出异常；
+        只有成功返回后，SDK 才会标记审批已处理并更新进度。
 
         适配器需要：
           - 确定目标频道（查找链：活跃 trigger → session_conv_map → DM → 日志频道）

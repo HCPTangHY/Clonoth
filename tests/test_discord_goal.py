@@ -41,8 +41,6 @@ class DiscordGoalTests(unittest.IsolatedAsyncioTestCase):
         self.capabilities = {"create": True}
         self.create_status = "running"
         self.node = "main"
-        self.override = False
-        self.events = [{"type": "session_created"}, {"type": "inbound_message"}]
         self.error_path = None
         self.error_status = 503
         self.transport_error = False
@@ -86,14 +84,11 @@ class DiscordGoalTests(unittest.IsolatedAsyncioTestCase):
         if path == "/v1/plugins":
             data = {"plugins": self.plugins}
         elif path == "/v1/sessions/get_or_create":
-            data = {"session_id": self.current_sid, "conversation_key": json.loads(request.content)["conversation_key"]}
-        elif path.endswith("/active_node"):
-            data = {"session_id": self.sid, "node_id": self.node, "default_node_id": "main", "is_override": self.override}
-        elif path.endswith("/events"):
-            data = self.events
-        elif path.endswith("/switch_node"):
-            self.node = json.loads(request.content)["target_node_id"]
-            data = {"ok": True, "node_id": self.node, "session_id": self.sid}
+            body = json.loads(request.content)
+            if not self.node and body.get("entry_node_id"):
+                self.node = body["entry_node_id"]
+            data = {"session_id": self.current_sid, "conversation_key": body["conversation_key"],
+                    "entry_node_id": self.node}
         elif path == ide_goal.GOAL_PATH and method == "GET":
             data = {"session_id": self.sid, "revision": self.goal_revision, "status": self.goal_status,
                     "is_child": False, "capabilities": self.capabilities}
@@ -329,38 +324,43 @@ class DiscordGoalTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("创建结果未确认", self.result_text(await self.click(view)))
 
     async def test_initial_entry_binding_only_after_confirm_existing_binding_untouched(self):
-        self.events = [{"type": "session_created"}]
+        self.node = ""
         self.rt.entry_node_id = "other"
         view = await self.command()
-        self.assertNotIn("/v1/sessions/s1/switch_node", [p for _, p, *_ in self.calls])
+        self.assertEqual(self.node, "")
+        self.rt.entry_node_id = "changed-after-preview"
         await self.click(view)
         self.assertEqual(self.node, "other")
         self.assertEqual(len(self.posts), 1)
         self.calls.clear()
         self.node = "user-chosen"
-        self.events.append({"type": "node_switch"})
         view = await self.command()
         await self.click(view)
         self.assertEqual(self.node, "user-chosen")
         self.assertFalse(any(p.endswith("/switch_node") for _, p, *_ in self.calls))
 
     async def test_new_session_concurrent_binding_or_input_is_not_overwritten(self):
-        self.events = [{"type": "session_created"}]
+        self.node = ""
         self.rt.entry_node_id = "other"
         view = await self.command()
-        self.events.append({"type": "inbound_message"})
+        original = self.http
+        async def concurrent_bind(request):
+            if request.content and json.loads(request.content).get("entry_node_id"):
+                self.node = "concurrent"
+            return await original(request)
+        self.client._client._transport = httpx.MockTransport(concurrent_bind)
         i = await self.click(view)
-        self.assertIn("其他操作", self.result_text(i))
+        self.assertIn("入口节点已变化", self.result_text(i))
+        self.assertEqual(self.node, "concurrent")
         self.assertFalse(self.posts)
         self.assertFalse(any(p.endswith("/switch_node") for _, p, *_ in self.calls))
-        self.events = [{"type": "session_created"}]
+        self.node = ""
         view = await self.command()
         self.node = "changed"
         self.assertIn("入口节点已变化", self.result_text(await self.click(view)))
         self.assertFalse(self.posts)
 
-    async def test_existing_explicit_default_binding_is_preserved(self):
-        self.events = [{"type": "session_created"}, {"type": "node_switch"}]
+    async def test_existing_explicit_binding_is_preserved(self):
         self.rt.entry_node_id = "other"
         view = await self.command()
         self.assertFalse(view.new_session)
@@ -368,13 +368,13 @@ class DiscordGoalTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(p.endswith("/switch_node") for _, p, *_ in self.calls))
 
     async def test_cancelled_unbound_session_still_initializes_custom_entry_next_time(self):
-        self.events = [{"type": "session_created"}]
+        self.node = ""
         self.rt.entry_node_id = "custom"
         view = await self.command()
         self.assertTrue(view.new_session)
         await self.click(view, cancel=True)
         self.assertFalse(self.posts)
-        self.assertEqual(self.node, "main")
+        self.assertEqual(self.node, "")
         # get_or_create now returns the same pre-existing, still unbound session.
         self.msg = self.message(mid=31)
         view = await self.command()
@@ -486,9 +486,7 @@ def test_real_asgi_discord_cancel_then_confirm_custom_entry_and_sdk_output(case)
                 assert c.state.sessions[sid].entry_node_id == ''
                 events_before = list(c.state.eventlog.events)
                 active = await ide_goal._request(rt, 'GET', f'/v1/sessions/{sid}/active_node')
-                assert active['node_id'] == 'main' and active['default_node_id'] == 'main'
-                assert active['is_override'] is False
-                assert await ide_goal._pristine(rt, sid, active)
+                assert not active['node_id']
                 assert list(c.state.eventlog.events) == events_before  # GETs do not bind a node or write.
                 await view.cancel.callback(interaction())
                 assert not c.state.tasks and c.service.read(sid)['status'] == 'empty'
@@ -508,8 +506,7 @@ def test_real_asgi_discord_cancel_then_confirm_custom_entry_and_sdk_output(case)
                 assert c.service.read(sid)['status'] == 'running'
                 assert not c.state.tasks
                 active = await ide_goal._request(rt, 'GET', f'/v1/sessions/{sid}/active_node')
-                assert active['node_id'] == node and active['is_override']
-                assert not await ide_goal._pristine(rt, sid, active)
+                assert active['node_id'] == node
                 c.service.tick()
                 root = c.service.documents[sid]['_roots'][-1]
                 assert c.state.tasks[root].node_id == node
