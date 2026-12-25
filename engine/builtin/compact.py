@@ -4,10 +4,9 @@ import logging
 from typing import Any
 
 from engine.compact import (
-    count_real_task_segments,
+    compact_node,
     invalidate_stale_usage,
     is_compact_circuit_open,
-    is_snipped_message,
     record_compact_failure,
     should_compact,
 )
@@ -15,8 +14,9 @@ from engine.compact import (
 # How: return a local HookResult-compatible shape instead. Purpose: avoid
 # cycles while keeping the existing hook registry duck-typed.
 from .result import hook_result
+from engine.compact_budget import is_compact_budget_node
 from engine.compact_flow import prepare_compaction
-from engine.inference.loop_state import _persist_ctx
+from engine.inference.loop_state import _persist_ctx, compact_inputs
 from engine.protocol import ACTION_DISPATCH, TaskAction
 
 logger = logging.getLogger(__name__)
@@ -96,40 +96,18 @@ PLUGIN_META = {
 
 
 class CompactChecker:
-    """Run idle cleanup and automatic context compaction before each step."""
+    """Check context pressure before each step without rewriting idle history."""
 
     name = "compact_checker"
     priority = 50
 
     async def handle(self, ctx: Any) -> Any | None:
-        """Apply the legacy microcompact, proactive snip, and compact checks.
-
-        Why: ai_step.py contained several context pressure checks inline. How:
-        read loop state from HookContext.extra, run the same first-step cleanup,
-        then dispatch the system compactor when the threshold is exceeded.
-        Purpose: keep context management behavior unchanged while moving it into
-        a before_step handler.
-        """
-        ls = ctx.extra.get("loop_state")
+        # L2 and L3 both yield to the supervisor for guarded write-back.
+        ls = ctx.extra.get('loop_state')
         if ls is None:
             return None
-
-        modified = False
-        step_count = int(ctx.extra.get("step_count", 0) or 0)
-        if ctx.step == step_count:
-            modified = await _run_idle_cleanup(ctx, ls) or modified
-
         action = await _check_and_compact(ctx, ls)
-        # Why: snip-based compaction mutates messages but intentionally does not
-        # dispatch the LLM compactor. How: _check_and_compact marks this in
-        # ctx.extra, and the handler folds it into the returned HookResult.
-        # Purpose: callers can observe non-terminal compaction mutations.
-        modified = bool(ctx.extra.pop("compact_modified", False)) or modified
-        if action is not None:
-            return hook_result(action=action, modified=modified)
-        if modified:
-            return hook_result(modified=True)
-        return None
+        return hook_result(action=action) if action is not None else None
 
 
 def _compact_target_session_id(ls: Any) -> str:
@@ -146,46 +124,37 @@ def _compact_target_session_id(ls: Any) -> str:
     return str(getattr(ls.rctx, "parent_session_id", "") or ls.rctx.session_id or "").strip()
 
 
-async def _run_idle_cleanup(ctx: Any, ls: Any) -> bool:
-    """Idle cleanup hook (microcompact and proactive snip disabled to preserve Prefix KV Cache)."""
-    return False
-
-
 async def _check_and_compact(ctx: Any, ls: Any) -> TaskAction | None:
-    """Return a compactor dispatch action when the legacy threshold says so."""
+    """Apply one threshold to both incremental and full compaction."""
     if ls.compacted or ls.compact_threshold <= 0:
+        return None
+    task_context = getattr(ls.rctx, 'task_context', None) or {}
+    if task_context.get('is_system_task') and task_context.get('use_context') is False:
+        # The request cannot benefit from rewriting a history it never loads.
         return None
     step_count = int((getattr(ctx, "extra", None) or {}).get("step_count", 0) or 0)
     if getattr(ls, "_cache_warm_fork", False) and getattr(ctx, "step", 0) == step_count:
         # Preserve the inherited hot prefix on the initial step of a cache-warm fork worker.
         return None
+    cfg = getattr(ls, 'runtime_cfg', {})
+    if is_compact_budget_node(ls.node.id, cfg):
+        return None  # A large summary instruction must not recursively compact itself.
     compact_sid = _compact_target_session_id(ls)
     if is_compact_circuit_open(compact_sid):
         return None
-    if not should_compact(
-        ls.messages, ls.compact_threshold,
-        # [AutoC 2026-08-20] Why: the first check of a new task has no in-task
-        # usage yet, but the previous task's real prompt size is sitting in the
-        # history metadata. How: seed from the last assistant usage instead of
-        # falling straight to the chars//3 estimate. Purpose: catch "last round
-        # under threshold, this round starts over" before the first LLM call.
-        ls.last_prompt_tokens
-        if ls.last_prompt_tokens is not None
-        else _seed_prompt_tokens(ls.messages),
-    ):
+    usage = ls.last_prompt_tokens if ls.last_prompt_tokens is not None else _seed_prompt_tokens(ls.messages)
+    if not should_compact(ls.messages, ls.compact_threshold, usage):
         return None
 
-    # ---------------------------------------------------------------
-    # Pre-check: count task segments in ConversationStore. If there
-    # are not enough segments to compress (≤ keep_recent), skip the
-    # LLM compactor call entirely to avoid wasting API calls.
-    # ---------------------------------------------------------------
+    # A concurrent rewrite may already have relieved pressure in this fork.
+    # Never load parent history into an independent child session.
+    stored = None
     try:
         _conv_store = getattr(ls.rctx, 'conversation_store', None)
         if _conv_store:
             _conv_store.invalidate_cache(compact_sid)
             _runtime_sid = str(getattr(ls.rctx, "session_id", "") or "").strip()
-            if _runtime_sid and _runtime_sid != compact_sid:
+            if _runtime_sid and _runtime_sid != compact_sid and not getattr(ls.rctx, 'child_session_id', ''):
                 _conv_store.invalidate_cache(_runtime_sid)
                 _branch_disk_msgs = _conv_store.load(_runtime_sid)
                 _disk_summary_ids = {
@@ -214,9 +183,9 @@ async def _check_and_compact(ctx: Any, ls: Any) -> TaskAction | None:
                     invalidate_stale_usage(_reloaded)
                     _sys_prefix = [m for m in ls.messages if isinstance(m, dict) and m.get("role") == "system"]
                     ls.messages[:] = _sys_prefix + _reloaded
-                    from engine.inference.message_assembly import rebuild_dynamic_context
+                    from engine.inference.message_assembly import rebuild_dynamic_context_async
                     from engine.inference.ai_step import _persist_dynamic_messages
-                    rebuild_dynamic_context(
+                    await rebuild_dynamic_context_async(
                         ls.messages, workspace_root=ls.rctx.workspace_root,
                         node=ls.node, runtime_cfg=ls.runtime_cfg, history=ls.messages,
                         instruction=str(getattr(ls.rctx, "user_text", "") or ""),
@@ -228,60 +197,36 @@ async def _check_and_compact(ctx: Any, ls: Any) -> TaskAction | None:
                     from engine.builtin.workspace_context import WorkspaceContext
                     await WorkspaceContext().handle(ctx)
                     _persist_dynamic_messages(ls)
-                    ls.last_prompt_tokens = None
+                    ls.last_prompt_tokens = usage = None
                     if not should_compact(ls.messages, ls.compact_threshold, None):
                         logger.info("skip compact: branch %s was already synced by a concurrent compaction", _runtime_sid)
                         return None
-            _stored_msgs = _conv_store.load(compact_sid)
-            _is_entry_branch = bool(
-                getattr(ls.rctx, "parent_session_id", "")
-                and not getattr(ls.rctx, "child_session_id", "")
-            )
-            _seg_source_msgs = (
-                _branch_disk_msgs
-                if (_is_entry_branch and _runtime_sid and _runtime_sid != compact_sid and _branch_disk_msgs)
-                else _stored_msgs
-            )
-            _seg_count = count_real_task_segments(_seg_source_msgs)
-            _snipped_stubs = sum(1 for m in _seg_source_msgs if is_snipped_message(m))
-            _min_segs = 2 if (_seg_source_msgs is not _stored_msgs) else (1 if _is_entry_branch else 2)
-            if _seg_count < _min_segs and _snipped_stubs == 0:
-                logger.info(
-                    "skip compact: only %d real task segments (min=%d, snipped=%d), not enough to compress",
-                    _seg_count, _min_segs, _snipped_stubs,
-                )
-                ls.compacted = True
-                return None
-    except Exception as _seg_err:
-        logger.warning("segment pre-check failed, proceeding with compact: %s", _seg_err)
+                else:
+                    stored = _branch_disk_msgs
+    except Exception as exc:
+        logger.warning('compact branch refresh failed: %s', exc)
+        return None
 
-    # [2026-10-26] Disabled L2 snip_compact: incremental 2-task snipping repeatedly
-    # mutates the head of conversation history every 1-2 turns, invalidating the entire
-    # 300k+ token Prefix KV Cache. Exceeding threshold_tokens now goes directly to
-    # system.compactor with hysteresis low-watermark compaction.
+    # Even a single segment can contain many completed tool steps.
     ls.compacted = True
     try:
-        # [2026-06-06] Why: automatic compact should keep its threshold, breaker,
-        # segment, and snip checks, but must not maintain a separate summary prompt
-        # builder. How: call the shared planner after all automatic pre-checks pass.
-        # Purpose: automatic compact dispatches the same input shape as manual and
-        # API compaction.
         plan = await prepare_compaction(
-            messages=ls.messages,
+            **compact_inputs(ls, stored),
+            usage_tokens=usage or 0,
             target_session_id=compact_sid,
             node_id=ls.node.id,
             keep_recent=ls.compact_keep_recent,
             threshold_tokens=ls.compact_threshold,
         )
-        if plan.reason.startswith("truncated:"):
-            try:
-                original_chars = int(plan.reason.split(":", 1)[1])
-            except (IndexError, ValueError):
-                original_chars = 0
-            await ls.rctx.emit_event("ptl_truncated", {
+        if plan.reason.startswith("batched:"):
+            # [fix 2026-12-21] Why: oversized input is now summarized in whole
+            # replaceable batches instead of truncating the head. How: report
+            # the batch marker without any legacy truncation event. Purpose:
+            # observers can distinguish safe batching from lost history.
+            await ls.rctx.emit_event("compact_batched", {
                 "node_id": ls.node.id,
                 "step": ctx.step,
-                "original_chars": original_chars,
+                "reason": plan.reason,
             })
         if plan.status == "dispatch":
             await ls.rctx.emit_event("compact_start", {"node_id": ls.node.id, "step": ctx.step})
@@ -289,7 +234,7 @@ async def _check_and_compact(ctx: Any, ls: Any) -> TaskAction | None:
             return TaskAction(
                 action=ACTION_DISPATCH,
                 node_id=ls.node.id,
-                target_node="system.compactor",
+                target_node=compact_node(plan.dispatch_input, cfg),
                 context_ref=ctx_ref,
                 dispatch_input=plan.dispatch_input,
             )
@@ -300,6 +245,15 @@ async def _check_and_compact(ctx: Any, ls: Any) -> TaskAction | None:
                 "step": ctx.step,
                 "error": plan.reason,
             })
+        elif plan.status == "skip" and plan.reason.startswith("too_large"):
+            # No model ran; an explicit caller budget is not a generation failure.
+            await ls.rctx.emit_event("compact_skipped", {
+                "node_id": ls.node.id,
+                "step": ctx.step,
+                "reason": plan.reason,
+            })
+        elif plan.status == "skip" and plan.reason:
+            logger.info("compact skipped for session %s: %s", compact_sid, plan.reason)
     except Exception as compact_error:
         # [AutoC 2026-05-13] Why: failures should trip the breaker for the session
         # we attempted to compact, not a temporary branch. How: record against

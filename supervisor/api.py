@@ -195,6 +195,8 @@ def _conversation_message_to_compact_dict(message: Any) -> dict[str, Any]:
         "role": str(raw.get("role") or "unknown"),
         "content": raw.get("content", ""),
     }
+    if raw.get('id'):
+        compact_message['id'] = raw['id']
     raw_meta = raw.get("_meta") if isinstance(raw.get("_meta"), dict) else raw.get("meta")
     meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
     source_task_id = str(raw.get("source_task_id") or "").strip()
@@ -2167,14 +2169,35 @@ def create_app(
             raise HTTPException(status_code=400, detail="keep_recent must be an integer")
         keep_recent = max(1, min(20, raw_keep_recent))
 
+        from clonoth_runtime import load_runtime_config, get_bool
+        from engine.compact import compact_node, record_compact_failure
+        from .task_router import commit_compact_locked
+        from engine.compact_flow import prepare_compaction
+        from engine.conversation_store import ConversationStore
+
+        def _compact_guard_response(route_sid: str, reason: str, active_task_id: str = "") -> dict[str, Any]:
+            # Manual requests bypass automatic cooldown, not session or concurrency checks.
+            payload: dict[str, Any] = {
+                "status": "skip",
+                "session_id": route_sid,
+                "task_id": "",
+                "keep_recent": keep_recent,
+                "reason": reason,
+            }
+            if active_task_id:
+                payload["active_task_id"] = active_task_id
+            return payload
+
         with st._lock:
             route_session_id = st._route_session_id_for_session_locked(session_id)
             if route_session_id not in st.sessions:
                 raise HTTPException(status_code=404, detail="session not found")
             session_generation = st._current_session_generation_locked(route_session_id) or 1
-
-        from engine.compact_flow import prepare_compaction
-        from engine.conversation_store import ConversationStore
+            active_compactor = st._find_active_compactor_for_target_locked(route_session_id)
+            if active_compactor is not None:
+                return _compact_guard_response(
+                    route_session_id, "compactor_active", str(active_compactor.task_id or ""),
+                )
 
         # [2026-06-06] Why: the API must not inject a synthetic inbound prompt to
         # make the engine call compact_context. How: read the durable session
@@ -2183,13 +2206,17 @@ def create_app(
         # automatic compact all use one planning implementation.
         store = ConversationStore(Path(st.workspace_root) / "data" / "conversations")
         messages = [_conversation_message_to_compact_dict(msg) for msg in store.load(route_session_id)]
+        cfg = load_runtime_config(st.workspace_root)
         plan = await prepare_compaction(
-            messages=messages,
+            messages=messages, workspace_root=st.workspace_root,
+            turn_enabled=get_bool(cfg, 'engine.turn_summary.enabled', True),
             target_session_id=route_session_id,
             node_id="api",
             keep_recent=keep_recent,
         )
         if plan.status != "dispatch":
+            if plan.status == 'failed':
+                record_compact_failure(route_session_id)
             return {
                 "status": plan.status,
                 "session_id": route_session_id,
@@ -2208,10 +2235,25 @@ def create_app(
         with st._lock:
             if route_session_id not in st.sessions:
                 raise HTTPException(status_code=404, detail="session not found")
-            session_generation = st._current_session_generation_locked(route_session_id) or session_generation or 1
-            child_session_id, _ = st.get_or_create_child_session(
-                route_session_id, "system.compactor", "", "fresh",
-            )
+            if (st._current_session_generation_locked(route_session_id) or 1) != session_generation:
+                return _compact_guard_response(route_session_id, 'session_changed')
+            # A competing request may have started a compactor during planning.
+            active_compactor = st._find_active_compactor_for_target_locked(route_session_id)
+            if active_compactor is not None:
+                return _compact_guard_response(
+                    route_session_id, "compactor_active", str(active_compactor.task_id or ""),
+                )
+            if dispatch_input.get('_compact_mode') == 'snip':
+                cr = commit_compact_locked(st, route_session_id, dispatch_input)
+                success = not cr.get('error')
+                status = 'done' if success else 'skip' if cr.get('skipped') else 'failed'
+                st.eventlog.append(session_id=route_session_id, component='supervisor',
+                                   type_='compact_skipped' if status == 'skip' else f'compact_{status}',
+                                   payload={'success': success, **cr})
+                return {'status': status, 'task_id': '', 'session_id': route_session_id,
+                        'keep_recent': keep_recent, 'reason': cr.get('error', ''), **cr}
+            node_id = compact_node(dispatch_input, cfg)
+            child_session_id, _ = st.get_or_create_child_session(route_session_id, node_id, '', 'fresh')
             dispatch_input["child_session_id"] = child_session_id
             dispatch_input["context_mode"] = "fresh"
             dispatch_input["use_context"] = False
@@ -2219,7 +2261,7 @@ def create_app(
                 session_id=route_session_id,
                 session_generation=session_generation,
                 kind=TaskKind.node,
-                node_id="system.compactor",
+                node_id=node_id,
                 input_data=dispatch_input,
                 continuation={},
                 source_inbound_seq=None,

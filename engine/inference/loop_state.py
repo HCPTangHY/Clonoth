@@ -168,6 +168,31 @@ def snapshot_messages(ls: _LoopState) -> list[dict[str, Any]]:
     return messages
 
 
+def compact_inputs(ls: _LoopState, stored=None) -> dict[str, Any]:
+    """Plan against the same rows that the supervisor will validate on resume.
+
+    Live tool calls need not carry their durable IDs, and the provider history
+    may omit control messages. Include persisted rows in the digest even if the
+    formatter omits them. Entry forks read their own tail, not the parent copy.
+    """
+    from clonoth_runtime import get_bool
+
+    cfg = getattr(ls, 'runtime_cfg', {}) or {}
+    task_id = getattr(ls.rctx, 'task_id', '')
+    child = getattr(ls.rctx, 'child_session_id', '')
+    store = getattr(ls.rctx, 'conversation_store', None)
+    durable = bool(child) or get_bool(cfg, 'engine.child_session.main_session_enabled', True)
+    messages = ls.messages
+    if durable and store is not None:
+        from engine.runner import _message_to_history_dict
+        if stored is None:
+            stored = store.load(child or ls.rctx.session_id)
+        messages = [_message_to_history_dict(m, current_task_id=task_id) for m in stored if m.role != 'system']
+    return dict(messages=messages, workspace_root=getattr(ls.rctx, 'workspace_root', None),
+                turn_enabled=durable and get_bool(cfg, 'engine.turn_summary.enabled', True),
+                active_task_id=task_id if durable else '')
+
+
 def _persist_ctx(ls: _LoopState, step_count: int) -> str:
     """便捷函数：持久化当前节点上下文快照。
 
@@ -183,6 +208,9 @@ def _persist_ctx(ls: _LoopState, step_count: int) -> str:
     同样由 _shadow_write 实时写入 data/conversations/{session_id}.jsonl，
     写 snapshot 是冗余的。flag 关闭时回退到旧行为。
     """
+    # A one-shot Dream must not fall back to a full snapshot in legacy mode.
+    if (getattr(ls.rctx, 'task_context', None) or {}).get('_dream_run') is True:
+        return ""
     # Child Session 模式：消息已实时写入 JSONL，不需要 snapshot
     child_sid = getattr(ls.rctx, 'child_session_id', '')
     if child_sid:

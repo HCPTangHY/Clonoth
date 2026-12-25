@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .resume_builder import _select_attachments
+from ..compact import compact_node, record_compact_failure
 from ..compact_flow import prepare_compaction
 from ..protocol import TaskAction, ACTION_ASK, ACTION_DISPATCH, ACTION_FINISH
 from .loop_state import _LoopState, _short, snapshot_messages
@@ -358,23 +359,24 @@ async def _handle_pseudo_compact(ls: _LoopState, pseudo_call, step: int) -> Task
         or ""
     ).strip()
 
+    from .loop_state import compact_inputs
+    # Explicit compact requests bypass automatic cooldown. The supervisor
+    # still coalesces concurrent dispatches for the same target session.
+
     try:
         await ls.rctx.emit_event("compact_start", {"node_id": ls.node.id, "step": step, "manual": True})
         plan = await prepare_compaction(
-            messages=ls.messages,
+            **compact_inputs(ls),
             target_session_id=target_session_id,
             node_id=ls.node.id,
             keep_recent=_manual_keep,
         )
-        if plan.reason.startswith("truncated:"):
-            try:
-                original_chars = int(plan.reason.split(":", 1)[1])
-            except (IndexError, ValueError):
-                original_chars = 0
-            await ls.rctx.emit_event("ptl_truncated", {
+        if plan.reason.startswith("batched:"):
+            await ls.rctx.emit_event("compact_batched", {
                 "node_id": ls.node.id,
                 "step": step,
-                "original_chars": original_chars,
+                "manual": True,
+                "reason": plan.reason,
             })
         if plan.status == "dispatch":
             _emit_pseudo_tool_result(ls, pseudo_call, "compacting...")
@@ -382,13 +384,22 @@ async def _handle_pseudo_compact(ls: _LoopState, pseudo_call, step: int) -> Task
             return TaskAction(
                 action=ACTION_DISPATCH,
                 node_id=ls.node.id,
-                target_node="system.compactor",
+                target_node=compact_node(plan.dispatch_input, getattr(ls, 'runtime_cfg', {})),
                 context_ref=ctx_ref,
                 dispatch_input=plan.dispatch_input,
             )
         if plan.status == "skip":
+            if plan.reason.startswith("too_large"):
+                await ls.rctx.emit_event("compact_skipped", {
+                    "node_id": ls.node.id,
+                    "step": step,
+                    "manual": True,
+                    "reason": plan.reason,
+                })
             _emit_pseudo_tool_result(ls, pseudo_call, f"skipped: {plan.reason or 'no compressible content'}")
         else:
+            if target_session_id:
+                record_compact_failure(target_session_id)
             await ls.rctx.emit_event("compact_failed", {
                 "node_id": ls.node.id,
                 "step": step,
@@ -396,6 +407,8 @@ async def _handle_pseudo_compact(ls: _LoopState, pseudo_call, step: int) -> Task
             })
             _emit_pseudo_tool_result(ls, pseudo_call, f"failed: {plan.reason}")
     except Exception as compact_err:
+        if target_session_id:
+            record_compact_failure(target_session_id)
         await ls.rctx.emit_event("compact_failed", {"node_id": ls.node.id, "step": step, "error": str(compact_err)})
         _emit_pseudo_tool_result(ls, pseudo_call, f"failed: {compact_err}")
     return None

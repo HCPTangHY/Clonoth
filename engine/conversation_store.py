@@ -84,6 +84,26 @@ class Message:
     # Host-only metadata; not assistant content or provider replay state.
     response_info: dict[str, Any] = field(default_factory=dict)
 
+    def user_prompt_text(self) -> str:
+        """Original user text only, without callbacks, summaries or attachment content."""
+        if (self.role != 'user' or self.message_type not in ('', MessageType.USER_INPUT)
+                or self.source_task_id == 'compact_summary' or self.ephemeral or is_dynamic_context(self)
+                or not isinstance(self.meta, dict) or self.meta.get('preempt')
+                or self.meta.get('child_session_id') or self.meta.get('child_task_id')):
+            return ''
+        text = self.content
+        if isinstance(text, list):
+            # build_multimodal_content puts the prompt first, followed by files and images.
+            if not text or not isinstance(text[0], dict) or text[0].get('type') != 'text':
+                return ''
+            text = text[0].get('text')
+            if isinstance(text, str):
+                text = text.partition('\n[Attached images: ')[0]
+        if not isinstance(text, str) or text.startswith(('[Attached file:', '[Attached images:',
+                '[Invalid image attachment:', '[Attachment unavailable', '[附件未迁移]', '[图片未迁移]')):
+            return ''
+        return text
+
     def to_dict(self) -> dict[str, Any]:
         """序列化为存储格式。仅包含非空字段以减小 JSONL 体积。"""
         # [AutoC 2026-06-01] Why: list content is already JSON-serializable and

@@ -329,7 +329,7 @@ class RestartRecovery:
                     (
                         t for t in tasks.values()
                         if t.caller_task_id == caller.task_id
-                        and str(t.node_id or "") == "system.compactor"
+                        and (t.input.get('_compact_dispatch') or t.node_id == 'system.compactor')
                         and t.status in {TaskStatus.pending, TaskStatus.running}
                     ),
                     None,

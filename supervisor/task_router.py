@@ -104,12 +104,14 @@ def _format_task_messages_for_turn_summary(messages: list[Any]) -> str:
     # 原因：system.turn_summarizer 从 ConversationStore 重新读取任务消息，旧数据中可能已有 finish tool_call/tool_result。
     # 做法：把 Message 转成与 LLM 历史一致的 dict 后复用控制流清洗，再拼接摘要输入。
     # 目的：摘要子任务只看到已交付文本和普通工具结果，不继续传播 finish 协议占位内容。
+    from engine.compact_budget import DEFAULT_TURN_LOG_LIMIT, fit_turn_log
     cleaned = sanitize_control_tool_history([
         _message_to_turn_summary_dict(message) for message in messages
         if not is_dynamic_context(message)
+        and (message.get('role') if isinstance(message, dict) else message.role) != 'system'
     ])
 
-    parts: list[str] = []
+    parts: list[tuple[str, str]] = []
     for msg in cleaned:
         content = msg.get("content") or ""
         if not isinstance(content, str):
@@ -137,18 +139,452 @@ def _format_task_messages_for_turn_summary(messages: list[Any]) -> str:
                     if isinstance(raw_args, dict):
                         _text = str(raw_args.get("text") or "").strip()
                         if _text:
-                            call_lines.append(f"[delivered via {name}] {_text[:3000]}")
+                            call_lines.append(f"[delivered via {name}] {_text}")
                             continue
                     call_lines.append(f"[used tool: {name}]")
                 elif name:
                     call_lines.append(f"[used tool: {name}]")
             if call_lines:
                 content = "\n".join(part for part in [content, *call_lines] if part)
-        if len(content) > 5000:
-            content = content[:5000] + "\n...[truncated]"
-        parts.append(f"<log_{msg.get('role', 'unknown')}>\n{content}\n</log_{msg.get('role', 'unknown')}>")
-    body = "\n\n".join(parts)
-    return f"=== COMPLETED TASK LOG (read-only, do NOT continue) ===\n\n{body}\n\n=== END OF LOG ==="
+        role = 'tool' if msg.get('message_type') in ('tool_result', 'tool_result_attachment') else msg.get('role', 'unknown')
+        parts.append((role, re.sub(r'<<<TOOL_CALL>>>.*?<<<END_TOOL_CALL>>>', '[tool call omitted]', content, flags=re.DOTALL)))
+    header = '=== COMPLETED TASK LOG (read-only, do NOT continue) ===\n\n'
+    footer = '\n\n=== END OF LOG ==='
+    return header + fit_turn_log(parts, DEFAULT_TURN_LOG_LIMIT - len(header) - len(footer)) + footer
+
+
+def _summary_text(task: Task, plan: dict[str, Any]) -> str:
+    from engine.compact import _format_compact_summary
+    body = (task.result or {}).get('result') or {}
+    text = str(body.get('text') or '').strip()
+    if plan.get('_compact_mode') == 'stage':
+        # Match the acceptance threshold of completed turn summaries.
+        return text if len(text) >= 50 else ''
+    return _format_compact_summary(text)
+
+
+def _compact_overflow(task: Task) -> bool:
+    action = task.result or {}
+    return 'compact_input_overflow' in str(action.get('error') or (action.get('result') or {}).get('error') or '')
+
+
+def _report_compact_failure(state, sid: str, detail: str) -> None:
+    from engine.compact import record_compact_failure
+    log.warning('compact failed for session %s: %s', sid, detail)
+    record_compact_failure(sid)
+    state.eventlog.append(
+        session_id=sid, component='supervisor', type_='system_notice',
+        payload={
+            'level': 'warning', 'title': '上下文压缩失败', 'subsystem': 'compact',
+            'text': f'{detail}。已记录失败次数，连续失败后将暂停自动压缩。',
+        },
+    )
+
+
+def commit_compact_locked(state, sid: str, plan: dict[str, Any], summary: str = '', caller: Task | None = None) -> dict[str, Any]:
+    """One guarded store operation for auto, tool and API compaction, including model-free L2."""
+    from engine.compact import record_compact_success
+    mode = plan.get('_compact_mode', 'full')
+    branch = caller if caller and caller.input.get('branch_session_id') else None
+    if not summary and mode != 'snip':
+        raise ValueError('empty compaction result')
+    try:
+        result = state._apply_compact_via_conv_store_locked(
+            sid, summary, keep_recent=int(plan.get('_compact_keep_recent', 6)),
+            threshold_tokens=int(plan.get('_compact_threshold_tokens') or 256000),
+            compress_count=int(plan.get('_compact_compress_count') or 0),
+            has_active_branch=branch is not None, caller_branch_task=branch,
+            boundary_id=str(plan.get('_compact_boundary_id') or ''),
+            boundary_fp=str(plan.get('_compact_boundary_fp') or ''),
+            range_digest=str(plan.get('_compact_range_digest') or ''), compact_input=plan,
+        )
+    except Exception:
+        log.exception('compact write failed for %s', sid)
+        result = {'before': 0, 'after': 0, 'error': 'compact_write_failed'}
+    result['compact_mode'] = mode
+    if not result.get('error') and result['after'] < result['before']:
+        record_compact_success(sid)
+    elif result.get('error') in {
+        'anchor_missing_or_range_changed', 'range_changed', 'segment_count_changed',
+        'span_task_anchor_missing', 'span_out_of_range',
+    }:
+        # A concurrent rewrite invalidated this plan. Replan without penalizing the model.
+        result['skipped'] = True
+    else:
+        error = result.setdefault('error', 'no_reduction')
+        detail = {'compact_write_failed': '压缩结果写入失败', 'no_reduction': '压缩后消息数量未减少'}.get(error, error)
+        _report_compact_failure(state, sid, detail)
+    return result
+
+
+def _callback_entry_node_locked(state, sid: str, origin_id: str, caller_node: str = "", *, work_id: str = "") -> str:
+    """Use the current binding, or a same-session source for this callback only."""
+    bound = state.sessions[sid].entry_node_id.strip()
+    if bound:
+        return bound
+    source = state.tasks.get(origin_id)
+    if source is not None:
+        if source.input.get("_system_task") or state._route_session_id_for_task_locked(source) != sid:
+            return ""
+        return (source.node_id or "").strip()
+    # A watched origin may survive a restart only in the execution snapshot.
+    runtime = getattr(state, "execution_runtime", None)
+    row = runtime._tasks.get(origin_id) if runtime else None
+    if row:
+        if row.get("is_system_task") or row.get("session_id") != sid:
+            return ""
+        return (row.get("node_id") or "").strip()
+    if work_id and origin_id:
+        work = state._async_tools.get(work_id)
+        if (work and work.get("task_id") == origin_id and work.get("session_id") == sid
+                and work.get("target_generation") == (state._current_session_generation_locked(sid) or 1)):
+            return (work.get("callback_node_id") or "").strip()
+        return ""
+    return caller_node.strip()
+
+
+# ---------------------------------------------------------------------------
+#  Exact compact write-back helpers (module level on purpose)
+#
+#  Why: 精确写回的每一步都要同时被 TaskRouterMixin 的真实例和测试里的
+#  SimpleNamespace（只绑定了少量 bound method）调用。How: 新增步骤全部写成
+#  模块级函数，self 只负责串联调用。Purpose: 不新增 self._xxx 方法，老测试
+#  （SimpleNamespace + types.MethodType）不用改。
+#
+#  契约（见 tests/test_compact_range_sync.py）：
+#  - host system 行（role == "system"，任务终结通知/错误/取消等）不是压缩对象：
+#    永远原样保留在原位，不进 span 索引空间、不参与 digest/锚点比较。
+#  - span / 索引一律表达在「非 system 视图」上；base_count 等游标仍是 raw 行数。
+# ---------------------------------------------------------------------------
+
+_COMPACT_SUMMARY_HEADER = (
+    "[Below is a structured summary of the previous conversation; "
+    "the original context has been compacted]"
+)
+_COMPACT_SNIP_HEADER = "[Task summary — original messages snipped]"
+
+
+def _compact_role(message: Any) -> str:
+    """Return the role of a stored Message or a history dict."""
+    if isinstance(message, dict):
+        return str(message.get("role") or "")
+    return str(getattr(message, "role", "") or "")
+
+
+def _compact_is_host_system(message: Any) -> bool:
+    """Return True for host-only rows (persisted notices, errors, cancellations).
+
+    Why: system rows are host metadata that is never replayed to the model and
+    never sent to the compactor. How: identify them by role. Purpose: every
+    compact rewrite preserves them verbatim, filters them out of digest/anchor
+    validation, and keeps base_count in raw row positions.
+    """
+    return _compact_role(message).strip().lower() == "system"
+
+
+def _compact_non_system(messages: list[Any]) -> list[Any]:
+    """Return the compression view of a raw row list (system rows removed)."""
+    return [m for m in messages if not _compact_is_host_system(m)]
+
+
+def _compact_removed_task_ids(rows: list[Any]) -> list[str]:
+    """Collect the task ids a replaced range stands for (P6.5 metadata)."""
+    from engine.compact import _message_meta, _source_task_id_from_message_like
+
+    tids: set[str] = set()
+    for row in rows:
+        tid = _source_task_id_from_message_like(row)
+        # compact_summary 不是真实 task，只继承它记过的 compressed_task_ids。
+        if tid and tid != "compact_summary":
+            tids.add(tid)
+        old = _message_meta(row).get("compressed_task_ids")
+        if isinstance(old, list):
+            tids.update(str(c) for c in old if c)
+    return list(tids)
+
+
+def _compact_plan_row(span: dict[str, Any]) -> Any:
+    """Materialize one replacement row (fresh id, so branches never share ids)."""
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from engine.conversation_store import Message, MessageType
+
+    return Message(
+        id=str(uuid4()),
+        role="user",
+        content=str(span.get("content") or ""),
+        message_type=str(span.get("message_type") or MessageType.SUMMARY),
+        created_at=datetime.now(timezone.utc).isoformat(),
+        source_task_id=str(span.get("source_task_id") or ""),
+        meta=dict(span.get("meta") or {}),
+    )
+
+
+def _compact_plan_rows(plan: Any, ns_msgs: list[Any]) -> list[Any] | None:
+    """Return the exact non-system rows a plan replaces, or None if out of range."""
+    spans = plan.get("spans") if isinstance(plan, dict) else None
+    if not isinstance(spans, list) or not spans:
+        return None
+    rows: list[Any] = []
+    prev_end = 0
+    for span in spans:
+        try:
+            start, end = int(span.get("start", -1)), int(span.get("end", -1))
+        except (TypeError, ValueError):
+            return None
+        if start < prev_end or end <= start or end > len(ns_msgs):
+            return None
+        rows.extend(ns_msgs[start:end])
+        prev_end = end
+    return rows
+
+
+def _compact_plan_matches(plan: Any, raw_msgs: list[Any]) -> bool:
+    """True when the plan still addresses the exact rows it was built from.
+
+    Why: parent, entry branch and child session must never receive a rewrite of
+    rows that changed after the plan was built. How: require the spans to fit
+    the non-system view and re-digest the whole non-system prefix the planner
+    anchored. Purpose: one immutable-range check for every target session.
+    """
+    from engine.compact import compact_range_digest
+
+    if not isinstance(plan, dict):
+        return False
+    ns_msgs = _compact_non_system(raw_msgs)
+    if _compact_plan_rows(plan, ns_msgs) is None:
+        return False
+    prefix_end = int(plan.get("prefix_end") or 0)
+    if prefix_end <= 0 or prefix_end > len(ns_msgs):
+        return False
+    digest = str(plan.get("digest") or "")
+    if digest and compact_range_digest(ns_msgs[:prefix_end]) != digest:
+        return False
+    return True
+
+
+def _compact_apply_plan(raw_msgs: list[Any], plan: dict[str, Any]) -> list[Any]:
+    """Rewrite raw rows exactly as the plan says, keeping host system rows.
+
+    Why: parent, entry branch and child session must receive the identical
+    rewrite. How: spans are half-open indices in the non-system view; unselected
+    gaps stay untouched, each span collapses into its replacement rows (plus the
+    preserved genuine user inputs when the span asks for them), and every
+    role="system" row is emitted where it already was. Purpose: one pure
+    function produces all three target histories.
+    """
+    from engine.compact_selection import is_genuine_user_input
+
+    spans = list(plan.get("spans") or [])
+    out: list[Any] = []
+    ns_index = 0
+    span_index = 0
+    for raw in raw_msgs:
+        if _compact_is_host_system(raw):
+            out.append(raw)
+            continue
+        while span_index < len(spans) and ns_index >= int(spans[span_index]["end"]):
+            span_index += 1
+        span = spans[span_index] if span_index < len(spans) else None
+        if span is not None and int(span["start"]) <= ns_index < int(span["end"]):
+            if ns_index == int(span["start"]):
+                for _ in range(int(span.get("rows", 1) or 0)):
+                    out.append(_compact_plan_row(span))
+            # Emit retained rows in place so a host notice cannot move past a follow-up.
+            if span.get('keep_users') and is_genuine_user_input(raw):
+                out.append(raw)
+        else:
+            out.append(raw)
+        ns_index += 1
+    return out
+
+
+def _compact_plan_from_removed(
+    removed_msgs: list[Any], ns_msgs: list[Any], summary: str, preserve_users: bool,
+) -> tuple[dict[str, Any] | None, str]:
+    """Build the default full-summary plan for an exact raw removed range.
+
+    Returns (plan, "") or (None, error_code). The summary row lands on the first
+    replaced run (as before); later runs, if any, are only dropped.
+    """
+    from engine.compact import compact_range_digest
+    from engine.conversation_store import MessageType
+
+    removed_ids = {id(m) for m in removed_msgs}
+    runs: list[list[int]] = []
+    start = -1
+    for index, message in enumerate(ns_msgs):
+        replaced = id(message) in removed_ids
+        if replaced and start < 0:
+            start = index
+        elif not replaced and start >= 0:
+            runs.append([start, index])
+            start = -1
+    if start >= 0:
+        runs.append([start, len(ns_msgs)])
+    replaced_rows = [m for m in ns_msgs if id(m) in removed_ids]
+    if not runs or not replaced_rows:
+        return None, "range_empty"
+    content = _COMPACT_SUMMARY_HEADER + "\n\n" + str(summary or "")
+    meta = {"compressed_task_ids": _compact_removed_task_ids(replaced_rows)}
+    plan_spans: list[dict[str, Any]] = []
+    for index, (run_start, run_end) in enumerate(runs):
+        plan_spans.append({
+            "start": run_start,
+            "end": run_end,
+            "rows": 1 if index == 0 else 0,
+            "content": content,
+            "message_type": MessageType.SUMMARY,
+            "source_task_id": "compact_summary",
+            "meta": dict(meta),
+            "keep_users": bool(preserve_users and index == 0),
+        })
+    prefix_end = max(run_end for _, run_end in runs)
+    return {
+        "spans": plan_spans,
+        "prefix_end": prefix_end,
+        "digest": compact_range_digest(ns_msgs[:prefix_end]),
+        "mode": "preserve_users" if preserve_users else "summary",
+    }, ""
+
+
+def _compact_plan_from_spans(
+    spans_raw: Any, mode: str, summary: str, ns_msgs: list[Any],
+    *, boundary_id: str = "", boundary_fp: str = "", range_digest: str = "",
+) -> tuple[dict[str, Any] | None, str]:
+    """Validate planner spans and build the exact L2 snip / L3 stage plan.
+
+    `_compact_spans` entries are [start, end, task_id, text], half-open indices
+    into the non-system view, ordered and non-overlapping. Fail safe: shape,
+    order, range, task anchors and the recorded range digest are all validated
+    before a single row is written. Returns (plan, "") or (None, error_code).
+    """
+    from engine.compact import (
+        _message_id_value,
+        _source_task_id_from_message_like,
+        compact_message_fingerprint,
+        compact_range_digest,
+    )
+    from engine.conversation_store import MessageType
+
+    if not isinstance(spans_raw, (list, tuple)) or not spans_raw:
+        return None, "spans_missing"
+    total = len(ns_msgs)
+    parsed: list[dict[str, Any]] = []
+    prev_end = 0
+    for item in spans_raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
+            return None, "span_malformed"
+        start, end, task_id, text = item
+        if (isinstance(start, bool) or isinstance(end, bool)
+                or not isinstance(start, int) or not isinstance(end, int)):
+            return None, "span_malformed"
+        if start < 0 or end <= start or end > total or start < prev_end:
+            return None, "span_out_of_range"
+        prev_end = end
+        parsed.append({
+            "start": start, "end": end,
+            "task_id": str(task_id or ""), "text": str(text or ""),
+        })
+    stage = mode == "stage"
+    last_index = len(parsed) - 1
+    for index, span in enumerate(parsed):
+        if span["text"]:
+            continue
+        if stage and index == last_index:
+            # 活跃任务的 stage span 不预生成文本：用本次传进来的 stage 摘要补上。
+            filled = str(summary or "")
+            if not filled.strip():
+                return None, "stage_summary_missing"
+            span["text"] = filled
+            continue
+        return None, "span_text_missing"
+    plan_spans: list[dict[str, Any]] = []
+    for index, span in enumerate(parsed):
+        rows = ns_msgs[span["start"]:span["end"]]
+        row_task_ids = [_source_task_id_from_message_like(row) for row in rows]
+        task_id = span["task_id"]
+        if task_id and task_id not in row_task_ids:
+            # 并发改写/插入会打乱索引：task 锚点对不上就整条拒绝。
+            return None, "span_task_anchor_missing"
+        if not task_id:
+            task_id = next(
+                (tid for tid in reversed(row_task_ids) if tid and tid != "compact_summary"), "",
+            )
+        plan_spans.append({
+            "start": span["start"],
+            "end": span["end"],
+            "rows": 1,
+            "content": _COMPACT_SNIP_HEADER + "\n" + span["text"],
+            "message_type": MessageType.SUMMARY,
+            "source_task_id": task_id,
+            "meta": {"compressed_task_ids": _compact_removed_task_ids(rows)},
+            "keep_users": bool(stage and index == last_index),
+        })
+    # 无锚点时 planner 仍会记下整段前缀的 digest：它就是本次替换的不变式。
+    prefix_end = max(span["end"] for span in parsed)
+    digest = compact_range_digest(ns_msgs[:prefix_end])
+    if range_digest and digest != range_digest:
+        return None, "range_changed"
+    boundary = ns_msgs[prefix_end - 1]
+    if boundary_id and _message_id_value(boundary) != boundary_id:
+        return None, "anchor_missing_or_range_changed"
+    if boundary_fp and compact_message_fingerprint(boundary) != boundary_fp:
+        return None, "anchor_missing_or_range_changed"
+    return {
+        "spans": plan_spans,
+        "prefix_end": prefix_end,
+        "digest": digest,
+        "mode": mode,
+    }, ""
+
+
+def _compact_branch_tail_for_prefix(
+    branch_msgs: list[Any], base_count: int, parent_msgs: list[Any], prefix_count: int,
+) -> list[Any]:
+    """Return the branch tail rows a partial running-task compact needs flushed.
+
+    Why: when the summarized prefix reaches into the entry branch tail, the old
+    "whole completed segments" rule cannot produce that exact range. How: require
+    the branch base to still match the parent prefix (concurrency guard), then
+    take tail rows up to and including the raw row that completes `prefix_count`
+    non-system rows. Purpose: the parent then holds exactly the prefix the
+    compactor saw, and base_count still advances by raw row count.
+    """
+    from engine.compact import compact_message_fingerprint
+
+    try:
+        prefix_count = int(prefix_count or 0)
+        base_count = int(base_count or 0)
+    except (TypeError, ValueError):
+        return []
+    if prefix_count <= 0 or base_count < 0:
+        return []
+    if len(branch_msgs) < base_count:
+        return []
+    parent_body = _compact_non_system(parent_msgs)
+    base_body = _compact_non_system(branch_msgs[:base_count])
+    parent_non_system = len(parent_body)
+    if prefix_count <= parent_non_system or len(base_body) != parent_non_system:
+        return []
+    for index, (base_row, parent_row) in enumerate(zip(base_body, parent_body)):
+        if compact_message_fingerprint(base_row) != compact_message_fingerprint(parent_row):
+            log.warning(
+                "compact branch pre-flush skipped: branch base differs from parent at row %d",
+                index,
+            )
+            return []
+    need = prefix_count - parent_non_system
+    tail: list[Any] = []
+    for row in branch_msgs[base_count:]:
+        tail.append(row)
+        if not _compact_is_host_system(row):
+            need -= 1
+            if need <= 0:
+                return tail
+    # 分支尾段凑不满规划前缀：不并任何行，让锚点校验把这次写回拒掉。
+    return []
 
 
 class TaskRouterMixin:
@@ -479,6 +915,18 @@ class TaskRouterMixin:
             task.input["_compact_threshold_tokens"] = int(
                 dispatch_input.get("_compact_threshold_tokens", 0) or 0
             )
+            # Exact write-back anchors: the planner records the last summarized
+            # message plus a digest of the whole summarized range so the result
+            # router never replaces concurrent additions or unhandled segments.
+            task.input["_compact_boundary_id"] = str(
+                dispatch_input.get("_compact_boundary_id") or ""
+            )
+            task.input["_compact_boundary_fp"] = str(
+                dispatch_input.get("_compact_boundary_fp") or ""
+            )
+            task.input["_compact_range_digest"] = str(
+                dispatch_input.get("_compact_range_digest") or ""
+            )
             # [AutoC 2026-05-13] Why: compactor results are applied after the
             # caller task is suspended, and caller.session_id may be an entry
             # branch. How: store the explicit parent-first target from engine,
@@ -511,6 +959,14 @@ class TaskRouterMixin:
                     task.input["_compact_coalesced"] = True
                     self._event_task_snapshot("task_suspended", task)
                     return
+
+            if dispatch_input.get('_compact_mode') == 'snip':
+                # The engine has yielded. No child or additional LLM request is needed.
+                cr = commit_compact_locked(self, compact_target_session_id, dispatch_input, caller=task)
+                self._resume_compact_parent_locked(
+                    task, str(action.get('context_ref') or ''), compact_result=cr, success=not cr.get('error'),
+                )
+                return
 
         created_child_ids: list[str] = []
         # [Fork/Merge 2026-05-17] Why: descendants of an entry branch should keep
@@ -603,6 +1059,10 @@ class TaskRouterMixin:
             _single_input: dict[str, Any] = {
                 "instruction": str(dispatch_input.get("instruction") or "").strip(),
             }
+            if compact_target_session_id:
+                # A coalesced caller must never apply its own range to another plan.
+                _single_input.update(dispatch_input)
+                _single_input['_system_task'] = True
             if route_parent_for_child:
                 # [Fork/Merge 2026-05-17] Why: a synchronous child task should be
                 # branch-local for merge semantics but parent-routed for events and
@@ -2026,7 +2486,7 @@ class TaskRouterMixin:
                     (
                         t for t in self.tasks.values()
                         if t.caller_task_id == other.task_id
-                        and str(t.node_id or "") == "system.compactor"
+                        and (t.input.get('_compact_dispatch') or t.node_id == 'system.compactor')
                     ),
                     None,
                 )
@@ -2044,7 +2504,7 @@ class TaskRouterMixin:
 
         for other in self.tasks.values():
             if (
-                str(other.node_id or "") == "system.compactor"
+                (other.input.get('_compact_dispatch') or other.node_id == 'system.compactor')
                 and other.status in (TaskStatus.pending, TaskStatus.running)
                 and str(other.input.get("_compact_apply_to_session_id") or "").strip() == target
             ):
@@ -2058,7 +2518,8 @@ class TaskRouterMixin:
             caller = self.tasks.get(caller_id)
             if caller and caller.input.get("_compact_dispatch_pending"):
                 return True
-        if str(task.node_id or "") == "system.compactor" and any(
+        is_compactor = task.input.get('_compact_dispatch') or task.node_id == 'system.compactor'
+        if is_compactor and any(
             t.status == TaskStatus.suspended
             and t.input.get("_compact_dispatch_pending")
             and t.waiting_for_task_id == task.task_id
@@ -2072,123 +2533,30 @@ class TaskRouterMixin:
         # standalone compact results are routed to ConversationStore instead of
         # falling through normal finish handling.
         apply_to_session_id = str(task.input.get("_compact_apply_to_session_id") or "").strip()
-        return bool(apply_to_session_id and str(task.node_id or "") == "system.compactor")
+        return bool(apply_to_session_id and is_compactor)
 
     def _apply_standalone_compact_result_locked(self, task: Task, target_session_id: str) -> None:
         """Apply an API-created compactor task directly to ConversationStore."""
-        from engine.compact import (
-            _format_compact_summary,
-            record_compact_failure,
-            record_compact_success,
-        )
-
-        payload: dict[str, Any] = {
-            "task_id": task.task_id,
-            "node_id": str(task.node_id or ""),
-            "success": False,
-        }
-        try:
-            keep_recent = int(task.input.get("_compact_keep_recent", 6))
-        except (TypeError, ValueError):
-            keep_recent = 6
-        try:
-            threshold_tokens = int(task.input.get("_compact_threshold_tokens", 0) or 256000)
-        except (TypeError, ValueError):
-            threshold_tokens = 256000
-
-        try:
-            act = str((task.result or {}).get("action") or "").strip()
-            if act == "finish":
-                result = (task.result or {}).get("result") or {}
-                raw_summary = str(result.get("text") or "").strip()
-                summary = _format_compact_summary(raw_summary)
-
-                if summary:
-                    # [2026-06-06] Why: standalone compact has no parent task to
-                    # resume, so task_router must apply the accepted summary here.
-                    # How: use the existing ConversationStore compaction helper with
-                    # the target session carried by task.input. Purpose: API compact
-                    # writes back through the same durable store path as dispatch compact.
-                    cr = self._apply_compact_via_conv_store_locked(
-                        target_session_id,
-                        summary,
-                        keep_recent=keep_recent,
-                        threshold_tokens=threshold_tokens,
-                    )
-                    payload.update(cr)
-                    payload["success"] = cr["after"] < cr["before"]
-                    record_compact_success(target_session_id)
-                    self.eventlog.append(
-                        session_id=target_session_id,
-                        component="supervisor",
-                        type_="compact_done",
-                        payload=payload,
-                    )
-                    self._resume_coalesced_compact_waiters_locked(
-                        task.task_id,
-                        target_session_id,
-                        compact_result=cr,
-                        success=bool(payload["success"]),
-                    )
-                    return
-
-                record_compact_failure(target_session_id)
-                emergency_summary = "[Context compaction summary generation failed; older messages were trimmed to restore service]"
-                try:
-                    # [2026-06-06] Why: invalid standalone summaries would otherwise
-                    # leave the API compact endpoint in the same retry loop as the
-                    # automatic path. How: reuse the existing emergency truncation
-                    # strategy with a fixed fallback summary. Purpose: old segments
-                    # can still be removed when the LLM output is unusable.
-                    cr = self._apply_compact_via_conv_store_locked(
-                        target_session_id,
-                        emergency_summary,
-                        keep_recent=keep_recent,
-                        threshold_tokens=threshold_tokens,
-                    )
-                    payload.update(cr)
-                    payload["success"] = cr["after"] < cr["before"]
-                    if payload["success"]:
-                        record_compact_success(target_session_id)
-                        self.eventlog.append(
-                            session_id=target_session_id,
-                            component="supervisor",
-                            type_="compact_done",
-                            payload=payload,
-                        )
-                        self._resume_coalesced_compact_waiters_locked(
-                            task.task_id,
-                            target_session_id,
-                            compact_result=cr,
-                            success=True,
-                        )
-                        return
-                except Exception as exc:
-                    payload["error"] = str(exc)
-                    log.warning("standalone compact emergency truncation failed: %s", exc)
-            else:
-                payload["error"] = f"unexpected compactor action: {act or 'empty'}"
-                # [2026-11-02] 审计修复：compactor 非 finish 终态也是压缩失败。
-                # Why: 旧实现只记 compact_failed 事件、不计 breaker，连续失败的
-                # 手动压缩会在同一个坏上下文上无限重试。How: 显式调用
-                # record_compact_failure，与 summary 为空/异常路径一致。Purpose:
-                # 压缩失败 → breaker 计数，成功后由 record_compact_success 清零。
-                record_compact_failure(target_session_id)
-        except Exception as exc:
+        from engine.compact import record_compact_failure
+        act = (task.result or {}).get('action')
+        summary = _summary_text(task, task.input) if act == 'finish' else ''
+        if summary:
+            cr = commit_compact_locked(self, target_session_id, task.input, summary)
+        elif _compact_overflow(task):
+            cr = {'skipped': True, 'error': 'compact_input_overflow'}
+        else:
             record_compact_failure(target_session_id)
-            payload["error"] = str(exc)
-            log.warning("standalone compact result apply failed: %s", exc)
+            cr = {'error': 'compactor returned an empty or rejected summary' if act == 'finish'
+                  else f'unexpected compactor action: {act or "empty"}'}
 
+        success = not cr.get('error')
         self.eventlog.append(
-            session_id=target_session_id,
-            component="supervisor",
-            type_="compact_failed",
-            payload=payload,
+            session_id=target_session_id, component='supervisor',
+            type_='compact_done' if success else 'compact_skipped' if cr.get('skipped') else 'compact_failed',
+            payload={'task_id': task.task_id, 'node_id': task.node_id, 'success': success, **cr},
         )
         self._resume_coalesced_compact_waiters_locked(
-            task.task_id,
-            target_session_id,
-            success=False,
+            task.task_id, target_session_id, compact_result=cr, success=success,
         )
 
     def _apply_compact_result_locked(self, task: Task) -> None:
@@ -2199,7 +2567,7 @@ class TaskRouterMixin:
           直接操作 data/conversations/{target}.jsonl，用 summary 消息替换中间部分。
         - 旧 snapshot 路径：flag 关闭时的主节点，沿用 caller.input.context_ref 读写。
         """
-        from engine.compact import _format_compact_summary, apply_compact_summary
+        from engine.compact import apply_compact_summary
         from engine.context_store import load_context_snapshot, write_context_snapshot
 
         caller_id = task.caller_task_id
@@ -2256,82 +2624,42 @@ class TaskRouterMixin:
             # 导致 compact 走旧 snapshot 路径，而 runner.py 已改为从 JSONL 读取——读写不一致。
             target_sid_for_conv = caller.session_id
 
-        if act == "finish":
-            result = (task.result or {}).get("result") or {}
-            raw_summary = str(result.get("text") or "").strip()
-            summary = _format_compact_summary(raw_summary)
+        try:
+            _caller_compress_count = int(caller.input.get("_compact_compress_count", 0) or 0)
+        except (TypeError, ValueError):
+            _caller_compress_count = 0
+        _caller_boundary_id = str(caller.input.get("_compact_boundary_id") or "")
+        _caller_boundary_fp = str(caller.input.get("_compact_boundary_fp") or "")
+        _caller_range_digest = str(caller.input.get("_compact_range_digest") or "")
 
-            # --- Circuit breaker + emergency truncation ---
-            # If summary was rejected (empty), record failure for circuit breaker
-            # AND perform emergency segment truncation to break the loop.
-            if not summary and target_sid_for_conv:
-                from engine.compact import record_compact_failure
-                _cb_sid = target_sid_for_conv
-                record_compact_failure(_cb_sid)
-                # Emergency truncation: even without a valid summary, force-remove
-                # old segments to break the compact loop.
-                _keep = int(caller.input.get("_compact_keep_recent", 6))
-                _threshold = int(caller.input.get("_compact_threshold_tokens", 0) or 256000)
-                _emergency_summary = (
-                    "[Context compaction summary generation failed; older messages were trimmed to restore service]"
+        if _compact_overflow(task):
+            cr = {'skipped': True, 'error': 'compact_input_overflow'}
+            self._resume_compact_parent_locked(caller, parent_ctx_ref, compact_result=cr, success=False)
+            self._resume_coalesced_compact_waiters_locked(task.task_id, target_sid_for_conv, compact_result=cr, success=False)
+            return
+
+        if act == 'finish':
+            plan = task.input if task.input.get('_compact_dispatch') else caller.input
+            summary = _summary_text(task, plan)
+
+            if not summary:
+                # Why: a failed/empty/rejected summary must not overwrite history
+                # with a fixed placeholder (that deleted old summaries and messages
+                # the model never summarized). How: fall through to the single
+                # failure exit below, which records the breaker once and resumes
+                # the parent as unsuccessful. Purpose: retry loop is broken by the
+                # breaker without fabricating history.
+                log.warning(
+                    "compact: rejected summary for session %s; leaving history untouched",
+                    target_sid_for_conv or caller.session_id,
                 )
-                try:
-                    cr = self._apply_compact_via_conv_store_locked(
-                        target_sid_for_conv, _emergency_summary,
-                        keep_recent=_keep,
-                        threshold_tokens=_threshold,
-                        compress_count=int(caller.input.get("_compact_compress_count", 0) or 0),
-                        has_active_branch=bool(str(caller.input.get("branch_session_id") or "").strip()),
-                        caller_branch_task=caller if str(caller.input.get("branch_session_id") or "").strip() else None,
-                    )
-                    if cr["after"] < cr["before"]:
-                        log.warning(
-                            "compact: emergency truncation applied (summary rejected), "
-                            "before=%d after=%d", cr["before"], cr["after"],
-                        )
-                        self._resume_compact_parent_locked(
-                            caller, parent_ctx_ref,
-                            compact_result=cr, success=True,
-                        )
-                        self._resume_coalesced_compact_waiters_locked(
-                            task.task_id, target_sid_for_conv,
-                            compact_result=cr, success=True,
-                        )
-                        return
-                except Exception as _et:
-                    log.warning("compact: emergency truncation failed: %s", _et)
-                # If emergency truncation didn't help, fall through to failure path
 
             if summary and target_sid_for_conv:
-                # ---- ConversationStore 路径 ----
-                cr = self._apply_compact_via_conv_store_locked(
-                    target_sid_for_conv, summary,
-                    keep_recent=int(caller.input.get("_compact_keep_recent", 6)),
-                    threshold_tokens=int(caller.input.get("_compact_threshold_tokens", 0) or 256000),
-                    compress_count=int(caller.input.get("_compact_compress_count", 0) or 0),
-                    has_active_branch=bool(str(caller.input.get("branch_session_id") or "").strip()),
-                    caller_branch_task=caller if str(caller.input.get("branch_session_id") or "").strip() else None,
-                )
-                if cr["after"] < cr["before"]:
-                    self._resume_compact_parent_locked(
-                        caller, parent_ctx_ref,
-                        compact_result=cr, success=True,
-                    )
-                    self._resume_coalesced_compact_waiters_locked(
-                        task.task_id, target_sid_for_conv,
-                        compact_result=cr, success=True,
-                    )
-                    return
-                # before == after：消息未减少，计入熔断器防止同会话循环重试
-                from engine.compact import record_compact_failure
-                record_compact_failure(target_sid_for_conv)
-                self._resume_compact_parent_locked(
-                    caller, parent_ctx_ref,
-                    compact_result=cr, success=False,
-                )
+                cr = commit_compact_locked(self, target_sid_for_conv, plan, summary, caller)
+                success = not cr.get('error')
+                self._resume_compact_parent_locked(caller, parent_ctx_ref, compact_result=cr, success=success)
                 self._resume_coalesced_compact_waiters_locked(
-                    task.task_id, target_sid_for_conv,
-                    compact_result=cr, success=False,
+                    task.task_id, target_sid_for_conv, compact_result=cr, success=success,
                 )
                 return
 
@@ -2344,6 +2672,10 @@ class TaskRouterMixin:
                     compressed = apply_compact_summary(
                         old_messages, summary, keep_recent=keep_recent,
                         threshold_tokens=int(caller.input.get("_compact_threshold_tokens", 0) or 256000),
+                        compress_count=_caller_compress_count,
+                        boundary_id=_caller_boundary_id,
+                        boundary_fp=_caller_boundary_fp,
+                        range_digest=_caller_range_digest,
                     )
                     if len(compressed) < len(old_messages):
                         snapshot["messages"] = compressed
@@ -2361,23 +2693,8 @@ class TaskRouterMixin:
         # 失败路径：记录错误、发通知、恢复父 task
         _fail_sid = target_sid_for_conv or caller.session_id
         _fail_act = act or "unknown"
-        log.warning(
-            "compact failed for session %s: compactor returned action=%s",
-            _fail_sid, _fail_act,
-        )
-        from engine.compact import record_compact_failure as _rcf
-        _rcf(_fail_sid)
-        self.eventlog.append(
-            session_id=_fail_sid,
-            component="supervisor",
-            type_="system_notice",
-            payload={
-                "level": "warning",
-                "title": "上下文压缩失败",
-                "text": f"压缩节点返回 {_fail_act}，将在下次对话时重试。",
-                "subsystem": "compact",
-            },
-        )
+        _fail_detail = "摘要为空或被拒绝" if act == "finish" else f"压缩节点返回 {_fail_act}"
+        _report_compact_failure(self, _fail_sid, _fail_detail)
         self._resume_compact_parent_locked(
             caller, parent_ctx_ref, success=False,
         )
@@ -2391,34 +2708,64 @@ class TaskRouterMixin:
         compress_count: int = 0,
         has_active_branch: bool = False,
         caller_branch_task: Task | None = None,
-    ) -> dict[str, int]:
+        boundary_id: str = "",
+        boundary_fp: str = "",
+        range_digest: str = "",
+        compact_input: dict | None = None,
+    ) -> dict[str, Any]:
         """Step 2（2026-04-16）：在 ConversationStore 层面执行压缩。
 
-        读取 target session 的 JSONL，用 summary 消息替换旧 task segment，保留
-        最近 keep_recent 个完整 task segment。与 engine.compact.apply_compact_summary
-        的策略一致，但直接操作 Message 对象而非 dict。
+        读取 target session 的 JSONL，用 summary 消息替换被摘要的旧消息范围。
+        有锚点（boundary_id/boundary_fp）时严格只替换到“最后一条被摘要消息”，
+        锚点后的未处理段、并发新增、分支尾段全部保留；没有锚点的旧调用沿用
+        keep_recent/compress_count 按完整 task segment 替换以保持兼容。
 
-        注意 ConversationStore 里没有 system 消息（system prompt 每轮由 ai_step
-        的 assemble_initial_messages 重建），所以无需处理 prefix/inner system。
+        [2026-12-24] host system 行（role == "system"，任务终结通知/错误/取消等）不是压缩对象：
+        它们不进摘要、不进 span 索引空间、不参与锚点/digest 校验，原样保留在原位；
+        base_count 等游标仍按 raw 行数推进。所有改写都走模块级 `_compact_*` helper。
+
+        compact_input: 规划器 dispatch dict（可选，旧调用不传）。识别的键：
+          _compact_mode（"full" 默认 | "snip" | "stage"）、_compact_spans、
+          _compact_preserve_users、_compact_prefix_count；锚点三件套在显式参数
+          为空时也从此处回退读取。契约见 tests/test_compact_range_sync.py。
 
         Returns: dict with keys: before, after, total_segments, kept_segments, compressed_segments
         """
-        from uuid import uuid4
-        from datetime import datetime, timezone
-        from engine.conversation_store import ConversationStore, Message, MessageType
+        from engine.conversation_store import ConversationStore, MessageType
         from engine.compact import (
+            compact_range_digest,
             compute_effective_keep_recent,
-            estimate_message_tokens,
             invalidate_stale_usage,
             is_snipped_message,
+            locate_compact_anchor_index,
             split_task_segments,
         )
 
         store = ConversationStore(self.workspace_root / "data" / "conversations")
+
+        # [2026-12-24] 规划器 dispatch dict（可选）。_compact_mode 里的 "full" 走默认
+        # 锚点路径（可带 preserve_users），"snip"/"stage" 走 span 改写。
+        _cmp = compact_input if isinstance(compact_input, dict) else {}
+        _mode = str(_cmp.get("_compact_mode") or "").strip().lower()
+        if _mode not in ("snip", "stage"):
+            _mode = ""
+        _preserve_users = bool(_cmp.get("_compact_preserve_users"))
+        _spans_raw = _cmp.get("_compact_spans")
+        try:
+            _prefix_count = max(int(_cmp.get("_compact_prefix_count") or 0), 0)
+        except (TypeError, ValueError):
+            _prefix_count = 0
+        _boundary_id = str(boundary_id or _cmp.get("_compact_boundary_id") or "")
+        _boundary_fp = str(boundary_fp or _cmp.get("_compact_boundary_fp") or "")
+        _range_digest = str(range_digest or _cmp.get("_compact_range_digest") or "")
+
+        _parent_msgs = list(store.load(target_session_id))
         # 若触发压缩的是活跃入口分支，且该分支尾部已经累积了多个完整的对话段（如多轮 preempt 追问），
         # 先把分支尾部已完成的旧段（除最后一个当前活跃段外）并入父会话待压缩消息列表，
         # 并在确认压缩生效（after < before）落盘时同步推进分支 base_count，
         # 使父会话能够连同这些已完成段一并压缩，防止长程分支因内容滞留在 branch_tail 而无法压缩。
+        # [2026-12-24] 规划前缀伸进了分支尾段（部分当前任务）时改用精确 pre-flush：
+        # 只并到“凑满 _compact_prefix_count 条非 system 行”的那个 raw 行为止。
         _flushed: list[Any] = []
         _b_base = 0
         if caller_branch_task is not None and isinstance(getattr(caller_branch_task, "input", None), dict):
@@ -2428,125 +2775,134 @@ class TaskRouterMixin:
                 try:
                     _b_base = max(0, int(caller_branch_task.input.get("base_count") or 0))
                     _b_msgs = list(store.load(_b_sid))
-                    if len(_b_msgs) > _b_base:
+                    if _prefix_count > 0:
+                        _flushed = _compact_branch_tail_for_prefix(
+                            _b_msgs, _b_base, _parent_msgs, _prefix_count,
+                        )
+                    elif _mode and _spans_raw is not None:
+                        # span 改写是精确的：没有 prefix_count 就不搬分支尾段。
+                        _flushed = []
+                    elif len(_b_msgs) > _b_base:
                         _b_tail = _b_msgs[_b_base:]
                         _, _tail_segs = split_task_segments(_b_tail)
                         if len(_tail_segs) > 1:
-                            _flushed = [m for seg in _tail_segs[:-1] for m in seg]
+                            last = _tail_segs[-2][-1]
+                            _flushed = _b_tail[:next(i for i, row in enumerate(_b_tail) if row is last) + 1]
                 except Exception as _flush_err:
                     log.warning("compact branch pre-flush failed for %s: %s", _b_sid, _flush_err)
 
-        msgs = list(store.load(target_session_id))
+        msgs = list(_parent_msgs)
         if _flushed:
             msgs.extend(_flushed)
         before = len(msgs)
 
         prefix_msgs, segments = split_task_segments(msgs)
         snipped_in_prefix = sum(1 for m in prefix_msgs if is_snipped_message(m))
+        # 压缩视图：system 行不参与 span 索引、摘要与锚点/digest 校验。
+        ns_msgs = _compact_non_system(msgs)
 
-        # When caller planned compaction on an entry branch, ls.messages contained
-        # branch-local segment(s) not yet merged into target_session_id (parent).
-        # Prefer explicit compress_count (exact number of leading segments summarized);
-        # otherwise, if target_session_id has fewer segments than keep_recent because
-        # the newest segment lives on the active branch, clamp keep_recent so the
-        # summarized leading segment(s) are actually replaced.
-        min_keep = 0 if has_active_branch else 1
-        if compress_count > 0 and len(segments) >= compress_count:
-            keep_recent = max(min_keep, len(segments) - compress_count)
-        else:
-            keep_recent = compute_effective_keep_recent(
-                segments,
-                keep_recent=max(keep_recent, 1),
-                threshold_tokens=threshold_tokens,
-                prefix_msgs=prefix_msgs,
-            )
-            if len(segments) <= keep_recent and snipped_in_prefix == 0:
-                if has_active_branch and len(segments) >= 1:
-                    keep_recent = max(min_keep, len(segments) - 1)
-                elif len(segments) > 1:
-                    keep_recent = len(segments) - 1
-        if len(segments) <= keep_recent and snipped_in_prefix == 0:
-            return {"before": before, "after": before, "total_segments": len(segments), "kept_segments": len(segments), "compressed_segments": 0}
-
-        kept_segments = segments[-keep_recent:] if keep_recent > 0 else []
-        to_remove_segments = segments[:-keep_recent] if keep_recent > 0 else list(segments)
-
-        to_keep: list[Any] = []
-        for seg in kept_segments:
-            to_keep.extend(seg)
-        invalidate_stale_usage(to_keep)
-
-        to_remove: list[Any] = list(prefix_msgs)  # old summaries and snipped stubs are always replaced
-        for seg in to_remove_segments:
-            to_remove.extend(seg)
-
-        # P6.5 Metadata Preservation: 收集被压缩掉的消息所属的 source_task_id，
-        # 存入 summary 消息的 meta 中。L2 snip_history 据此判断哪些 task 已被
-        # LLM 压缩过，避免因 ID 丢失而反复 fall through 到 LLM compact。
-        # [2026-04-26] 累积继承：旧 compact_summary 被再次压缩时，
-        # 继承其 meta.compressed_task_ids，防止历史 ID 丢失。
-        # [AutoC 2026-05-13] Why: metadata must describe removed task segments,
-        # not an arbitrary message prefix. How: iterate over to_remove from the
-        # segment split above and access Message fields by attribute. Purpose:
-        # keep compressed_task_ids accurate after task-granular retention.
-        _ctid_set: set[str] = set()
-        for _rm in to_remove:
-            _rm_meta = _rm.meta if isinstance(getattr(_rm, "meta", None), dict) else {}
-            # [2026-05-17] Why: compact_summary is not a real task id and should
-            # not be recorded as a compressed task. How: inherit its historical
-            # compressed_task_ids but skip the compact_summary source id itself.
-            # Purpose: L2 snip metadata remains about real tasks only.
-            _rm_tid = str(_rm_meta.get("source_task_id", "") or getattr(_rm, "source_task_id", "") or "")
-            if _rm_tid and _rm_tid != "compact_summary":
-                _ctid_set.add(_rm_tid)
-            _old_ctids = _rm_meta.get("compressed_task_ids")
-            if isinstance(_old_ctids, list):
-                for _ctid in _old_ctids:
-                    if _ctid:
-                        _ctid_set.add(str(_ctid))
-        compressed_task_ids = list(_ctid_set)
-
-        summary_msg = Message(
-            id=str(uuid4()),
-            role="user",
-            content="[Below is a structured summary of the previous conversation; the original context has been compacted]\n\n" + summary,
-            message_type=MessageType.SUMMARY,
-            created_at=datetime.now(timezone.utc).isoformat(),
-            source_task_id="compact_summary",
-            meta={"compressed_task_ids": compressed_task_ids},
-        )
-        new_messages = [summary_msg] + to_keep
-
-        # --- Progressive keep_recent reduction ---
-        # If the compressed result still exceeds the token threshold,
-        # drop older kept segments one at a time until we fit or reach 0.
-        # Estimate tokens as total chars / 3 (mixed CJK/English).
-        _threshold = threshold_tokens
-        _kept_budget = max(32_000, int(_threshold * 0.55) - 48_000) if _threshold > 0 else 0
         try:
-            _total_tokens = sum(estimate_message_tokens(m) for m in new_messages)
-            while keep_recent > min_keep and _kept_budget > 0 and _total_tokens > _kept_budget:
-                keep_recent -= 1
-                kept_segments = segments[-keep_recent:] if keep_recent > 0 else []
-                to_keep = []
-                for seg in kept_segments:
-                    to_keep.extend(seg)
-                invalidate_stale_usage(to_keep)
-                new_messages = [summary_msg] + to_keep
-                _total_tokens = sum(estimate_message_tokens(m) for m in new_messages)
-                log.info(
-                    "conv_store compact: still over budget (%d > %d), reduced keep_recent to %d",
-                    _total_tokens, _kept_budget, keep_recent,
-                )
-        except Exception:
-            pass  # safety net: never break compact flow
+            _compress_count = max(int(compress_count or 0), 0)
+        except (TypeError, ValueError):
+            _compress_count = 0
+        has_anchor = bool(_boundary_id or _boundary_fp)
 
+        def _refuse(error: str) -> dict[str, Any]:
+            log.warning(
+                "conv_store compact: %s for %s; refusing write-back",
+                error, target_session_id,
+            )
+            return {
+                "before": before, "after": before,
+                "total_segments": len(segments), "kept_segments": len(segments),
+                "compressed_segments": 0,
+                "error": error,
+            }
+
+        plan: dict[str, Any] | None = None
+        removed: list[Any] = []
+        if _mode:
+            # L2 snip / L3 stage：span 列表定义精确替换，未选中的 gap 原样保留。
+            plan, _plan_err = _compact_plan_from_spans(
+                _spans_raw, _mode, summary, ns_msgs,
+                boundary_id=_boundary_id, boundary_fp=_boundary_fp,
+                range_digest=_range_digest,
+            )
+            if plan is None:
+                return _refuse(_plan_err or "spans_invalid")
+        elif has_anchor:
+            # Why: only replace the exact range that was sent to the summarizer.
+            # How: locate the last summarized message and validate the whole
+            # range digest recorded at dispatch time. Purpose: concurrent new
+            # summaries, appended messages and kept segments stay untouched.
+            anchor_idx = locate_compact_anchor_index(
+                msgs,
+                boundary_id=_boundary_id,
+                boundary_fp=_boundary_fp,
+                range_digest=_range_digest,
+            )
+            if anchor_idx is None:
+                return _refuse("anchor_missing_or_range_changed")
+            removed = list(msgs[: anchor_idx + 1])
+        else:
+            # Legacy/no-anchor path: keep the historical segment policy so older
+            # callers and tests stay compatible, but never shrink kept segments
+            # after summarization (that dropped content the model never saw).
+            min_keep = 0 if has_active_branch else 1
+            if _compress_count > 0:
+                if len(segments) < _compress_count:
+                    log.warning(
+                        "conv_store compact: compress_count=%d exceeds %d stored segments for %s; refusing",
+                        _compress_count, len(segments), target_session_id,
+                    )
+                    return _refuse("segment_count_changed")
+                keep_recent = max(min_keep, len(segments) - _compress_count)
+            else:
+                keep_recent = compute_effective_keep_recent(
+                    segments,
+                    keep_recent=max(keep_recent, 1),
+                    threshold_tokens=threshold_tokens,
+                    prefix_msgs=prefix_msgs,
+                )
+                if len(segments) <= keep_recent and snipped_in_prefix == 0:
+                    if has_active_branch and len(segments) >= 1:
+                        keep_recent = max(min_keep, len(segments) - 1)
+                    elif len(segments) > 1:
+                        keep_recent = len(segments) - 1
+            if len(segments) <= keep_recent and snipped_in_prefix == 0:
+                return {"before": before, "after": before, "total_segments": len(segments), "kept_segments": len(segments), "compressed_segments": 0}
+
+            to_remove_segments = segments[:-keep_recent] if keep_recent > 0 else list(segments)
+            removed_obj_ids = {id(m) for m in prefix_msgs}
+            for seg in to_remove_segments:
+                removed_obj_ids.update(id(m) for m in seg)
+            removed = [m for m in msgs if id(m) in removed_obj_ids]
+            # 只校验压缩视图（非 system 行）：通知插入不该让写回失败。
+            if _range_digest and compact_range_digest(_compact_non_system(removed)) != _range_digest:
+                return _refuse("range_changed")
+
+        if plan is None:
+            # 默认 full-summary 模式：被替换范围 -> 一段结构化摘要（可附带保留的真实用户输入）。
+            # P6.5 Metadata Preservation: 被压缩掉的消息所属 task id（含继承来的
+            # compressed_task_ids）写进摘要 meta，L2 才能据此判断哪些 task 已压过。
+            plan, _plan_err = _compact_plan_from_removed(
+                removed, ns_msgs, summary, _preserve_users,
+            )
+            if plan is None:
+                return _refuse(_plan_err or "range_empty")
+
+        if _prefix_count and plan['prefix_end'] != _prefix_count:
+            return _refuse('range_changed')
+        new_messages = _compact_apply_plan(msgs, plan)
+        _original_ids = {id(m) for m in msgs}
+        kept = [m for m in new_messages if id(m) in _original_ids]
         after = len(new_messages)
+        _, kept_segments_after = split_task_segments(new_messages)
         result = {
             "before": before, "after": after,
             "total_segments": len(segments),
-            "kept_segments": len(kept_segments),
-            "compressed_segments": len(segments) - len(kept_segments),
+            "kept_segments": len(kept_segments_after),
+            "compressed_segments": max(0, len(segments) - len(kept_segments_after)),
         }
         if after >= before:
             # [2026-05-17] Why: callers treat after==before as an unsuccessful
@@ -2556,6 +2912,7 @@ class TaskRouterMixin:
             # Purpose: avoid no-op rewrites and prevent compact retry loops.
             return result
 
+        invalidate_stale_usage(kept)
         store.replace_all(target_session_id, new_messages)
         # [2026-11-02] 审计修复：分支游标必须在父会话写盘成功之后才能推进。
         # Why: 旧实现先改 caller_branch_task.input[base_count]，replace_all 抛错时
@@ -2576,7 +2933,23 @@ class TaskRouterMixin:
         # uncompressed copy. How: after the parent rewrite succeeds, mirror a
         # simplified prefix compaction into active branch sessions. Purpose:
         # branch histories stay bounded while preserving branch-local tails.
-        self._sync_compact_to_branches(target_session_id, summary_msg, to_keep)
+        # 同一个 plan 原样套到入口分支和子会话上：它们自己的通知和尾段都保留。
+        summary_msg = next(
+            (m for m in new_messages
+             if getattr(m, "message_type", "") == MessageType.SUMMARY
+             and getattr(m, "source_task_id", "") == "compact_summary"),
+            None,
+        )
+        self._sync_compact_to_branches(
+            target_session_id,
+            summary_msg,
+            kept,
+            boundary_id=_boundary_id,
+            boundary_fp=_boundary_fp,
+            range_digest=_range_digest,
+            has_anchor=has_anchor,
+            plan=plan,
+        )
         return result
 
     def _clone_compact_summary_message(self, summary_msg: Any) -> Any:
@@ -2602,6 +2975,11 @@ class TaskRouterMixin:
 
     def _sync_compact_to_branches(
         self, target_session_id: str, summary_msg: Any, to_keep: list[Any],
+        boundary_id: str = "",
+        boundary_fp: str = "",
+        range_digest: str = "",
+        has_anchor: bool = False,
+        plan: dict[str, Any] | None = None,
     ) -> None:
         """Synchronize a successful parent compact into active branch sessions."""
         # [AutoC 2026-05-13] Why: already-forked branch sessions keep the old
@@ -2648,6 +3026,11 @@ class TaskRouterMixin:
                 base_count=int(info.get("base_count") or 0),
                 tasks=list(info.get("tasks") or []),
                 to_keep=to_keep,
+                boundary_id=boundary_id,
+                boundary_fp=boundary_fp,
+                range_digest=range_digest,
+                has_anchor=has_anchor,
+                plan=plan,
             )
 
         for child_sid in child_sessions:
@@ -2656,6 +3039,11 @@ class TaskRouterMixin:
                 child_sid,
                 summary_msg,
                 keep_recent=keep_recent,
+                boundary_id=boundary_id,
+                boundary_fp=boundary_fp,
+                range_digest=range_digest,
+                has_anchor=has_anchor,
+                plan=plan,
             )
 
     def _sync_entry_branch_compact_locked(
@@ -2668,6 +3056,11 @@ class TaskRouterMixin:
         base_count: int,
         tasks: list[Task],
         to_keep: list[Any] | None = None,
+        boundary_id: str = "",
+        boundary_fp: str = "",
+        range_digest: str = "",
+        has_anchor: bool = False,
+        plan: dict[str, Any] | None = None,
     ) -> None:
         """Compact the forked parent prefix of one active entry branch."""
         # [AutoC 2026-05-13] Why: entry branch merge uses base_count to append only
@@ -2675,7 +3068,7 @@ class TaskRouterMixin:
         # forked prefix with summary + recent prefix messages, then update base_count
         # on active tasks. Purpose: branch sync cannot lose or duplicate the branch
         # tail during final merge.
-        from engine.compact import invalidate_stale_usage
+        from engine.compact import invalidate_stale_usage, locate_compact_anchor_index
         branch = str(branch_session_id or "").strip()
         if not branch or base_count < 0:
             return
@@ -2689,21 +3082,59 @@ class TaskRouterMixin:
                     len(branch_msgs),
                 )
                 return
+            if has_anchor:
+                # Protect concurrent branch history: only sync when the exact
+                # summarized boundary exists inside the forked prefix being
+                # replaced. Otherwise skip (branch keeps its own uncompressed
+                # copy) instead of guessing and dropping branch-local rows.
+                anchor_idx = locate_compact_anchor_index(
+                    branch_msgs,
+                    boundary_id=boundary_id,
+                    boundary_fp=boundary_fp,
+                    range_digest=range_digest,
+                )
+                if anchor_idx is None or anchor_idx >= base_count:
+                    log.warning(
+                        "compact branch sync skipped for %s: boundary anchor missing or outside replaced prefix",
+                        branch,
+                    )
+                    return
             branch_prefix = branch_msgs[:base_count]
             branch_tail = branch_msgs[base_count:]
-            if to_keep is not None:
-                prefix_keep = list(to_keep)
+            if plan is not None:
+                # [2026-12-24] 同一个 plan 原样套在这个 session 自己的行上：
+                # 只有被摘要的前缀被改写，分支自己的通知和尾段原样保留。
+                if int(plan.get("prefix_end") or 0) > len(_compact_non_system(branch_prefix)):
+                    log.warning(
+                        "compact branch sync skipped for %s: summarized range extends past the flushed base",
+                        branch,
+                    )
+                    return
+                if not _compact_plan_matches(plan, branch_msgs):
+                    log.warning(
+                        "compact branch sync skipped for %s: summarized range changed since parent compact",
+                        branch,
+                    )
+                    return
+                # base_count already includes the flushed raw rows. Previous
+                # summaries have different IDs in each session, so matching by
+                # parent ID would move them into the tail on a second pass.
+                new_base = _compact_apply_plan(branch_prefix, plan)
+                invalidate_stale_usage(new_base)
             else:
-                prefix_keep = branch_prefix[-keep_recent:] if keep_recent > 0 else []
-            invalidate_stale_usage(prefix_keep)
+                if to_keep is not None:
+                    prefix_keep = list(to_keep)
+                else:
+                    prefix_keep = branch_prefix[-keep_recent:] if keep_recent > 0 else []
+                invalidate_stale_usage(prefix_keep)
+                new_base = [self._clone_compact_summary_message(summary_msg)] + prefix_keep
             invalidate_stale_usage(branch_tail)
-            branch_summary = self._clone_compact_summary_message(summary_msg)
-            new_base = [branch_summary] + prefix_keep
             store.replace_all(branch, new_base + branch_tail)
+            base_last_id = str(getattr(new_base[-1], "id", "") or "") if new_base else ""
             for task in tasks:
                 task.input.setdefault("orig_base_last_id", str(task.input.get("base_last_id") or ""))
                 task.input["base_count"] = len(new_base)
-                task.input["base_last_id"] = getattr(prefix_keep[-1], "id", "") if prefix_keep else branch_summary.id
+                task.input["base_last_id"] = base_last_id
                 task.updated_at = _now()
             log.info(
                 "compact branch sync: %s base %d → %d, preserved tail=%d",
@@ -2722,6 +3153,11 @@ class TaskRouterMixin:
         summary_msg: Any,
         *,
         keep_recent: int,
+        boundary_id: str = "",
+        boundary_fp: str = "",
+        range_digest: str = "",
+        has_anchor: bool = False,
+        plan: dict[str, Any] | None = None,
     ) -> None:
         """Apply simplified compact sync to one active ordinary child session."""
         # [AutoC 2026-05-13] Why: ordinary child sessions are not merged by
@@ -2729,13 +3165,74 @@ class TaskRouterMixin:
         # shape as the parent. How: replace the whole child JSONL when doing so
         # shortens it. Purpose: long-lived active child sessions do not keep an
         # outdated uncompressed parent fork.
-        from engine.compact import invalidate_stale_usage
+        from engine.compact import invalidate_stale_usage, locate_compact_anchor_index
         child = str(child_session_id or "").strip()
         if not child:
             return
         try:
             child_msgs = list(store.load(child))
             before = len(child_msgs)
+            if plan is not None:
+                # [2026-12-24] 同一个 plan 原样套到子会话：子会话自己的通知和尾段都保留。
+                if has_anchor:
+                    anchor_idx = locate_compact_anchor_index(
+                        child_msgs,
+                        boundary_id=boundary_id,
+                        boundary_fp=boundary_fp,
+                        range_digest=range_digest,
+                    )
+                    if anchor_idx is None:
+                        log.warning(
+                            "compact child sync skipped for %s: boundary anchor missing or range changed",
+                            child,
+                        )
+                        return
+                if not _compact_plan_matches(plan, child_msgs):
+                    log.warning(
+                        "compact child sync skipped for %s: summarized range changed since parent compact",
+                        child,
+                    )
+                    return
+                new_child = _compact_apply_plan(child_msgs, plan)
+                if len(new_child) >= before:
+                    return
+                _child_ids = {id(m) for m in child_msgs}
+                invalidate_stale_usage([m for m in new_child if id(m) in _child_ids])
+                store.replace_all(child, new_child)
+                log.info(
+                    "compact child sync: %s %d → %d (plan)",
+                    child,
+                    before,
+                    len(new_child),
+                )
+                return
+            if has_anchor:
+                # Anchored sync replaces only the summarized prefix through the
+                # recorded boundary; any child-local or concurrent tail is kept.
+                anchor_idx = locate_compact_anchor_index(
+                    child_msgs,
+                    boundary_id=boundary_id,
+                    boundary_fp=boundary_fp,
+                    range_digest=range_digest,
+                )
+                if anchor_idx is None:
+                    log.warning(
+                        "compact child sync skipped for %s: boundary anchor missing or range changed",
+                        child,
+                    )
+                    return
+                child_keep = child_msgs[anchor_idx + 1:]
+                if before <= 1 + len(child_keep):
+                    return
+                invalidate_stale_usage(child_keep)
+                store.replace_all(child, [self._clone_compact_summary_message(summary_msg)] + child_keep)
+                log.info(
+                    "compact child sync: %s %d → %d (anchored)",
+                    child,
+                    before,
+                    1 + len(child_keep),
+                )
+                return
             if before <= keep_recent + 1:
                 return
             child_keep = child_msgs[-keep_recent:] if keep_recent > 0 else []
@@ -2752,7 +3249,7 @@ class TaskRouterMixin:
 
     def _resume_compact_parent_locked(
         self, caller: Task, context_ref: str, *,
-        compact_result: dict[str, int] | None = None,
+        compact_result: dict[str, Any] | None = None,
         before: int = 0, after: int = 0, success: bool = True,
         deduped: bool = False,
     ) -> None:
@@ -2779,7 +3276,7 @@ class TaskRouterMixin:
         compactor_task_id: str,
         target_session_id: str,
         *,
-        compact_result: dict[str, int] | None = None,
+        compact_result: dict[str, Any] | None = None,
         before: int = 0,
         after: int = 0,
         success: bool = True,
@@ -2935,21 +3432,6 @@ class TaskRouterMixin:
 
         if not _instruction.strip():
             return
-
-        # Strip tool call blocks to prevent summarizer from mimicking tool calls.
-        # The <<<TOOL_CALL>>>...<<<END_TOOL_CALL>>> markers cause flash models to
-        # hallucinate tool execution instead of summarizing.
-        import re
-        _instruction = re.sub(
-            r'<<<TOOL_CALL>>>.*?<<<END_TOOL_CALL>>>',
-            '[tool call omitted]',
-            _instruction,
-            flags=re.DOTALL,
-        )
-
-        # 截断（保持在 ~30K chars，与原 turn_summary.py 一致）
-        if len(_instruction) > 30000:
-            _instruction = _instruction[:30000] + "\n...[truncated]"
 
         summarizer_node = get_str(runtime_cfg, "engine.turn_summary.node_id", "system.turn_summarizer").strip()
 

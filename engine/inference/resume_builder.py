@@ -519,7 +519,7 @@ async def _emit_compact_done(
     if not is_deduped:
         if resume_data.get("success", True):
             record_compact_success(_compact_sid)
-        else:
+        elif not resume_data.get('skipped'):
             record_compact_failure(_compact_sid)
     _cd_payload = {
         "node_id": node.id,
@@ -530,7 +530,7 @@ async def _emit_compact_done(
     if is_deduped:
         _cd_payload["deduped"] = True
     # task 粒度信息（ConvStore 路径产生）
-    for _k in ("total_segments", "kept_segments", "compressed_segments"):
+    for _k in ("total_segments", "kept_segments", "compressed_segments", "compact_mode", "skipped", "error"):
         if _k in resume_data:
             _cd_payload[_k] = resume_data[_k]
     if is_deduped:

@@ -34,7 +34,7 @@ from ..attachments import build_multimodal_content
 from ..conversation_store import Message, MessageType, is_dynamic_context
 from ..restart_recovery import interrupted_result
 from ..node import Node
-from .message_assembly import assemble_initial_messages, rebuild_dynamic_context
+from .message_assembly import assemble_initial_messages, rebuild_dynamic_context_async as rebuild_dynamic_context
 from ..protocol import (
     TaskAction,
     ACTION_DISPATCH,
@@ -1700,26 +1700,11 @@ async def run_ai_node(
         if is_user_entry_task(ls):
             ls.plugin_data.setdefault("preempt", {})["defer_for_output_reject"] = True
 
-    # [fix 2026-09-11] Why: a compactor failure resumes the caller with
-    # compact_done success=False. Marking only deduplicated resumes as compacted
-    # made the same caller immediately dispatch another compactor. How: every
-    # completed compaction attempt consumes this loop's automatic compaction
-    # opportunity; the session circuit breaker controls later tasks. Purpose:
-    # one failed upstream compaction cannot create a resume loop.
+    # Do not dispatch another compactor from the same stale usage on resume.
     if str((resume_data or {}).get("type") or "") == "compact_done":
-        _is_entry_branch = bool(
-            getattr(rctx, "parent_session_id", "")
-            and not getattr(rctx, "child_session_id", "")
-        )
-        _min_kept = 0 if _is_entry_branch else 1
-        if (
-            not resume_data.get("success", True)
-            or resume_data.get("deduped")
-            or int(resume_data.get("kept_segments", 0) or 0) <= _min_kept
-        ):
-            ls.compacted = True
+        ls.compacted = True
 
-        rebuild_dynamic_context(
+        await rebuild_dynamic_context(
             ls.messages, workspace_root=rctx.workspace_root, node=node,
             runtime_cfg=runtime_cfg, history=ls.messages,
             instruction=str(getattr(rctx, "user_text", "") or instruction or ""),
@@ -1778,8 +1763,12 @@ async def run_ai_node(
         # The configured ls.provider is intentionally unchanged for the next step.
         ls.response_provider = _usage_ctx.provider
         ls.last_usage = dict(resp.usage or {})
-        if isinstance(ls.last_usage.get("prompt_tokens"), int):
-            ls.last_prompt_tokens = ls.last_usage["prompt_tokens"]
+        # Only an accepted step permits another compact check. A retry, skipped
+        # hook or resume alone is not progress. Missing usage must not reuse a
+        # previous request's count: before_step will estimate from history.
+        tokens = ls.last_usage.get('prompt_tokens')
+        ls.last_prompt_tokens = tokens if type(tokens) is int and tokens > 0 else None
+        ls.compacted = False
         _step_notices = list(getattr(ls.rctx, "step_notices", None) or [])
         if hasattr(ls.rctx, "step_notices"):
             ls.rctx.step_notices = []

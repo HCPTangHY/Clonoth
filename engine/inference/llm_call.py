@@ -14,6 +14,12 @@ from .stream_buffer import _StreamBuffer
 from ..attachments import prepare_messages_for_llm
 from ..protocol import TaskAction, ACTION_CANCELLED, ACTION_FAIL
 from .loop_state import _LoopState, _persist_ctx, _short
+from ..compact_budget import (
+    CONTEXT_OVERFLOW_MARKER,
+    is_compact_budget_node,
+    is_context_overflow_error,
+    shrink_task_instruction,
+)
 from ..hooks import HookContext, hook_registry
 # Phase 1: Signal System — 引入信号总线，用于 LLM 调用的可观测性
 # 在 while True 循环前发射 llm.call.start，在 return resp 前发射 llm.call.end，
@@ -25,6 +31,14 @@ from engine.signals.types import make_span_id
 # ---------------------------------------------------------------------------
 #  可重试状态码
 # ---------------------------------------------------------------------------
+
+# [compact-overflow 2026-12-22] Why: system.compactor / system.turn_summarizer get
+# the whole formatted transcript as their inbound task instruction, so a single
+# oversized instruction kills the only path that could ever shrink the session.
+# How: on a real 413 / context-overflow error those nodes shrink just that
+# instruction text and retry a bounded number of times. Purpose: recover
+# automatically without touching the store, anchors, or other nodes' behavior.
+_COMPACT_OVERFLOW_MAX_ATTEMPTS = 3
 
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
@@ -248,6 +262,9 @@ async def call_provider_once(
     call._reasoning_ended_iso = ""
     # A replacement attempt must not start another reactive-compaction attempt.
     call._reactive_compact_done = True
+    # Nor another compact-input shrink round: the overflow fallback belongs to
+    # the primary call, never to a hook-driven replacement (no recursion).
+    call._compact_overflow_done = True
     try:
         response = await _call_llm_with_retry(call, step)
         if getattr(response, "ok", False):
@@ -283,6 +300,14 @@ async def _call_llm_with_retry(ls: _LoopState, step: int):
     resp = None
     _retry_attempt = 0
     ls._last_retry_count = 0
+    # [compact-overflow 2026-12-22] Bounded compact-input overflow fallback.
+    # Only the compactor / turn-summarizer nodes carry a whole formatted
+    # transcript as their inbound instruction, and only they may shrink it.
+    _compact_node = is_compact_budget_node(
+        getattr(ls.node, "id", ""), getattr(ls, "runtime_cfg", None),
+    )
+    _overflow_attempt = 0
+    _overflow_exhausted = bool(getattr(ls, "_compact_overflow_done", False))
     if hasattr(ls.rctx, "step_notices"):
         ls.rctx.step_notices = []
 
@@ -486,10 +511,8 @@ async def _call_llm_with_retry(ls: _LoopState, step: int):
 
         # ---- 提取 token usage ----
         if resp.usage and isinstance(resp.usage.get("prompt_tokens"), int):
-            ls.last_prompt_tokens = resp.usage["prompt_tokens"]
-            ls.last_usage = dict(resp.usage)
-            if ls.compact_threshold > 0 and resp.usage["prompt_tokens"] <= ls.compact_threshold:
-                ls.compacted = False
+            # Per-attempt telemetry only. The inference loop selects the final
+            # response after fallback hooks before updating compaction state.
             await ls.rctx.emit_event("context_usage", {
                 "node_id": ls.node.id,
                 "task_id": ls.rctx.task_id,
@@ -499,6 +522,61 @@ async def _call_llm_with_retry(ls: _LoopState, step: int):
                 "provider": getattr(ls.provider, "name", "") or "",
                 "usage": resp.usage,
             })
+
+        # ---------------------------------------------------------------
+        # [compact-overflow 2026-12-22] 压缩输入超长回退。
+        # Why: system.compactor / system.turn_summarizer 收到的入站任务指令就是
+        #   整段格式化对话，是全局最大的一条消息；它一旦超出模型上下文，压缩与
+        #   轮摘要就永远失败。How: 只在真实 413 / context overflow 时压缩请求副本
+        #   里那条 instruction 的文本（保护旧摘要，先丢最旧工具日志），然后重入
+        #   本重试循环；次数有界。Purpose: 自动恢复；不写 store、不动 anchor、
+        #   不改 ls.messages；全部失败时在 error 上打 compact_input_overflow 标记。
+        # ---------------------------------------------------------------
+        if (not resp.ok and _compact_node and not _overflow_exhausted
+                and is_context_overflow_error(resp)):
+            _overflow_error = resp.error or ""
+            _overflow_status = resp.status_code
+            if _overflow_attempt < _COMPACT_OVERFLOW_MAX_ATTEMPTS:
+                _overflow_attempt += 1
+                _ov_before, _ov_after = shrink_task_instruction(llm_messages)
+                if 0 < _ov_after < _ov_before:
+                    ls.request_history = llm_messages
+                    if hasattr(ls.rctx, "step_notices"):
+                        ls.rctx.step_notices.append({
+                            "code": "llm.compact_overflow",
+                            "level": "warning",
+                            "label": "压缩输入超长重试",
+                            "text": (
+                                f"压缩输入超出模型上下文，已将任务指令从 {_ov_before} 字符"
+                                f"压缩到 {_ov_after} 字符后重试。"
+                                f" 第 {_overflow_attempt} 次，共 {_COMPACT_OVERFLOW_MAX_ATTEMPTS} 次。"
+                                f" 原因：{_overflow_error[:240]}"
+                            ),
+                        })
+                    await ls.rctx.emit_event("compact_input_overflow", {
+                        "node_id": ls.node.id,
+                        "step": step,
+                        "attempt": _overflow_attempt,
+                        "max_attempts": _COMPACT_OVERFLOW_MAX_ATTEMPTS,
+                        "before_chars": _ov_before,
+                        "after_chars": _ov_after,
+                        "status_code": _overflow_status,
+                        "error": _overflow_error[:240],
+                    })
+                    resp = None
+                    continue  # 用压缩后的请求重试
+            # 有界次数用尽（或已无可压缩的指令）：留下明确标记后结束。
+            _overflow_exhausted = True
+            resp.error = (
+                f"{CONTEXT_OVERFLOW_MARKER}: attempts={_overflow_attempt} "
+                f"{_overflow_error}"
+            ).strip()
+            if resp.status_code in (None, 0, 200):
+                # 语义上就是 4xx 请求过大：避免 fallback_provider 拿同一份超大
+                # payload 再打另一个渠道，把真实的溢出原因掩盖掉。
+                resp.status_code = 413
+                resp.error_kind = "invalid_request"
+            break
 
         # ---- 重试判定 ----
         _retry_reason = ""
@@ -586,7 +664,10 @@ async def _call_llm_with_retry(ls: _LoopState, step: int):
                 or "maximum context" in _err_text
                 or "token limit" in _err_text
             )
-            if _is_too_long and not getattr(ls, '_reactive_compact_done', False):
+            # 压缩节点走上面的 compact_input_overflow 回退，绝不在这里对
+            # ls.messages 做 microcompact（那会改写历史与 anchor）。
+            if (_is_too_long and not _compact_node
+                    and not getattr(ls, '_reactive_compact_done', False)):
                 ls._reactive_compact_done = True  # 只尝试一次
                 # 从尾部往前找 tool_result，保留最近 3 个，清除其余
                 from engine.compact import microcompact_messages

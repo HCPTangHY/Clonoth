@@ -95,7 +95,7 @@ class SegmentBoundaryTests(unittest.TestCase):
         self.assertEqual([m["id"] for m in prefix], ["typed", "legacy"])
         self.assertEqual(len(segments), 2)
 
-    def test_summary_input_uses_names_and_bounded_delivered_text(self):
+    def test_summary_input_uses_names_and_complete_delivered_text(self):
         messages = [{"role": "assistant", "content": "visible text", "tool_calls": [
             {"id": "read", "type": "function", "function": {
                 "name": "read_file", "arguments": json.dumps({"path": "ordinary-argument-only"})}},
@@ -113,8 +113,8 @@ class SegmentBoundaryTests(unittest.TestCase):
         self.assertIn("visible text", rendered)
         self.assertIn("[used tool: read_file]", rendered)
         self.assertNotIn("ordinary-argument-only", rendered)
-        self.assertIn("[delivered via finish] " + "x" * 3000, rendered)
-        self.assertNotIn("x" * 3001, rendered)
+        self.assertIn("[delivered via finish] " + "x" * 3100, rendered)
+        self.assertNotIn("x" * 3001, _format_messages_for_summary(messages, max_message_chars=3000))
         self.assertIn("[delivered via ask] question", rendered)
         self.assertIn("[used tool: ask]", rendered)
         self.assertEqual(messages, before)

@@ -18,9 +18,11 @@ from __future__ import annotations
 
 from .conversation_store import is_dynamic_context
 
+import hashlib
 import json
 import logging
 import re
+from time import monotonic
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -34,28 +36,41 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 _MAX_CONSECUTIVE_FAILURES = 3
+_COMPACT_COOLDOWN_SECONDS = 300
 _compact_failures: dict[str, int] = {}  # session_id → consecutive failure count
+_compact_retry_at: dict[str, float] = {}  # process-local monotonic deadlines
+
+
+def compact_node(dispatch_input: dict[str, Any], runtime_cfg: dict[str, Any]) -> str:
+    """Stage summaries use the configured turn model, not the L3 model."""
+    if dispatch_input.get('_compact_mode') == 'stage':
+        from clonoth_runtime import get_str
+        return get_str(runtime_cfg, 'engine.turn_summary.node_id', 'system.turn_summarizer').strip() or 'system.turn_summarizer'
+    return 'system.compactor'
 
 
 def record_compact_failure(session_id: str) -> None:
-    """Record a compact failure. After MAX failures, is_compact_circuit_open returns True."""
+    """Start or renew the cooldown on the third and each subsequent failure."""
     count = _compact_failures.get(session_id, 0) + 1
     _compact_failures[session_id] = count
     if count >= _MAX_CONSECUTIVE_FAILURES:
+        _compact_retry_at[session_id] = monotonic() + _COMPACT_COOLDOWN_SECONDS
         logger.warning(
-            "Compact circuit breaker tripped for session %s after %d consecutive failures",
-            session_id, count,
+            'Auto compact paused for %ds for session %s after %d consecutive failures',
+            _COMPACT_COOLDOWN_SECONDS, session_id, count,
         )
 
 
 def record_compact_success(session_id: str) -> None:
     """Reset failure counter on success."""
     _compact_failures.pop(session_id, None)
+    _compact_retry_at.pop(session_id, None)
 
 
 def is_compact_circuit_open(session_id: str) -> bool:
-    """Return True if compact should be skipped (too many consecutive failures)."""
-    return _compact_failures.get(session_id, 0) >= _MAX_CONSECUTIVE_FAILURES
+    """Gate automatic checks only. Expiry allows a retry without erasing the streak."""
+    return (_compact_failures.get(session_id, 0) >= _MAX_CONSECUTIVE_FAILURES
+            and monotonic() < _compact_retry_at.get(session_id, 0))
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +337,145 @@ def is_summary_message(message: Any) -> bool:
     return isinstance(content, str) and content.startswith(_SUMMARY_HEADERS)
 
 
+def _message_id_value(message: Any) -> str:
+    """Return the persisted message id from a history dict or stored Message."""
+    if isinstance(message, dict):
+        return str(message.get("id") or "")
+    return str(getattr(message, "id", "") or "")
+
+
+_DISPATCH_RESULT_WRAPPER_RE = re.compile(
+    r"^<dispatch_result\b[^>\n]*>\n[^\n]*\n(.*)\n</dispatch_result>(.*)$",
+    re.S,
+)
+
+
+def _canonical_fingerprint_content(message: Any, content: Any) -> Any:
+    """Canonicalize callback framing differences between store rows and engine history.
+
+    Why: engine.runner._message_to_history_dict frames raw persisted
+    dispatch_result/async_tool_result text for replay, while supervisor write-back
+    compares against the raw stored row. How: strip exactly one standard outer
+    <dispatch_result ...> frame for those message types before hashing. Purpose:
+    unchanged content matches across both views, while any real body/role change
+    still changes the fingerprint and refuses write-back.
+    """
+    if _message_type_from_message_like(message) not in ("dispatch_result", "async_tool_result"):
+        return content
+    if isinstance(content, str):
+        match = _DISPATCH_RESULT_WRAPPER_RE.match(content.lstrip())
+        if not match:
+            return content
+        return match.group(1) + match.group(2)
+    if isinstance(content, list) and content and isinstance(content[0], dict) and content[0].get("type") == "text":
+        text = content[0].get("text")
+        if isinstance(text, str):
+            match = _DISPATCH_RESULT_WRAPPER_RE.match(text.lstrip())
+            if match:
+                canonical = match.group(1) + match.group(2)
+                if canonical != text:
+                    first = dict(content[0])
+                    first["text"] = canonical
+                    return [first, *content[1:]]
+    return content
+
+
+def compact_message_fingerprint(message: Any) -> str:
+    """Return a stable sha1 fingerprint of one message (role + content).
+
+    Why: ids may be absent in legacy snapshot histories, while write-back still
+    needs to verify the exact summarized boundary. How: hash role and canonical
+    content the same way for dicts and stored Message objects. Purpose: shared
+    by the planner and the write-back anchor/digest checks.
+    """
+    if isinstance(message, dict):
+        role = str(message.get("role", "") or "")
+    else:
+        role = str(getattr(message, "role", "") or "")
+    content = _canonical_fingerprint_content(message, _content_from_message_like(message))
+    if not isinstance(content, str):
+        content = json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha1((role + "\x00" + content).encode("utf-8")).hexdigest()
+
+
+def compact_range_digest(messages: list[Any]) -> str:
+    """Digest an ordered compact replacement range sent to the summarizer.
+
+    Why: a concurrent compaction may rewrite the same prefix while a compactor
+    is in flight; replacing it with the older summary would drop unhandled
+    content. How: sha1 over each message fingerprint in order. Purpose: write-
+    back refuses when the stored range no longer matches what was summarized.
+    """
+    digest = hashlib.sha1()
+    for message in messages:
+        digest.update(compact_message_fingerprint(message).encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _compact_digest_view(messages: list[Any], end: int) -> list[Any]:
+    """Return the messages[:end] rows that take part in compact validation.
+
+    Why: host-only role="system" rows (persisted task notices, errors,
+    cancellations) are never sent to the compactor and are never part of a
+    summarized prefix. How: drop exactly those rows, keep order. Purpose: the
+    planner's range digest is computed over the non-system view, so anchor
+    validation must ignore later notice insertions instead of refusing.
+    """
+    out: list[Any] = []
+    for message in messages[:end]:
+        role = message.get("role", "") if isinstance(message, dict) else getattr(message, "role", "")
+        if str(role or "").strip().lower() == "system":
+            continue
+        out.append(message)
+    return out
+
+
+def locate_compact_anchor_index(
+    messages: list[Any],
+    *,
+    boundary_id: str = "",
+    boundary_fp: str = "",
+    range_digest: str = "",
+) -> int | None:
+    """Return the index of the last summarized message, or None if unsafe.
+
+    Why: exact write-back must stop at the message the compactor actually saw
+    and never guess when history changed underneath it. How: prefer an explicit
+    boundary id, fall back to the role+content fingerprint only when no id was
+    recorded, and validate the whole replaced prefix against the dispatch-time
+    range digest when present. Purpose: callers treat None as a refused write.
+
+    [2026-12-24] role="system" rows are host metadata outside compression: they
+    are excluded from the digest comparison but still count for the returned
+    index, so callers slice the same raw history positions as before.
+    """
+    if not messages:
+        return None
+    bid = str(boundary_id or "")
+    bfp = str(boundary_fp or "")
+    digest = str(range_digest or "")
+    if bid:
+        candidates = [i for i, m in enumerate(messages) if _message_id_value(m) == bid]
+        if not candidates:
+            return None
+        idx = candidates[-1]
+        if digest and compact_range_digest(_compact_digest_view(messages, idx + 1)) != digest:
+            return None
+        return idx
+    if bfp:
+        candidates = [i for i, m in enumerate(messages) if compact_message_fingerprint(m) == bfp]
+        if not candidates:
+            return None
+        if digest:
+            for idx in candidates:
+                if compact_range_digest(_compact_digest_view(messages, idx + 1)) == digest:
+                    return idx
+            return None
+        return candidates[0]
+    return None
+
+
 def estimate_message_tokens(message: Any) -> int:
     """Estimate tokens of a Message or dict (text, tool_calls, raw parts, images)."""
     content = _content_from_message_like(message)
@@ -558,20 +712,41 @@ def apply_compact_summary(
     *,
     keep_recent: int = 2,
     threshold_tokens: int = 0,
+    compress_count: int = 0,
+    boundary_id: str = "",
+    boundary_fp: str = "",
+    range_digest: str = "",
 ) -> list[dict[str, Any]]:
     """Apply a pre-generated summary to compress messages.
 
     Same split logic as the ConversationStore path, but works on history dicts.
     Takes the summary text directly instead of calling LLM.
 
-    If *threshold_tokens* > 0, the function will progressively reduce
-    *keep_recent* until the result fits within the budget or keep_recent
-    reaches 0.
+    Only the summarized range is ever replaced: when boundary_id/boundary_fp
+    (recorded by the dispatch planner) are present, replacement stops exactly
+    at the last summarized message, preserving kept segments, old summaries
+    that were not summarized, and concurrently added messages.  A recorded
+    range_digest is validated before replacing; on mismatch the original list
+    is returned unchanged so callers treat it as a failure.
 
-    Returns compressed message list.  If summary is empty or
-    messages too short, returns original list unchanged.
+    Progressive keep_recent shrinking was intentionally removed: dropping
+    additional kept segments after summarization loses content that never
+    reached the model.
+
+    Returns compressed message list.  If summary is empty, anchor/digest check
+    fails, or messages too short, returns original list unchanged.
     """
-    if not summary or len(messages) <= keep_recent + 2:
+    if not summary:
+        return messages
+    try:
+        safe_compress_count = max(int(compress_count or 0), 0)
+    except (TypeError, ValueError):
+        safe_compress_count = 0
+    _boundary_id = str(boundary_id or "")
+    _boundary_fp = str(boundary_fp or "")
+    _range_digest = str(range_digest or "")
+    has_anchor = bool(_boundary_id or _boundary_fp)
+    if not has_anchor and not safe_compress_count and len(messages) <= keep_recent + 2:
         return messages
 
     # --- split segments ---
@@ -592,30 +767,61 @@ def apply_compact_summary(
 
     # --- 按统一规则划分 prefix_msgs 与 real segments ---
     prefix_msgs, segments = split_task_segments(conversation)
+    has_prefix_snippets = any(is_snipped_message(m) for m in prefix_msgs)
 
-    # keep_recent 现在是「保留最近 N 个完整 task segment」
-    keep_recent = compute_effective_keep_recent(
-        segments, keep_recent=keep_recent, threshold_tokens=threshold_tokens, prefix_msgs=prefix_msgs,
-    )
-    if len(segments) <= keep_recent and not any(is_snipped_message(m) for m in prefix_msgs):
+    if has_anchor:
+        anchor_idx = locate_compact_anchor_index(
+            conversation,
+            boundary_id=_boundary_id,
+            boundary_fp=_boundary_fp,
+            range_digest=_range_digest,
+        )
+        if anchor_idx is None:
+            logger.warning(
+                "apply_compact_summary: boundary anchor missing or range changed; refusing write-back",
+            )
+            return messages
+        removed_msgs: list[dict[str, Any]] = list(conversation[: anchor_idx + 1])
+        kept_msgs: list[dict[str, Any]] = list(conversation[anchor_idx + 1:])
+    else:
+        if safe_compress_count > 0:
+            if len(segments) < safe_compress_count:
+                logger.warning(
+                    "apply_compact_summary: requested compress_count=%d exceeds %d stored segments; refusing",
+                    safe_compress_count, len(segments),
+                )
+                return messages
+            kept_segments = segments[safe_compress_count:]
+            removed_segments = segments[:safe_compress_count]
+        else:
+            # keep_recent 现在是「保留最近 N 个完整 task segment」
+            effective_keep_recent = compute_effective_keep_recent(
+                segments, keep_recent=keep_recent, threshold_tokens=threshold_tokens, prefix_msgs=prefix_msgs,
+            )
+            if len(segments) <= effective_keep_recent and not has_prefix_snippets:
+                return messages
+            kept_segments = segments[-effective_keep_recent:] if effective_keep_recent > 0 else []
+            removed_segments = segments[:-effective_keep_recent] if effective_keep_recent > 0 else list(segments)
+        removed_obj_ids = {id(m) for m in prefix_msgs}
+        for seg in removed_segments:
+            removed_obj_ids.update(id(m) for m in seg)
+        removed_msgs = [m for m in conversation if id(m) in removed_obj_ids]
+        kept_msgs = [m for m in conversation if id(m) not in removed_obj_ids]
+
+    if _range_digest and not has_anchor and compact_range_digest(removed_msgs) != _range_digest:
+        logger.warning(
+            "apply_compact_summary: replacement range changed since dispatch; refusing write-back",
+        )
         return messages
 
-    kept_segments = segments[-keep_recent:] if keep_recent > 0 else []
-    compressed_segments = segments[:-keep_recent] if keep_recent > 0 else list(segments)
-    to_keep: list[dict[str, Any]] = []
-    for seg in kept_segments:
-        to_keep.extend(seg)
-    invalidate_stale_usage(to_keep)
+    invalidate_stale_usage(kept_msgs)
 
     # P6.5 Metadata Preservation: 收集被压缩掉的消息所属的 source_task_id，
     # 存入摘要消息的 _meta 中，防止 L2 snip 因 ID 丢失而重复触发 L3 LLM 压缩。
     # [2026-04-26] 累积继承：当旧的 compact_summary 被再次压缩时，
     # 继承其 compressed_task_ids，避免更早被压缩的任务 ID 丢失。
-    _compressed: list[dict[str, Any]] = list(prefix_msgs)
-    for seg in compressed_segments:
-        _compressed.extend(seg)
     _compressed_tids = set()
-    for _m in _compressed:
+    for _m in removed_msgs:
         _meta = _m.get("_meta", {})
         if not isinstance(_meta, dict):
             _meta = {}
@@ -644,32 +850,11 @@ def apply_compact_summary(
     result.extend(prefix_systems)
     result.append(summary_msg)
     result.extend(inner_systems)
-    result.extend(to_keep)
-
-    # --- Progressive keep_recent reduction ---
-    # If the result still exceeds the token threshold, drop older kept
-    # segments one at a time until we fit or keep_recent reaches 0.
-    if threshold_tokens > 0 and keep_recent > 0:
-        while should_compact(result, threshold_tokens) and keep_recent > 0:
-            keep_recent -= 1
-            kept_segments = segments[-keep_recent:] if keep_recent > 0 else []
-            to_keep = []
-            for seg in kept_segments:
-                to_keep.extend(seg)
-            invalidate_stale_usage(to_keep)
-            result = []
-            result.extend(prefix_systems)
-            result.append(summary_msg)
-            result.extend(inner_systems)
-            result.extend(to_keep)
-            logger.info(
-                "apply_compact_summary: still over threshold, reduced keep_recent to %d",
-                keep_recent,
-            )
+    result.extend(kept_msgs)
 
     logger.info(
-        "apply_compact_summary: %d -> %d messages (keep_recent=%d)",
-        len(messages), len(result), keep_recent,
+        "apply_compact_summary: %d -> %d messages (compress_count=%d, anchored=%s)",
+        len(messages), len(result), safe_compress_count, has_anchor,
     )
     return result
 
@@ -680,13 +865,29 @@ def apply_compact_summary(
 
 def _format_messages_for_summary(
     messages: list[dict[str, Any]],
+    max_message_chars: int | None = 0,
 ) -> str:
     """Format messages into plain text for the summary LLM.
 
     Inserts ``=== TASK [task_id] ===`` markers when source_task_id changes,
     so the compactor LLM can see task boundaries.
+
+    No per-message character truncation is applied by default: every message
+    in the replaced range must reach the summarizer verbatim so old summary
+    tails / long history rows are never silently lost when the total input is
+    still under the planner's max_summary_chars budget.  *max_message_chars*
+    can still be passed as a positive bound explicitly by specialized callers;
+    <= 0 (default / None) disables the per-message bound.
     """
     from providers.tool_format import sanitize_control_tool_history
+
+    if max_message_chars is None:
+        _max_message_chars = 0
+    else:
+        try:
+            _max_message_chars = int(max_message_chars)
+        except (TypeError, ValueError):
+            _max_message_chars = 0
 
     # [2026-05-07] 摘要输入也要先清洗 finish 控制流历史。
     # 原因：system.compactor 可能读取旧 child session 中已经持久化的 finish tool_call/tool_result；
@@ -708,7 +909,9 @@ def _format_messages_for_summary(
             _prev_tid = _tid
         elif not _tid and _prev_tid:
             _prev_tid = ""
-        role = str(m.get("role", "unknown"))
+        role = str(m.get('role', 'unknown'))
+        if _message_type_from_message_like(m) in ('tool_result', 'tool_result_attachment', 'async_tool_result'):
+            role = 'tool'
         content = m.get("content", "")
         if isinstance(content, str):
             text = content
@@ -740,14 +943,14 @@ def _format_messages_for_summary(
                     if isinstance(raw_args, dict):
                         delivered = str(raw_args.get("text") or "").strip()
                         if delivered:
-                            call_lines.append(f"[delivered via {name}] {delivered[:3000]}")
+                            call_lines.append(f"[delivered via {name}] {delivered}")
                             continue
                     call_lines.append(f"[used tool: {name}]")
                 elif name:
                     call_lines.append(f"[used tool: {name}]")
             if call_lines:
                 text = "\n".join(part for part in [text, *call_lines] if part)
-        if len(text) > 20_000:
-            text = text[:20_000] + "\n...[truncated]"
+        if _max_message_chars > 0 and len(text) > _max_message_chars:
+            text = text[:_max_message_chars] + "\n...[truncated]"
         parts.append(f"[{role}]\n{text}")
     return "\n\n---\n\n".join(parts)

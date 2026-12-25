@@ -18,7 +18,6 @@ def make_state(root, boot):
     (nodes / 'main.yaml').write_text('id: main\ntype: ai\n')
     with patch('supervisor.state.auto_discover_and_register', return_value={}), patch('engine.hooks.loader.load_external_plugins', return_value=0):
         state = SupervisorState(workspace_root=root, eventlog=EventLog(root / 'data/events.jsonl', run_id=boot), policy=SimpleNamespace())
-    state._default_entry_node = lambda: 'main'
     state._maybe_trigger_turn_summary_locked = lambda task: None
     return state
 
@@ -104,7 +103,7 @@ def test_parallel_shutdown_writes_two_snapshots_and_restores_every_report(tmp_pa
 
 def test_original_inbound_reply_index_and_dedup_survive_restart(tmp_path):
     st=make_state(tmp_path,'before');sid=st.get_or_create_session(channel='web',conversation_key='web:a')
-    evt=st.eventlog.append(session_id=sid,component='test',type_='inbound_message',payload={'text':'original','use_branch':False})
+    evt=st.eventlog.append(session_id=sid,component='test',type_='inbound_message',payload={'entry_node_id':'main','text':'original','use_branch':False})
     st.record_inbound_message_event(evt)
     original=next(iter(st.tasks.values()))
     st.assign_next_task(worker_id='worker')
@@ -164,7 +163,7 @@ def test_waiting_batch_and_terminal_sibling_are_preserved(tmp_path):
 def test_branch_and_child_history_survive_reconcile(tmp_path):
     st=make_state(tmp_path,'before')
     sid=st.get_or_create_session(channel='discord',conversation_key='dc:a')
-    evt=st.eventlog.append(session_id=sid,component='test',type_='inbound_message',payload={'text':'work','use_branch':True})
+    evt=st.eventlog.append(session_id=sid,component='test',type_='inbound_message',payload={'entry_node_id':'main','text':'work','use_branch':True})
     st.record_inbound_message_event(evt)
     current=next(iter(st.tasks.values()))
     branch=current.session_id
