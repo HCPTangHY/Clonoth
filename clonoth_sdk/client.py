@@ -247,6 +247,8 @@ class ClonothClient:
 
         connect_kwargs: dict[str, Any] = {
             "open_timeout": self._timeout,
+            # Deliveries are not previews. Accept large replies, but retain a finite bound.
+            "max_size": 32 * 1024 * 1024,
             # [2026-07-17] Disable protocol-level ping. Supervisor sends app-level
             # heartbeat every 30s; the default websockets ping_interval=20s causes
             # spurious disconnects when the event loop is under load.

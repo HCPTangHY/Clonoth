@@ -18,9 +18,11 @@ from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFi
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response
+from starlette.types import Scope
 
 from . import notifications, web_access
 from .config_store import ConfigStore
+from .event_budget import MAX_EVENT_BYTES, websocket_text
 from .process_manager import ProcessManager
 from .remote_workers import (
     RemoteCallNotFound,
@@ -224,29 +226,11 @@ _WS_HEARTBEAT_SEC = 30.0
 # [2026-06-03] Why: clients may send an optional initial message for backward
 # compat; the server consumes and ignores it. How: brief timeout, then proceed.
 _WS_INITIAL_MESSAGE_TIMEOUT_SEC = 0.5
-
-_WS_MAX_EVENT_BYTES = 65_536  # 64 KiB soft cap for individual WS events
+_WS_MAX_EVENT_BYTES = MAX_EVENT_BYTES  # Diagnostic frames only; delivery is lossless.
 
 
 async def _send_ws_json(websocket: WebSocket, payload: dict[str, Any]) -> None:
-    """Send one JSON object over a WebSocket as UTF-8 text.
-
-    [2026-06-03] Why: tool_call_end events from read_file can exceed 100 KiB,
-    causing browsers to close the socket with code 1009 (Message Too Big).
-    How: pre-serialize, check size, and truncate large result payloads before
-    sending. Purpose: keep the WS stream alive for all clients."""
-    # [WS events 2026-05-17] Why: EventLog payloads are plain dicts but may later
-    # contain values FastAPI's send_json cannot serialize by default. How: use the
-    # same explicit json.dumps path for events and ping frames. Purpose: make the
-    # wire shape predictable and resilient to harmless non-string values.
-    text = json.dumps(payload, ensure_ascii=False, default=str)
-    if len(text) > _WS_MAX_EVENT_BYTES:
-        # Truncate the result field in tool_call_end events to stay under the cap.
-        inner = payload.get("payload")
-        if isinstance(inner, dict) and "result" in inner:
-            inner["result"] = str(inner["result"])[:2000] + "... [truncated for WS]"
-            text = json.dumps(payload, ensure_ascii=False, default=str)
-    await websocket.send_text(text)
+    await websocket.send_text(websocket_text(payload))
 
 
 def _path_matches_template(path: str, template: str) -> bool:
